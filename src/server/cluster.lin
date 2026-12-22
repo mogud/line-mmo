@@ -1,0 +1,879 @@
+//! Multi-realm M1+M2.6 MMO dual-channel cluster assembly supporting both
+//! `memory` and `mongo+redis` backends.
+//!
+//! Out-of-game channel:
+//! - 2 logical realms (`realm 1`, `realm 2`), each running `Scheduler(shardId = realmId)`,
+//!   `LogicWorker` (`BuildMmoRegistryWithMatchmaker`), and `LogicGateway.StartLocalWithWorker`.
+//! - Shared `logic.ChatHub` (with per-realm `Scheduler.PushToPlayer`/`PushToPlayers` sinks)
+//!   and shared cross-realm `logic.Matchmaker` (PVE 1–3, PVP 1v1/2v2/3v3).
+//! - Active-session disconnect hook (`Scheduler.SetOnDisconnect`) automatically cleans up
+//!   `ChatHub.SetOffline` and cancels queued matchmaking entries.
+//!
+//! In-game channel:
+//! - 2 `SceneHost`s (`hostA` + `hostB`), 1 `ScenePlacement`, and 1 `SceneGateway`.
+//! - Persistent 2×2 4-Zone Seamless Open World (`NW=1001`, `SW=1003` on `hostA`;
+//!   `NE=1002`, `SE=1004` on `hostB`) with 4-way corner ghost mirroring, 20-unit
+//!   hysteresis, cardinal + diagonal cross-host handoff, and automatic `onZoneEnter`
+//!   -> `ChatHub.SetZone` sync.
+//! - Dynamic cross-realm PVE Dungeon and PVP Arena rooms allocated via `ScenePlacement`
+//!   when `Matchmaker` forms a match, with server-authoritative `CombatStats` loaded
+//!   from `Store` and settlement `PlayerEvent`s routed back to each participant's home
+//!   `realmId` `Scheduler.SubmitEvent`.
+
+import core.atomic
+import line.adapters.memory
+import line.adapters.mongo as mongo_adapter
+import line.adapters.redis as redis_adapter
+import line.core
+import line.runtime
+import line_mmo.domain
+import line_mmo.logic
+import line_mmo.protocol
+import line_mmo.world
+import std.strings
+
+/// Selectable persistence & coordination backend mode.
+pub enum BackendMode {
+	Memory
+	MongoRedis
+}
+
+/// Configuration for booting a multi-realm M2.6 `MmoCluster`.
+pub struct ClusterConfig {
+	pub mode: BackendMode
+	pub realmIds: List[I64]
+	pub bindHost: String
+	pub baseGatewayPort: I64
+	pub sceneGatewayPort: I64
+	pub probePort: I64
+	pub mongo: mongo_adapter.Config
+	pub redis: redis_adapter.Config
+}
+
+def ClusterConfig {
+	pub fun DefaultMemory() -> ClusterConfig {
+		ClusterConfig{
+			mode: .Memory
+			realmIds: [1, 2]
+			bindHost: "0.0.0.0"
+			baseGatewayPort: 0
+			sceneGatewayPort: 0
+			probePort: -1
+			mongo: mongo_adapter.Config.Default()
+			redis: redis_adapter.Config.Default()
+		}
+	}
+
+	pub fun DefaultMongoRedis() -> ClusterConfig {
+		ClusterConfig{
+			mode: .MongoRedis
+			realmIds: [1, 2]
+			bindHost: "0.0.0.0"
+			baseGatewayPort: 7100
+			sceneGatewayPort: 7300
+			probePort: 8080
+			mongo: mongo_adapter.Config.Default()
+			redis: redis_adapter.Config.Default()
+		}
+	}
+
+	pub fun FromEnv() -> ClusterConfig ! core.Error {
+		let backendRaw = runtime.EnvString("MMO_BACKEND", "memory").ToLower()
+		let mode: BackendMode = if backendRaw == "mongo_redis" || backendRaw == "mongo+redis" {
+			.MongoRedis
+		} else if backendRaw == "memory" {
+			.Memory
+		} else {
+			return .Err(core.Error.Invalid("mmo-config", "MMO_BACKEND must be 'memory' or 'mongo_redis'"))
+		}
+		let bindHost = runtime.EnvString("MMO_BIND_HOST", "0.0.0.0")
+		let basePort = try runtime.EnvI64("MMO_BASE_GATEWAY_PORT", 7100)
+		let sceneGwPort = try runtime.EnvI64("MMO_SCENE_GATEWAY_PORT", 7300)
+		let probePort = try runtime.EnvI64("MMO_PROBE_PORT", 8080)
+		let mongoCfg = try mongo_adapter.Config.FromEnv()
+		let redisCfg = try redis_adapter.Config.FromEnv()
+		.Ok(ClusterConfig{
+			mode: mode
+			realmIds: [1, 2]
+			bindHost: bindHost
+			baseGatewayPort: basePort
+			sceneGatewayPort: sceneGwPort
+			probePort: probePort
+			mongo: mongoCfg
+			redis: redisCfg
+		})
+	}
+}
+
+/// Running out-of-game runtime components for one logical realm (`shardId = realmId`).
+pub struct RealmNode {
+	pub realmId: I64
+	pub scheduler: runtime.Scheduler
+	pub worker: runtime.LogicWorker
+	pub gateway: runtime.LogicGateway
+}
+
+def RealmNode {
+	pub fun Port(self) -> I64 {
+		self.gateway.Port()
+	}
+}
+
+/// Single-use ticket bundle for entering the seamless Open World via `SceneGateway`.
+pub struct OpenWorldTicket {
+	pub roomId: I64
+	pub hostAddr: String
+	pub gatewayAddr: String
+	pub token: String
+}
+
+type DynamicRoomFactory = (runtime.SceneHost, runtime.RoomReservation) -> core.RoomEngine ! core.Error
+
+/// Complete multi-realm M1+M2.6 dual-channel MMO cluster.
+pub struct MmoCluster {
+	pub mode: BackendMode
+	pub store: runtime.Store
+	pub coord: runtime.Coordinator
+	pub chatHub: logic.ChatHub
+	pub matchmaker: logic.Matchmaker
+	pub realms: Map[I64, RealmNode]
+	pub realmOrder: List[I64]
+	pub hostA: runtime.SceneHost
+	pub hostB: runtime.SceneHost
+	pub placement: runtime.ScenePlacement
+	pub sceneGateway: runtime.SceneGateway
+	pub zoneNW: world.OpenWorldZone
+	pub zoneNE: world.OpenWorldZone
+	pub zoneSW: world.OpenWorldZone
+	pub zoneSE: world.OpenWorldZone
+	pub probe: ?runtime.ProbeServer
+	bindHost: String
+	hostAAddr: String
+	hostBAddr: String
+	ticketSeq: ^atomic.I64
+}
+
+fun ClientHostForBind(bindHost: String) -> String {
+	if bindHost == "0.0.0.0" || bindHost.Len() == 0 { return "127.0.0.1" }
+	bindHost
+}
+
+fun LoadCombatStats(store: runtime.Store, realmId: I64, playerId: I64) -> world.CombatStats {
+	if let .Ok(key) = domain.CharacterKey(realmId, playerId) {
+		if let .Ok(snaps) = store.ReadEntities([key]) {
+			if snaps.Len() == 1 && snaps[0].exists {
+				let codec = domain.CharacterCodec()
+				if let .Ok(ch) = codec.decode(snaps[0].data) {
+					return world.CombatStatsFromPower(ch.level, ch.power)
+				}
+			}
+		}
+	}
+	world.CombatStatsFromPower(1, 100)
+}
+
+fun ActivateZoneOnHost(host: runtime.SceneHost, hostId: String, hostAddr: String, roomId: I64, meta: String) -> Unit ! core.Error {
+	try host.Prepare(runtime.RoomReservation{
+		roomId: roomId
+		hostId: hostId
+		advertiseAddr: hostAddr
+		controlAddr: hostAddr
+		players: []
+		meta: meta
+		ttlMs: 60000
+	})
+	host.Activate(roomId)
+}
+
+def MmoCluster {
+	pub fun Start(cfg: ClusterConfig) -> MmoCluster ! core.Error {
+		if cfg.realmIds.Len() == 0 {
+			return .Err(core.Error.Invalid("mmo-cluster", "at least one realmId is required"))
+		}
+		let store = match cfg.mode {
+			.Memory => memory.MemoryStore.New().Store()
+			.MongoRedis => {
+				let ms = try mongo_adapter.MongoStore.Open(cfg.mongo)
+				if let .Err(e) = ms.Ping() {
+					ms.Close()
+					return .Err(e)
+				}
+				if let .Err(e) = ms.EnsureIndexes() {
+					ms.Close()
+					return .Err(e)
+				}
+				ms.Store()
+			}
+		}
+		let coord = match cfg.mode {
+			.Memory => memory.MemoryCoordinator.New().Coordinator()
+			.MongoRedis => {
+				match redis_adapter.RedisCoordinator.Open(cfg.redis) {
+					.Ok(rc) => rc.Coordinator()
+					.Err(e) => {
+						store.Close()
+						return .Err(e)
+					}
+				}
+			}
+		}
+
+		let chatHub = logic.ChatHub.New()
+		let matchmaker = logic.Matchmaker.New((_) => {})
+		let realms: Map[I64, RealmNode] = [:]
+		let realmOrder: List[I64] = []
+
+		var idx = 0
+		for realmId in cfg.realmIds {
+			let reg = match logic.BuildMmoRegistryWithMatchmaker(realmId, chatHub, matchmaker) {
+				.Ok(r) => r
+				.Err(e) => {
+					ShutdownRealms(realms, realmOrder, store, coord)
+					return .Err(e)
+				}
+			}
+			let worker = runtime.LogicWorker.New(reg, store)
+			var sCfg = runtime.SchedulerConfig.Default()
+			sCfg.shardId = realmId
+			sCfg.nodeId = "mmo-realm-" + realmId.ToString()
+			let sched = match runtime.Scheduler.New(sCfg, coord, store, worker) {
+				.Ok(s) => s
+				.Err(e) => {
+					ShutdownRealms(realms, realmOrder, store, coord)
+					return .Err(e)
+				}
+			}
+			if let .Err(e) = sched.Start() {
+				ShutdownRealms(realms, realmOrder, store, coord)
+				return .Err(e)
+			}
+
+			// Wire real-time Server Push sink and active-session Disconnect cleanup hook.
+			let sRef = sched
+			chatHub.RegisterRealmPusher(realmId, (pid, frame) => sRef.PushToPlayer(pid, frame), (pids, frame) => sRef.PushToPlayers(pids, frame))
+			sched.SetOnDisconnect((rid, pid) => {
+				chatHub.SetOffline(rid, pid)
+				_ = matchmaker.CancelPve(rid, pid)
+				_ = matchmaker.CancelPvp(rid, pid)
+			})
+
+			let gwPort = if cfg.baseGatewayPort > 0 { cfg.baseGatewayPort + idx } else { 0 }
+			var gwCfg = runtime.GatewayConfig.Default(gwPort)
+			gwCfg.nodeId = "mmo-gw-" + realmId.ToString()
+			gwCfg.net.bindHost = cfg.bindHost
+			gwCfg.net.bindPort = gwPort
+			let gw = match runtime.LogicGateway.StartLocalWithWorker(gwCfg, coord, sched, worker) {
+				.Ok(g) => g
+				.Err(e) => {
+					sched.Drain("startup-rollback")
+					ShutdownRealms(realms, realmOrder, store, coord)
+					return .Err(e)
+				}
+			}
+
+			realms.Set(realmId, RealmNode{
+				realmId: realmId
+				scheduler: sched
+				worker: worker
+				gateway: gw
+			})
+			realmOrder.Push(realmId)
+			idx += 1
+		}
+
+		// Deterministic settlement event dispatcher routing each event to its home realm Scheduler.
+		let eventSeq = box atomic.I64.New(900000000)
+		let dispatchRealmEvent: (I64, I64, String, String) -> Unit = (realmId, playerId, eventName, payload) => {
+			let eid = (*eventSeq).FetchAdd(1)
+			if let .Some(node) = realms.Get(realmId) {
+				_ = spawn {
+					_ = node.scheduler.SubmitEvent(playerId, eid, eventName, payload)
+				}
+			}
+		}
+
+		let ticketSeq = box atomic.I64.New(1)
+		let issueSceneTicket: (I64, I64, String) -> String ! core.Error = (roomId, pid, hostAddr) => {
+			let seq = (*ticketSeq).FetchAdd(1)
+			let tok = "scene:ow:" + roomId.ToString() + ":" + pid.ToString() + ":" + seq.ToString()
+			try coord.IssueTicket(runtime.TicketRecord{
+				token: tok
+				kind: "scene"
+				playerId: pid
+				targetId: roomId
+				targetAddr: hostAddr
+				meta: "open-world"
+			}, 30000)
+			.Ok(tok)
+		}
+
+		let hostAHolder = box Option[runtime.SceneHost].None
+		let hostBHolder = box Option[runtime.SceneHost].None
+		let dynamicFactories = Mutex[Map[I64, DynamicRoomFactory]].New([:])
+
+		let onMonsterKill: (world.MonsterKillEvent) -> Unit = (ev) => {
+			let body = protocol.EncodeWorldMonsterKillEvent(ev.monsterId, ev.exp, ev.gold, ev.dropItemId, ev.dropQty)
+			dispatchRealmEvent(ev.realmId, ev.playerId, protocol.EVT_WORLD_MONSTER_KILL, body)
+		}
+		let onZoneEnter: ?((I64, I64, I64) -> Unit) = .Some((rid, pid, zoneRoomId) => { chatHub.SetZone(rid, pid, zoneRoomId) })
+
+		// 2x2 4-Zone Seamless Open World:
+		// Host A: NW (1001: [0,1000)x[0,1000)), SW (1003: [0,1000)x[1000,2000))
+		// Host B: NE (1002: [1000,2000)x[0,1000)), SE (1004: [1000,2000)x[1000,2000))
+		let zoneNW = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
+			roomId: world.ZONE_NW_ROOM_ID
+			minX: 0
+			maxX: world.ZONE_BOUNDARY_X
+			minY: 0
+			maxY: world.ZONE_BOUNDARY_Y
+			tickMs: 20
+			monsters: [world.MonsterSpawn{
+				id: 5001
+				x: 960
+				y: 960
+				maxHp: 90
+				atk: 14
+				defense: 4
+				exp: 120
+				gold: 50
+				dropItemId: 301
+				dropQty: 2
+				respawnMs: 3000
+			}]
+			onMonsterKill: onMonsterKill
+			issueHandoffTicket: issueSceneTicket
+			pushFn: (pids, kind, body) => {
+				if let .Some(h) = *hostAHolder {
+					h.PushToRoomPlayers(world.ZONE_NW_ROOM_ID, pids, kind, body)
+				}
+			}
+			handoffFn: (pid, nextAddr, nextRoomId, nextTok) => {
+				if let .Some(h) = *hostAHolder {
+					return h.RequestHandoff(world.ZONE_NW_ROOM_ID, pid, nextAddr, nextRoomId, nextTok)
+				}
+				false
+			}
+			onZoneEnter: onZoneEnter
+		})
+
+		let zoneNE = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
+			roomId: world.ZONE_NE_ROOM_ID
+			minX: world.ZONE_BOUNDARY_X
+			maxX: world.WORLD_MAX_X
+			minY: 0
+			maxY: world.ZONE_BOUNDARY_Y
+			tickMs: 20
+			monsters: [world.MonsterSpawn{
+				id: 5002
+				x: 1050
+				y: 50
+				maxHp: 90
+				atk: 18
+				defense: 5
+				exp: 200
+				gold: 90
+				dropItemId: 302
+				dropQty: 1
+				respawnMs: 3000
+			}]
+			onMonsterKill: onMonsterKill
+			issueHandoffTicket: issueSceneTicket
+			pushFn: (pids, kind, body) => {
+				if let .Some(h) = *hostBHolder {
+					h.PushToRoomPlayers(world.ZONE_NE_ROOM_ID, pids, kind, body)
+				}
+			}
+			handoffFn: (pid, nextAddr, nextRoomId, nextTok) => {
+				if let .Some(h) = *hostBHolder {
+					return h.RequestHandoff(world.ZONE_NE_ROOM_ID, pid, nextAddr, nextRoomId, nextTok)
+				}
+				false
+			}
+			onZoneEnter: onZoneEnter
+		})
+
+		let zoneSW = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
+			roomId: world.ZONE_SW_ROOM_ID
+			minX: 0
+			maxX: world.ZONE_BOUNDARY_X
+			minY: world.ZONE_BOUNDARY_Y
+			maxY: world.WORLD_MAX_Y
+			tickMs: 20
+			monsters: [world.MonsterSpawn{
+				id: 5003
+				x: 950
+				y: 1050
+				maxHp: 90
+				atk: 16
+				defense: 4
+				exp: 160
+				gold: 70
+				dropItemId: 303
+				dropQty: 1
+				respawnMs: 3000
+			}]
+			onMonsterKill: onMonsterKill
+			issueHandoffTicket: issueSceneTicket
+			pushFn: (pids, kind, body) => {
+				if let .Some(h) = *hostAHolder {
+					h.PushToRoomPlayers(world.ZONE_SW_ROOM_ID, pids, kind, body)
+				}
+			}
+			handoffFn: (pid, nextAddr, nextRoomId, nextTok) => {
+				if let .Some(h) = *hostAHolder {
+					return h.RequestHandoff(world.ZONE_SW_ROOM_ID, pid, nextAddr, nextRoomId, nextTok)
+				}
+				false
+			}
+			onZoneEnter: onZoneEnter
+		})
+
+		let zoneSE = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
+			roomId: world.ZONE_SE_ROOM_ID
+			minX: world.ZONE_BOUNDARY_X
+			maxX: world.WORLD_MAX_X
+			minY: world.ZONE_BOUNDARY_Y
+			maxY: world.WORLD_MAX_Y
+			tickMs: 20
+			monsters: [world.MonsterSpawn{
+				id: 5004
+				x: 1030
+				y: 1030
+				maxHp: 90
+				atk: 18
+				defense: 5
+				exp: 200
+				gold: 90
+				dropItemId: 302
+				dropQty: 1
+				respawnMs: 3000
+			}]
+			onMonsterKill: onMonsterKill
+			issueHandoffTicket: issueSceneTicket
+			pushFn: (pids, kind, body) => {
+				if let .Some(h) = *hostBHolder {
+					h.PushToRoomPlayers(world.ZONE_SE_ROOM_ID, pids, kind, body)
+				}
+			}
+			handoffFn: (pid, nextAddr, nextRoomId, nextTok) => {
+				if let .Some(h) = *hostBHolder {
+					return h.RequestHandoff(world.ZONE_SE_ROOM_ID, pid, nextAddr, nextRoomId, nextTok)
+				}
+				false
+			}
+			onZoneEnter: onZoneEnter
+		})
+
+		let clientHost = ClientHostForBind(cfg.bindHost)
+		var cfgA = runtime.SceneHostConfig.Default()
+		cfgA.hostId = "mmo-scene-host-a"
+		cfgA.net.bindHost = cfg.bindHost
+		cfgA.net.bindPort = 0
+		cfgA.net.advertiseHost = clientHost
+		cfgA.net.advertisePort = 0
+		cfgA.heartbeatMs = 200
+		cfgA.hostTtlMs = 3000
+
+		let hostA = match runtime.SceneHost.Start(cfgA, coord, (res) => {
+			if res.roomId == world.ZONE_NW_ROOM_ID { return zoneNW.BuildRoomEngine() }
+			if res.roomId == world.ZONE_SW_ROOM_ID { return zoneSW.BuildRoomEngine() }
+			let facOpt = box Option[DynamicRoomFactory].None
+			dynamicFactories.With((m) => {
+				*facOpt = m.Get(res.roomId)
+				_ = m.Delete(res.roomId)
+			})
+			match *facOpt {
+				.Some(fac) => match *hostAHolder {
+					.Some(h) => fac(h, res)
+					.None => .Err(core.Error.Internal("host-a-missing", "hostA not initialized"))
+				}
+				.None => .Err(core.Error.Invalid("unknown-room", "no room factory for room " + res.roomId.ToString()))
+			}
+		}, (_) => { .Ok(.()) }) {
+			.Ok(h) => h
+			.Err(e) => {
+				ShutdownRealms(realms, realmOrder, store, coord)
+				return .Err(e)
+			}
+		}
+		*hostAHolder = .Some(hostA)
+
+		var cfgB = runtime.SceneHostConfig.Default()
+		cfgB.hostId = "mmo-scene-host-b"
+		cfgB.net.bindHost = cfg.bindHost
+		cfgB.net.bindPort = 0
+		cfgB.net.advertiseHost = clientHost
+		cfgB.net.advertisePort = 0
+		cfgB.heartbeatMs = 200
+		cfgB.hostTtlMs = 3000
+
+		let hostB = match runtime.SceneHost.Start(cfgB, coord, (res) => {
+			if res.roomId == world.ZONE_NE_ROOM_ID { return zoneNE.BuildRoomEngine() }
+			if res.roomId == world.ZONE_SE_ROOM_ID { return zoneSE.BuildRoomEngine() }
+			let facOpt = box Option[DynamicRoomFactory].None
+			dynamicFactories.With((m) => {
+				*facOpt = m.Get(res.roomId)
+				_ = m.Delete(res.roomId)
+			})
+			match *facOpt {
+				.Some(fac) => match *hostBHolder {
+					.Some(h) => fac(h, res)
+					.None => .Err(core.Error.Internal("host-b-missing", "hostB not initialized"))
+				}
+				.None => .Err(core.Error.Invalid("unknown-room", "no room factory for room " + res.roomId.ToString()))
+			}
+		}, (_) => { .Ok(.()) }) {
+			.Ok(h) => h
+			.Err(e) => {
+				hostA.Drain()
+				ShutdownRealms(realms, realmOrder, store, coord)
+				return .Err(e)
+			}
+		}
+		*hostBHolder = .Some(hostB)
+
+		let hostAAddr = clientHost + ":" + hostA.Port().ToString()
+		let hostBAddr = clientHost + ":" + hostB.Port().ToString()
+
+		// Cross-link all 4 zones (cardinal + diagonal 4-way corner).
+		let linkNW = zoneNW.AsNeighborLink(hostAAddr)
+		let linkNE = zoneNE.AsNeighborLink(hostBAddr)
+		let linkSW = zoneSW.AsNeighborLink(hostAAddr)
+		let linkSE = zoneSE.AsNeighborLink(hostBAddr)
+
+		zoneNW.AddNeighbor(linkNE)
+		zoneNW.AddNeighbor(linkSW)
+		zoneNW.AddNeighbor(linkSE)
+
+		zoneNE.AddNeighbor(linkNW)
+		zoneNE.AddNeighbor(linkSW)
+		zoneNE.AddNeighbor(linkSE)
+
+		zoneSW.AddNeighbor(linkNW)
+		zoneSW.AddNeighbor(linkNE)
+		zoneSW.AddNeighbor(linkSE)
+
+		zoneSE.AddNeighbor(linkNW)
+		zoneSE.AddNeighbor(linkNE)
+		zoneSE.AddNeighbor(linkSW)
+
+		// Activate all 4 persistent Open World zones.
+		if let .Err(e) = ActivateZoneOnHost(hostA, cfgA.hostId, hostAAddr, world.ZONE_NW_ROOM_ID, "open-world-nw") {
+			hostB.Drain()
+			hostA.Drain()
+			ShutdownRealms(realms, realmOrder, store, coord)
+			return .Err(e)
+		}
+		if let .Err(e) = ActivateZoneOnHost(hostA, cfgA.hostId, hostAAddr, world.ZONE_SW_ROOM_ID, "open-world-sw") {
+			hostB.Drain()
+			hostA.Drain()
+			ShutdownRealms(realms, realmOrder, store, coord)
+			return .Err(e)
+		}
+		if let .Err(e) = ActivateZoneOnHost(hostB, cfgB.hostId, hostBAddr, world.ZONE_NE_ROOM_ID, "open-world-ne") {
+			hostB.Drain()
+			hostA.Drain()
+			ShutdownRealms(realms, realmOrder, store, coord)
+			return .Err(e)
+		}
+		if let .Err(e) = ActivateZoneOnHost(hostB, cfgB.hostId, hostBAddr, world.ZONE_SE_ROOM_ID, "open-world-se") {
+			hostB.Drain()
+			hostA.Drain()
+			ShutdownRealms(realms, realmOrder, store, coord)
+			return .Err(e)
+		}
+
+		// Start SceneGateway.
+		var sgCfg = runtime.GatewayConfig.Default(cfg.sceneGatewayPort)
+		sgCfg.nodeId = "mmo-scene-gw"
+		sgCfg.net.bindHost = cfg.bindHost
+		sgCfg.net.bindPort = cfg.sceneGatewayPort
+		let sceneGateway = match runtime.SceneGateway.Start(sgCfg) {
+			.Ok(sg) => sg
+			.Err(e) => {
+				hostB.Drain()
+				hostA.Drain()
+				ShutdownRealms(realms, realmOrder, store, coord)
+				return .Err(e)
+			}
+		}
+		let sceneGwAddr = clientHost + ":" + sceneGateway.Port().ToString()
+
+		// Build ScenePlacement targeting hostA & hostB.
+		let hostClient = runtime.HostControlClient{
+			prepare: (info, res) => {
+				if info.hostId == cfgA.hostId { return hostA.Prepare(res) }
+				if info.hostId == cfgB.hostId { return hostB.Prepare(res) }
+				.Err(core.Error.Invalid("unknown-host", "unknown scene host: " + info.hostId))
+			}
+			activate: (info, roomId) => {
+				if info.hostId == cfgA.hostId { return hostA.Activate(roomId) }
+				if info.hostId == cfgB.hostId { return hostB.Activate(roomId) }
+				.Err(core.Error.Invalid("unknown-host", "unknown scene host: " + info.hostId))
+			}
+			release: (info, roomId) => {
+				if info.hostId == cfgA.hostId { return hostA.Release(roomId) }
+				if info.hostId == cfgB.hostId { return hostB.Release(roomId) }
+				.Err(core.Error.Invalid("unknown-host", "unknown scene host: " + info.hostId))
+			}
+		}
+		let placement = runtime.ScenePlacement.New(runtime.PlacementConfig.Default(), coord, hostClient)
+
+		// Wire Matchmaker -> ScenePlacement -> PVE Dungeon / PVP Arena -> PUSH_MATCH_FOUND + Settlement.
+		matchmaker.SetOnMatchFormed((mf) => {
+			let roomId: I64 = 2000 + mf.matchId
+			let playerIds: List[I64] = []
+			for p in mf.players {
+				playerIds.Push(p.playerId)
+			}
+			let fac: DynamicRoomFactory = if mf.mode == "pve" {
+				let parts: List[world.ParticipantRef] = []
+				for p in mf.players {
+					let stats = LoadCombatStats(store, p.realmId, p.playerId)
+					parts.Push(world.ParticipantRef.WithStats(p.realmId, p.playerId, stats))
+				}
+				(host, res) => {
+					let hRef = host
+					world.NewPveDungeonRoom(world.PveDungeonConfig{
+						roomId: res.roomId
+						dungeonId: 1
+						bossId: 9001
+						bossMaxHp: 260
+						bossAtk: 24
+						bossDef: 6
+						exp: 300
+						gold: 150
+						rewardItemId: 401
+						rewardQty: 1
+						tickMs: 20
+						maxDurationMs: 60000
+						participants: parts
+						pushFn: (pids, kind, body) => { hRef.PushToRoomPlayers(res.roomId, pids, kind, body) }
+						onBossClear: (ev) => {
+							let body = protocol.EncodePveBossClearEvent(ev.dungeonId, ev.bossId, ev.exp, ev.gold, ev.rewardItemId, ev.rewardQty)
+							for pr in ev.participants {
+								dispatchRealmEvent(pr.realmId, pr.playerId, protocol.EVT_PVE_BOSS_CLEAR, body)
+							}
+						}
+					})
+				}
+			} else {
+				let parts: List[world.PvpParticipant] = []
+				for p in mf.players {
+					let stats = LoadCombatStats(store, p.realmId, p.playerId)
+					parts.Push(world.PvpParticipant.New(p.realmId, p.playerId, p.team, stats))
+				}
+				(host, res) => {
+					let hRef = host
+					world.NewPvpArenaRoom(world.PvpArenaConfig{
+						roomId: res.roomId
+						mode: mf.mode
+						winRatingDelta: 25
+						loseRatingDelta: -15
+						winGold: 100
+						loseGold: 20
+						tickMs: 20
+						maxDurationMs: 60000
+						participants: parts
+						pushFn: (pids, kind, body) => { hRef.PushToRoomPlayers(res.roomId, pids, kind, body) }
+						onPvpFinish: (ev) => {
+							for r in ev.results {
+								let body = protocol.EncodePvpMatchResultEvent(ev.mode, r.won, r.ratingDelta, r.gold)
+								dispatchRealmEvent(r.realmId, r.playerId, protocol.EVT_PVP_MATCH_RESULT, body)
+							}
+						}
+					})
+				}
+			}
+
+			dynamicFactories.With((m) => { m.Set(roomId, fac) })
+			if let .Err(_) = placement.PrepareRoom(roomId, playerIds, mf.mode) {
+				dynamicFactories.With((m) => {
+					_ = m.Delete(roomId)
+				})
+				return
+			}
+			let activated = match placement.ActivateRoom(roomId) {
+				.Ok(act) => act
+				.Err(_) => {
+					_ = placement.ReleaseRoom(roomId)
+					dynamicFactories.With((m) => {
+						_ = m.Delete(roomId)
+					})
+					return
+				}
+			}
+			for p in mf.players {
+				let tok = activated.tickets.Get(p.playerId) ?? ""
+				let body = protocol.EncodeMatchFoundPush(mf.matchId, mf.mode, roomId, activated.advertiseAddr, sceneGwAddr, tok, p.team)
+				_ = chatHub.PushToRealmPlayer(p.realmId, p.playerId, protocol.PUSH_MATCH_FOUND, body)
+			}
+		})
+
+		var probeOpt: ?runtime.ProbeServer = .None
+		if cfg.probePort >= 0 && realmOrder.Len() > 0 {
+			if let .Some(firstRealm) = realms.Get(realmOrder[0]) {
+				match runtime.ProbeServer.Start(cfg.bindHost, cfg.probePort, firstRealm.scheduler.health) {
+					.Ok(p) => {
+						probeOpt = .Some(p)
+					}
+					.Err(e) => {
+						sceneGateway.Drain()
+						hostB.Drain()
+						hostA.Drain()
+						ShutdownRealms(realms, realmOrder, store, coord)
+						return .Err(e)
+					}
+				}
+			}
+		}
+
+		.Ok(MmoCluster{
+			mode: cfg.mode
+			store: store
+			coord: coord
+			chatHub: chatHub
+			matchmaker: matchmaker
+			realms: realms
+			realmOrder: realmOrder
+			hostA: hostA
+			hostB: hostB
+			placement: placement
+			sceneGateway: sceneGateway
+			zoneNW: zoneNW
+			zoneNE: zoneNE
+			zoneSW: zoneSW
+			zoneSE: zoneSE
+			probe: probeOpt
+			bindHost: clientHost
+			hostAAddr: hostAAddr
+			hostBAddr: hostBAddr
+			ticketSeq: ticketSeq
+		})
+	}
+
+	pub fun StartMemory() -> MmoCluster ! core.Error {
+		var cfg = ClusterConfig.DefaultMemory()
+		cfg.bindHost = "127.0.0.1"
+		cfg.baseGatewayPort = 0
+		cfg.sceneGatewayPort = 0
+		cfg.probePort = 0
+		MmoCluster.Start(cfg)
+	}
+
+	pub fun StartMongoRedis(mongoCfg: mongo_adapter.Config, redisCfg: redis_adapter.Config) -> MmoCluster ! core.Error {
+		var cfg = ClusterConfig.DefaultMongoRedis()
+		cfg.bindHost = "127.0.0.1"
+		cfg.baseGatewayPort = 0
+		cfg.sceneGatewayPort = 0
+		cfg.probePort = 0
+		cfg.mongo = mongoCfg
+		cfg.redis = redisCfg
+		MmoCluster.Start(cfg)
+	}
+
+	pub fun Realm(self, realmId: I64) -> ?RealmNode {
+		self.realms.Get(realmId)
+	}
+
+	pub fun GatewayAddr(self, realmId: I64) -> String {
+		match self.realms.Get(realmId) {
+			.Some(node) => self.bindHost + ":" + node.Port().ToString()
+			.None => ""
+		}
+	}
+
+	pub fun SceneGatewayAddr(self) -> String {
+		self.bindHost + ":" + self.sceneGateway.Port().ToString()
+	}
+
+	pub fun SceneGatewayPort(self) -> I64 {
+		self.sceneGateway.Port()
+	}
+
+	pub fun IssueLoginTicket(self, playerId: I64, realmId: I64, token: String, ttlMs: I64) -> Unit ! core.Error {
+		self.coord.IssueTicket(runtime.TicketRecord{
+			token: token
+			kind: "logic"
+			playerId: playerId
+			targetId: realmId
+			targetAddr: ""
+			meta: ""
+		}, ttlMs)
+	}
+
+	/// Loads server-authoritative `CombatStats` for `(realmId, playerId)` from `Store`.
+	pub fun LoadPlayerCombatStats(self, realmId: I64, playerId: I64) -> world.CombatStats {
+		LoadCombatStats(self.store, realmId, playerId)
+	}
+
+	/// Pre-registers `(playerId, realmId, x, y)` with server-authoritative `CombatStats`
+	/// on the matching 2×2 quadrant (`NW`, `NE`, `SW`, `SE`) and issues a single-use scene ticket.
+	pub fun EnterOpenWorld(self, realmId: I64, playerId: I64, x: I64, y: I64) -> OpenWorldTicket ! core.Error {
+		let west = x < world.ZONE_BOUNDARY_X
+		let north = y < world.ZONE_BOUNDARY_Y
+		let stats = self.LoadPlayerCombatStats(realmId, playerId)
+
+		var roomId = world.ZONE_NW_ROOM_ID
+		var hostAddr = self.hostAAddr
+		if west && north {
+			roomId = world.ZONE_NW_ROOM_ID
+			hostAddr = self.hostAAddr
+			self.zoneNW.PrepareEntryWithStats(playerId, realmId, x, y, stats.maxHp, stats)
+		} else if !west && north {
+			roomId = world.ZONE_NE_ROOM_ID
+			hostAddr = self.hostBAddr
+			self.zoneNE.PrepareEntryWithStats(playerId, realmId, x, y, stats.maxHp, stats)
+		} else if west && !north {
+			roomId = world.ZONE_SW_ROOM_ID
+			hostAddr = self.hostAAddr
+			self.zoneSW.PrepareEntryWithStats(playerId, realmId, x, y, stats.maxHp, stats)
+		} else {
+			roomId = world.ZONE_SE_ROOM_ID
+			hostAddr = self.hostBAddr
+			self.zoneSE.PrepareEntryWithStats(playerId, realmId, x, y, stats.maxHp, stats)
+		}
+
+		let seq = (*self.ticketSeq).FetchAdd(1)
+		let token = "scene:ow:" + roomId.ToString() + ":" + playerId.ToString() + ":" + seq.ToString()
+		try self.coord.IssueTicket(runtime.TicketRecord{
+			token: token
+			kind: "scene"
+			playerId: playerId
+			targetId: roomId
+			targetAddr: hostAddr
+			meta: "open-world"
+		}, 30000)
+		.Ok(OpenWorldTicket{
+			roomId: roomId
+			hostAddr: hostAddr
+			gatewayAddr: self.SceneGatewayAddr()
+			token: token
+		})
+	}
+
+	pub fun Stop(self) {
+		self.Shutdown()
+	}
+
+	pub fun Shutdown(self) {
+		if let .Some(p) = self.probe {
+			p.Close()
+		}
+		self.sceneGateway.Drain()
+		self.hostB.Drain()
+		self.hostA.Drain()
+		ShutdownRealms(self.realms, self.realmOrder, self.store, self.coord)
+	}
+}
+
+fun ShutdownRealms(realms: Map[I64, RealmNode], order: List[I64], store: runtime.Store, coord: runtime.Coordinator) {
+	for rid in order {
+		if let .Some(node) = realms.Get(rid) {
+			node.gateway.Drain()
+			node.scheduler.Drain("cluster-shutdown")
+		}
+	}
+	store.Close()
+	coord.Close()
+}

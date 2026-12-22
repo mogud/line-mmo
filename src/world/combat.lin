@@ -1,0 +1,417 @@
+//! Pure deterministic, server-authoritative MMOARPG combat core.
+//!
+//! Zero client-supplied damage: all damage, crits, defense mitigation, shields,
+//! stun checks, cooldowns, range checks, and Bleed DOT ticks are computed
+//! strictly on the server from `CombatStats` and `SkillSpec`.
+
+import std.strings
+
+// ---------------------------------------------------------------------------
+// Skill IDs
+// ---------------------------------------------------------------------------
+
+pub const SKILL_BASIC: I64 = 1
+pub const SKILL_HEAVY_STUN: I64 = 2
+pub const SKILL_WHIRLWIND: I64 = 3
+pub const SKILL_HEAL_SHIELD: I64 = 4
+
+// ---------------------------------------------------------------------------
+// Stats, Skills, and Status Effects
+// ---------------------------------------------------------------------------
+
+pub struct CombatStats {
+	pub maxHp: I64
+	pub atk: I64
+	pub defense: I64
+	pub critRatePct: I64
+	pub moveSpeed: I64
+}
+
+/// Derives server-authoritative `CombatStats` from character level and power.
+pub fun CombatStatsFromPower(level: I64, power: I64) -> CombatStats {
+	let lvl = if level < 1 { 1 } else { level }
+	let pwr = if power < 0 { 0 } else { power }
+	var crit = 10 + lvl
+	if crit < 10 {
+		crit = 10
+	}
+	if crit > 50 {
+		crit = 50
+	}
+	CombatStats{
+		maxHp: 220 + lvl * 25 + pwr / 2
+		atk: 28 + lvl * 4 + pwr / 10
+		defense: 8 + lvl * 2 + pwr / 25
+		critRatePct: crit
+		moveSpeed: 80
+	}
+}
+
+pub struct SkillSpec {
+	pub id: I64
+	pub name: String
+	pub atkPct: I64
+	pub range: I64
+	pub cooldownMs: I64
+	pub isAoe: Bool
+	pub isSupport: Bool
+	pub stunMs: I64
+	pub bleedTicks: I64
+	pub bleedIntervalMs: I64
+	pub bleedAtkPct: I64
+	pub healMaxHpPct: I64
+	pub shieldMaxHpPct: I64
+	pub shieldDurationMs: I64
+}
+
+pub fun LookupSkill(skillId: I64) -> ?SkillSpec {
+	if skillId == SKILL_BASIC {
+		return .Some(SkillSpec{
+			id: SKILL_BASIC
+			name: "basic_strike"
+			atkPct: 100
+			range: 65
+			cooldownMs: 350
+			isAoe: false
+			isSupport: false
+			stunMs: 0
+			bleedTicks: 0
+			bleedIntervalMs: 0
+			bleedAtkPct: 0
+			healMaxHpPct: 0
+			shieldMaxHpPct: 0
+			shieldDurationMs: 0
+		})
+	}
+	if skillId == SKILL_HEAVY_STUN {
+		return .Some(SkillSpec{
+			id: SKILL_HEAVY_STUN
+			name: "heavy_crush"
+			atkPct: 165
+			range: 75
+			cooldownMs: 1800
+			isAoe: false
+			isSupport: false
+			stunMs: 800
+			bleedTicks: 3
+			bleedIntervalMs: 400
+			bleedAtkPct: 20
+			healMaxHpPct: 0
+			shieldMaxHpPct: 0
+			shieldDurationMs: 0
+		})
+	}
+	if skillId == SKILL_WHIRLWIND {
+		return .Some(SkillSpec{
+			id: SKILL_WHIRLWIND
+			name: "whirlwind"
+			atkPct: 120
+			range: 95
+			cooldownMs: 2000
+			isAoe: true
+			isSupport: false
+			stunMs: 0
+			bleedTicks: 0
+			bleedIntervalMs: 0
+			bleedAtkPct: 0
+			healMaxHpPct: 0
+			shieldMaxHpPct: 0
+			shieldDurationMs: 0
+		})
+	}
+	if skillId == SKILL_HEAL_SHIELD {
+		return .Some(SkillSpec{
+			id: SKILL_HEAL_SHIELD
+			name: "battle_mend"
+			atkPct: 0
+			range: 120
+			cooldownMs: 3500
+			isAoe: false
+			isSupport: true
+			stunMs: 0
+			bleedTicks: 0
+			bleedIntervalMs: 0
+			bleedAtkPct: 0
+			healMaxHpPct: 25
+			shieldMaxHpPct: 20
+			shieldDurationMs: 3000
+		})
+	}
+	.None
+}
+
+pub struct StatusEffects {
+	pub stunUntilMs: I64
+	pub shieldHp: I64
+	pub shieldUntilMs: I64
+	pub bleedDmg: I64
+	pub bleedTicksLeft: I64
+	pub bleedNextTickMs: I64
+	pub bleedIntervalMs: I64
+	pub bleedSourceId: I64
+	pub bleedSourceRealm: I64
+	pub cooldowns: Map[I64, I64]
+}
+
+def StatusEffects {
+	pub fun New() -> StatusEffects {
+		StatusEffects{
+			stunUntilMs: 0
+			shieldHp: 0
+			shieldUntilMs: 0
+			bleedDmg: 0
+			bleedTicksLeft: 0
+			bleedNextTickMs: 0
+			bleedIntervalMs: 400
+			bleedSourceId: 0
+			bleedSourceRealm: 0
+			cooldowns: [:]
+		}
+	}
+
+	pub fun IsStunned(self, nowMs: I64) -> Bool {
+		nowMs < self.stunUntilMs
+	}
+
+	pub fun CooldownReady(self, skillId: I64, nowMs: I64) -> Bool {
+		let readyAt = self.cooldowns.Get(skillId) ?? 0
+		nowMs >= readyAt
+	}
+
+	pub fun SetCooldown(var self, skillId: I64, readyAtMs: I64) {
+		self.cooldowns.Set(skillId, readyAtMs)
+	}
+
+	pub fun ApplyStun(var self, untilMs: I64) {
+		if untilMs > self.stunUntilMs {
+			self.stunUntilMs = untilMs
+		}
+	}
+
+	pub fun ApplyShield(var self, amount: I64, untilMs: I64) {
+		if amount > self.shieldHp {
+			self.shieldHp = amount
+		}
+		if untilMs > self.shieldUntilMs {
+			self.shieldUntilMs = untilMs
+		}
+	}
+
+	pub fun ApplyBleed(var self, dmgPerTick: I64, ticks: I64, intervalMs: I64, nowMs: I64, sourceId: I64, sourceRealmId: I64) {
+		if dmgPerTick <= 0 || ticks <= 0 { return }
+		let iv = if intervalMs < 1 { 400 } else { intervalMs }
+		self.bleedDmg = dmgPerTick
+		self.bleedTicksLeft = ticks
+		self.bleedIntervalMs = iv
+		self.bleedNextTickMs = nowMs + iv
+		self.bleedSourceId = sourceId
+		self.bleedSourceRealm = sourceRealmId
+	}
+
+	pub fun ClearAll(var self) {
+		self.stunUntilMs = 0
+		self.shieldHp = 0
+		self.shieldUntilMs = 0
+		self.bleedDmg = 0
+		self.bleedTicksLeft = 0
+		self.bleedNextTickMs = 0
+		self.bleedSourceId = 0
+		self.bleedSourceRealm = 0
+		let empty: Map[I64, I64] = [:]
+		self.cooldowns = empty
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Geometry & Movement Helpers
+// ---------------------------------------------------------------------------
+
+pub struct Point2D {
+	pub x: I64
+	pub y: I64
+}
+
+pub fun DistSq(x1: I64, y1: I64, x2: I64, y2: I64) -> I64 {
+	let dx = x2 - x1
+	let dy = y2 - y1
+	dx * dx + dy * dy
+}
+
+pub fun InRange(x1: I64, y1: I64, x2: I64, y2: I64, range: I64) -> Bool {
+	if range < 0 { return false }
+	DistSq(x1, y1, x2, y2) <= range * range
+}
+
+fun AbsDiff(v: I64) -> I64 {
+	if v < 0 {
+		-v
+	} else {
+		v
+	}
+}
+
+fun ISqrt(n: I64) -> I64 {
+	if n <= 0 { return 0 }
+	var x = n
+	var y = (x + 1) / 2
+	for y < x {
+		x = y
+		y = (x + n / x) / 2
+	}
+	x
+}
+
+/// Anti-speed-hack / anti-teleport movement clamp along the Euclidean vector.
+/// If `DistSq(cur, target) <= maxStep^2`, returns `target`; otherwise clamps to `maxStep`.
+pub fun ClampMoveStep(curX: I64, curY: I64, targetX: I64, targetY: I64, maxStep: I64) -> Point2D {
+	if maxStep <= 0 { return Point2D{ x: curX; y: curY } }
+	let dsq = DistSq(curX, curY, targetX, targetY)
+	if dsq <= maxStep * maxStep { return Point2D{ x: targetX; y: targetY } }
+	let dist = ISqrt(dsq)
+	if dist <= 0 { return Point2D{ x: curX; y: curY } }
+	let nx = curX + (targetX - curX) * maxStep / dist
+	let ny = curY + (targetY - curY) * maxStep / dist
+	Point2D{ x: nx; y: ny }
+}
+
+/// Moves `(curX, curY)` toward `(dstX, dstY)` by at most `maxStep` units along
+/// each axis without overshooting.
+pub fun StepToward(curX: I64, curY: I64, dstX: I64, dstY: I64, maxStep: I64) -> Point2D {
+	if maxStep <= 0 { return Point2D{ x: curX; y: curY } }
+	let dx = dstX - curX
+	let dy = dstY - curY
+	let adx = AbsDiff(dx)
+	let ady = AbsDiff(dy)
+	let maxAxis = if adx > ady { adx } else { ady }
+	if maxAxis <= maxStep { return Point2D{ x: dstX; y: dstY } }
+	let stepX = dx * maxStep / maxAxis
+	let stepY = dy * maxStep / maxAxis
+	Point2D{ x: curX + stepX; y: curY + stepY }
+}
+
+// ---------------------------------------------------------------------------
+// Damage, Crit, Shield Absorption & DOT Tick Engine
+// ---------------------------------------------------------------------------
+
+pub struct DamageCalc {
+	pub amount: I64
+	pub crit: Bool
+}
+
+/// Computes server-authoritative mitigated damage + deterministic crit.
+pub fun ComputeSkillDamage(attackerAtk: I64, skillAtkPct: I64, targetDef: I64, critRatePct: I64, seed: I64) -> DamageCalc {
+	let base = attackerAtk * skillAtkPct / 100
+	var mitigated = base - targetDef * 60 / 100
+	if mitigated < 1 {
+		mitigated = 1
+	}
+
+	let mixed = seed * 1103515245 + 12345 >> 16 & 1023
+	let roll = mixed % 100
+	let isCrit = critRatePct > 0 && roll < critRatePct
+	let finalDmg = if isCrit { mitigated * 150 / 100 } else { mitigated }
+	DamageCalc{ amount: if finalDmg < 1 { 1 } else { finalDmg }; crit: isCrit }
+}
+
+pub struct DamageOutcome {
+	pub rawDamage: I64
+	pub crit: Bool
+	pub absorbed: I64
+	pub hpLost: I64
+	pub remainingHp: I64
+	pub killed: Bool
+}
+
+/// Applies damage to `hp`, expiring stale shields and absorbing damage with any
+/// active shield before reducing `hp`.
+pub fun ApplyDamage(hp: I64, effects: ^StatusEffects, rawDmg: I64, crit: Bool, nowMs: I64) -> DamageOutcome {
+	if hp <= 0 {
+		return DamageOutcome{
+			rawDamage: rawDmg
+			crit: crit
+			absorbed: 0
+			hpLost: 0
+			remainingHp: 0
+			killed: false
+		}
+	}
+	if effects.shieldHp > 0 && nowMs >= effects.shieldUntilMs {
+		effects.shieldHp = 0
+	}
+	var rem = if rawDmg < 0 { 0 } else { rawDmg }
+	var absorbed: I64 = 0
+	if effects.shieldHp > 0 && rem > 0 {
+		if effects.shieldHp >= rem {
+			absorbed = rem
+			effects.shieldHp -= rem
+			rem = 0
+		} else {
+			absorbed = effects.shieldHp
+			rem -= effects.shieldHp
+			effects.shieldHp = 0
+		}
+	}
+	var nextHp = hp - rem
+	if nextHp < 0 {
+		nextHp = 0
+	}
+	let hpLost = hp - nextHp
+	DamageOutcome{
+		rawDamage: rawDmg
+		crit: crit
+		absorbed: absorbed
+		hpLost: hpLost
+		remainingHp: nextHp
+		killed: nextHp == 0
+	}
+}
+
+pub struct TickEffectOutcome {
+	pub bleedTicked: Bool
+	pub bleedDmg: I64
+	pub absorbed: I64
+	pub hpLost: I64
+	pub bleedSourceId: I64
+	pub killerRealmId: I64
+	pub remainingHp: I64
+	pub killed: Bool
+}
+
+/// Advances timed status effects (shield expiration and Bleed DOT ticks).
+/// Properly attributes Bleed DOT kills to `(bleedSourceId, killerRealmId)`.
+pub fun TickEffects(hp: I64, effects: ^StatusEffects, nowMs: I64) -> TickEffectOutcome {
+	if effects.shieldHp > 0 && nowMs >= effects.shieldUntilMs {
+		effects.shieldHp = 0
+	}
+	if hp <= 0 || effects.bleedTicksLeft <= 0 || nowMs < effects.bleedNextTickMs {
+		return TickEffectOutcome{
+			bleedTicked: false
+			bleedDmg: 0
+			absorbed: 0
+			hpLost: 0
+			bleedSourceId: 0
+			killerRealmId: 0
+			remainingHp: hp
+			killed: false
+		}
+	}
+	let src = effects.bleedSourceId
+	let srcRealm = effects.bleedSourceRealm
+	let dmg = effects.bleedDmg
+	let out = ApplyDamage(hp, effects, dmg, false, nowMs)
+	effects.bleedTicksLeft -= 1
+	effects.bleedNextTickMs += effects.bleedIntervalMs
+	if out.killed {
+		effects.bleedTicksLeft = 0
+	}
+	TickEffectOutcome{
+		bleedTicked: true
+		bleedDmg: dmg
+		absorbed: out.absorbed
+		hpLost: out.hpLost
+		bleedSourceId: src
+		killerRealmId: srcRealm
+		remainingHp: out.remainingHp
+		killed: out.killed
+	}
+}

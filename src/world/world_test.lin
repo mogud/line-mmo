@@ -1,0 +1,1041 @@
+//! Integration and unit tests for M2.5 server-authoritative ARPG combat:
+//! - Combat engine (4 skills, CD, range, stun, shield absorption, bleed DOT kill attribution)
+//! - Seamless Open World (Monster AI aggro/chase/attack, player death & respawn, AoE, cross-host HP/stats handoff)
+//! - Cross-Realm PVE Dungeon (Phase 2 enrage, telegraphed AoE dodge, ally heal/shield, clear & wipe)
+//! - Cross-Realm PVP Arena (`1v1`, `2v2`, `3v3` real positioning + 4-skill combat)
+
+@file:When(BuildTarget.IS_TEST)
+
+import line.adapters.memory
+import line.core
+import line.runtime
+import line.transport
+import std.strings
+import std.testing
+
+fun ReadUntilKind(conn: transport.Conn, wantKind: String, maxFrames: I64) -> core.Frame ! core.Error {
+	var i: I64 = 0
+	for i < maxFrames {
+		let f = try conn.ReadFrame()
+		if f.kind == wantKind { return .Ok(f) }
+		i += 1
+	}
+	.Err(core.Error.Internal("read-until", "did not receive frame kind: " + wantKind))
+}
+
+fun ReadUntilKindContaining(conn: transport.Conn, wantKind: String, substr: String, maxFrames: I64) -> core.Frame ! core.Error {
+	var i: I64 = 0
+	for i < maxFrames {
+		let f = try conn.ReadFrame()
+		if f.kind == wantKind && f.body.Contains(substr) { return .Ok(f) }
+		i += 1
+	}
+	.Err(core.Error.Internal("read-until", "did not receive frame " + wantKind + " containing: " + substr))
+}
+
+@Test
+fun TestCombatEngineSkillsCooldownRangeStunShieldBleed(t: ^testing.Test) {
+	let stats = CombatStatsFromPower(10, 400)
+	t.Assert(stats.maxHp == 670 && stats.atk == 108 && stats.defense == 44 && stats.critRatePct == 20, "CombatStatsFromPower formula mismatch")
+
+	// Verify all 4 skills exist and have expected ranges/CDs.
+	let s1 = match LookupSkill(SKILL_BASIC) {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing SKILL_BASIC")
+			return
+		}
+	}
+	let s2 = match LookupSkill(SKILL_HEAVY_STUN) {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing SKILL_HEAVY_STUN")
+			return
+		}
+	}
+	let s3 = match LookupSkill(SKILL_WHIRLWIND) {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing SKILL_WHIRLWIND")
+			return
+		}
+	}
+	let s4 = match LookupSkill(SKILL_HEAL_SHIELD) {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing SKILL_HEAL_SHIELD")
+			return
+		}
+	}
+	t.Assert(s1.range == 65 && s2.stunMs == 800 && s3.isAoe && s4.isSupport, "skill specs mismatch")
+	t.Assert(InRange(0, 0, 60, 0, s1.range) && !InRange(0, 0, 80, 0, s1.range), "InRange check failed")
+
+	// Cooldown, Stun, Shield absorption, and Bleed DOT kill attribution.
+	let eff = box StatusEffects.New()
+	t.Assert((*eff).CooldownReady(SKILL_BASIC, 0), "initial cooldown should be ready")
+	(*eff).SetCooldown(SKILL_BASIC, 350)
+	t.Assert(!(*eff).CooldownReady(SKILL_BASIC, 200), "cooldown should block before 350ms")
+	t.Assert((*eff).CooldownReady(SKILL_BASIC, 350), "cooldown should be ready at 350ms")
+
+	(*eff).ApplyStun(800)
+	t.Assert((*eff).IsStunned(500) && !(*eff).IsStunned(800), "stun window check failed")
+
+	(*eff).ApplyShield(50, 3000)
+	let d1 = ApplyDamage(100, eff, 70, false, 1000)
+	t.Assert(d1.absorbed == 50 && d1.hpLost == 20 && d1.remainingHp == 80 && !d1.killed, "shield must absorb 50 before hp")
+	t.Assert((*eff).shieldHp == 0, "shield should be depleted")
+
+	// Bleed DOT ticks 3 times and kills target, attributing kill to (sourceId=777, realmId=2).
+	(*eff).ApplyBleed(30, 3, 400, 1000, 777, 2)
+	let t0 = TickEffects(80, eff, 1200)
+	t.Assert(!t0.bleedTicked && t0.remainingHp == 80, "bleed should not tick early")
+	let t1 = TickEffects(80, eff, 1400)
+	t.Assert(t1.bleedTicked && t1.hpLost == 30 && t1.remainingHp == 50 && !t1.killed, "bleed tick 1 mismatch")
+	let t2 = TickEffects(50, eff, 1800)
+	t.Assert(t2.bleedTicked && t2.hpLost == 30 && t2.remainingHp == 20 && !t2.killed, "bleed tick 2 mismatch")
+	let t3 = TickEffects(20, eff, 2200)
+	t.Assert(t3.bleedTicked && t3.killed && t3.remainingHp == 0 && t3.bleedSourceId == 777 && t3.killerRealmId == 2, "bleed tick 3 must attribute kill to (777, realm 2)")
+
+	// ClampMoveStep anti-speed-hack check.
+	let cOk = ClampMoveStep(100, 100, 150, 100, 160)
+	t.Assert(cOk.x == 150 && cOk.y == 100, "in-range move should not clamp")
+	let cClamp = ClampMoveStep(100, 100, 1100, 100, 160)
+	t.Assert(cClamp.x == 260 && cClamp.y == 100, "speed-hack move must clamp to maxStep=160")
+}
+
+@Test
+fun TestSeamlessOpenWorldMonsterAiPlayerDeathRespawnAndHandoff(t: ^testing.Test) {
+	let memCoord = memory.MemoryCoordinator.New()
+	let coord = memCoord.Coordinator()
+	let killsCh = Channel[MonsterKillEvent].New(4)
+
+	let hostAHolder = box Option[runtime.SceneHost].None
+	let hostBHolder = box Option[runtime.SceneHost].None
+
+	let issueTicket: (I64, I64, String) -> String ! core.Error = (roomId, pid, hostAddr) => {
+		let tok = "scene:ow:" + roomId.ToString() + ":" + pid.ToString()
+		try coord.IssueTicket(runtime.TicketRecord{
+			token: tok
+			kind: "scene"
+			playerId: pid
+			targetId: roomId
+			targetAddr: hostAddr
+			meta: "open-world"
+		}, 15000)
+		.Ok(tok)
+	}
+
+	let zoneA = OpenWorldZone.New(OpenWorldZoneConfig{
+		roomId: ZONE_A_ROOM_ID
+		minX: 0
+		maxX: ZONE_BOUNDARY_X
+		minY: 0
+		maxY: 1000
+		tickMs: 20
+		monsters: [MonsterSpawn{
+			id: 5001
+			x: 120
+			y: 100
+			maxHp: 140
+			atk: 90
+			defense: 5
+			exp: 120
+			gold: 50
+			dropItemId: 301
+			dropQty: 2
+			respawnMs: 5000
+		}, MonsterSpawn{
+			id: 5003
+			x: 150
+			y: 100
+			maxHp: 120
+			atk: 20
+			defense: 5
+			exp: 80
+			gold: 30
+			dropItemId: 303
+			dropQty: 1
+			respawnMs: 5000
+		}]
+		onMonsterKill: (ev) => {
+			_ = killsCh.TrySend(ev)
+		}
+		onZoneEnter: .None
+		issueHandoffTicket: issueTicket
+		pushFn: (pids, kind, body) => {
+			if let .Some(h) = *hostAHolder {
+				h.PushToRoomPlayers(ZONE_A_ROOM_ID, pids, kind, body)
+			}
+		}
+		handoffFn: (pid, nextAddr, nextRoomId, nextTok) => {
+			if let .Some(h) = *hostAHolder {
+				return h.RequestHandoff(ZONE_A_ROOM_ID, pid, nextAddr, nextRoomId, nextTok)
+			}
+			false
+		}
+	})
+
+	let zoneB = OpenWorldZone.New(OpenWorldZoneConfig{
+		roomId: ZONE_B_ROOM_ID
+		minX: ZONE_BOUNDARY_X
+		maxX: 2000
+		minY: 0
+		maxY: 1000
+		tickMs: 20
+		monsters: [MonsterSpawn{
+			id: 5002
+			x: 1060
+			y: 50
+			maxHp: 100
+			atk: 25
+			defense: 5
+			exp: 200
+			gold: 90
+			dropItemId: 302
+			dropQty: 1
+			respawnMs: 5000
+		}]
+		onMonsterKill: (ev) => {
+			_ = killsCh.TrySend(ev)
+		}
+		onZoneEnter: .None
+		issueHandoffTicket: issueTicket
+		pushFn: (pids, kind, body) => {
+			if let .Some(h) = *hostBHolder {
+				h.PushToRoomPlayers(ZONE_B_ROOM_ID, pids, kind, body)
+			}
+		}
+		handoffFn: (pid, nextAddr, nextRoomId, nextTok) => {
+			if let .Some(h) = *hostBHolder {
+				return h.RequestHandoff(ZONE_B_ROOM_ID, pid, nextAddr, nextRoomId, nextTok)
+			}
+			false
+		}
+	})
+
+	var cfgA = runtime.SceneHostConfig.Default()
+	cfgA.hostId = "ow-host-a"
+	cfgA.net.bindHost = "127.0.0.1"
+	cfgA.net.bindPort = 0
+	cfgA.net.advertiseHost = "127.0.0.1"
+	cfgA.net.advertisePort = 0
+	cfgA.heartbeatMs = 200
+	cfgA.hostTtlMs = 2000
+
+	let hostA = match runtime.SceneHost.Start(cfgA, coord, (_) => { zoneA.BuildRoomEngine() }, (_) => { .Ok(.()) }) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	*hostAHolder = .Some(hostA)
+	defer {
+		hostA.Drain()
+	}
+
+	var cfgB = runtime.SceneHostConfig.Default()
+	cfgB.hostId = "ow-host-b"
+	cfgB.net.bindHost = "127.0.0.1"
+	cfgB.net.bindPort = 0
+	cfgB.net.advertiseHost = "127.0.0.1"
+	cfgB.net.advertisePort = 0
+	cfgB.heartbeatMs = 200
+	cfgB.hostTtlMs = 2000
+
+	let hostB = match runtime.SceneHost.Start(cfgB, coord, (_) => { zoneB.BuildRoomEngine() }, (_) => { .Ok(.()) }) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	*hostBHolder = .Some(hostB)
+	defer {
+		hostB.Drain()
+	}
+
+	zoneA.SetNeighbor(zoneB.AsNeighborLink(hostB.AdvertiseAddr()))
+	zoneB.SetNeighbor(zoneA.AsNeighborLink(hostA.AdvertiseAddr()))
+
+	_ = hostA.Prepare(runtime.RoomReservation{
+		roomId: ZONE_A_ROOM_ID
+		hostId: cfgA.hostId
+		advertiseAddr: hostA.AdvertiseAddr()
+		controlAddr: hostA.AdvertiseAddr()
+		ttlMs: 10000
+		players: []
+		meta: "zone-a"
+	})
+	_ = hostA.Activate(ZONE_A_ROOM_ID)
+	_ = hostB.Prepare(runtime.RoomReservation{
+		roomId: ZONE_B_ROOM_ID
+		hostId: cfgB.hostId
+		advertiseAddr: hostB.AdvertiseAddr()
+		controlAddr: hostB.AdvertiseAddr()
+		ttlMs: 10000
+		players: []
+		meta: "zone-b"
+	})
+	_ = hostB.Activate(ZONE_B_ROOM_ID)
+
+	var sgCfg = runtime.GatewayConfig.Default(0)
+	sgCfg.net.bindHost = "127.0.0.1"
+	sgCfg.net.bindPort = 0
+	let sg = match runtime.SceneGateway.Start(sgCfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		sg.Drain()
+	}
+
+	// Player 102 (fragile) stands near monster 5001 so monster AI aggros, attacks, kills 102 -> 102 respawns!
+	let fragileStats = CombatStats{
+		maxHp: 60
+		atk: 20
+		defense: 0
+		critRatePct: 10
+		moveSpeed: 80
+	}
+	zoneA.PrepareEntryWithStats(102, 1, 105, 100, 60, fragileStats)
+	let tok102 = match issueTicket(ZONE_A_ROOM_ID, 102, hostA.AdvertiseAddr()) {
+		.Ok(tk) => tk
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let c2 = match transport.Conn.Dial("127.0.0.1", sg.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c2.Close()
+	}
+	_ = c2.WriteFrame(core.Frame{
+		kind: "enter"
+		id: ZONE_A_ROOM_ID
+		body: hostA.AdvertiseAddr() + "\n102\n" + tok102
+	})
+	match c2.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "bound", "c2 expected bound")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Monster 5001 AI aggros & kills fragile player 102.
+	match ReadUntilKind(c2, "player_dead", 15) {
+		.Ok(f) => t.Assert(f.body.Contains("\"playerId\":102"), "expected player 102 killed by monster AI")
+		.Err(e) => t.Fail("monster AI did not kill fragile player 102: " + e.ToString())
+	}
+	// Player 102 respawns via op=respawn.
+	_ = c2.WriteFrame(core.Frame{ kind: "in"; id: 1; body: EncodeRespawnInput() })
+	match ReadUntilKind(c2, "state", 10) {
+		.Ok(f) => t.Assert(f.body.Contains("player_respawn") && f.body.Contains("\"hp\":60"), "expected player 102 respawn at full hp=60")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Player 101 (strong hero) enters Zone A with partial HP (320 / 500) and kills monsters with Whirlwind AoE + Heal/Shield.
+	let heroStats = CombatStats{
+		maxHp: 500
+		atk: 120
+		defense: 20
+		critRatePct: 25
+		moveSpeed: 80
+	}
+	zoneA.PrepareEntryWithStats(101, 1, 130, 100, 320, heroStats)
+	let tok101 = match issueTicket(ZONE_A_ROOM_ID, 101, hostA.AdvertiseAddr()) {
+		.Ok(tk) => tk
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let c1 = match transport.Conn.Dial("127.0.0.1", sg.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c1.Close()
+	}
+	_ = c1.WriteFrame(core.Frame{
+		kind: "enter"
+		id: ZONE_A_ROOM_ID
+		body: hostA.AdvertiseAddr() + "\n101\n" + tok101
+	})
+	match c1.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "bound" && f.body.Contains("\"hp\":320"), "c1 expected bound hp=320")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Cast Battle Mend (heal + shield) on self.
+	_ = c1.WriteFrame(core.Frame{ kind: "in"; id: 1; body: EncodeCastInput(SKILL_HEAL_SHIELD, 0) })
+	match ReadUntilKind(c1, "state", 10) {
+		.Ok(f) => t.Assert(f.body.Contains("\"shieldHp\":100") && f.body.Contains("\"targetHp\":445"), "expected heal +125 to 445 and shield=100, got: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Cast Whirlwind AoE hitting BOTH monster 5001 & 5003 (120 * 120% = 144 -> kills both!).
+	_ = c1.WriteFrame(core.Frame{ kind: "in"; id: 2; body: EncodeCastInput(SKILL_WHIRLWIND, 0) })
+	match ReadUntilKind(c1, "state", 15) {
+		.Ok(f) => t.Assert(f.body.Contains("5001") && f.body.Contains("5003"), "whirlwind AoE must hit both 5001 and 5003, got: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let k1Ok = match <-killsCh {
+		.Some(_) => true
+		.None => false
+	}
+	let k2Ok = match <-killsCh {
+		.Some(_) => true
+		.None => false
+	}
+	t.Assert(k1Ok && k2Ok, "expected 2 monster kill settlement events from Whirlwind AoE")
+
+	// Walk across x=1000 boundary (step within maxStep=160) -> seamless cross-host handoff to Zone B carrying HP=445 & atk=120!
+	let handoffMoves = [EncodeMoveInput(280, 100), EncodeMoveInput(430, 100), EncodeMoveInput(580, 100), EncodeMoveInput(730, 100), EncodeMoveInput(880, 100), EncodeMoveInput(980, 50)]
+	var moveSeq: I64 = 3
+	for mv in handoffMoves {
+		_ = c1.WriteFrame(core.Frame{ kind: "in"; id: moveSeq; body: mv })
+		_ = ReadUntilKind(c1, "state", 10)
+		moveSeq += 1
+	}
+	_ = c1.WriteFrame(core.Frame{ kind: "in"; id: moveSeq; body: EncodeMoveInput(1050, 50) })
+	match ReadUntilKind(c1, "bound", 15) {
+		.Ok(f) => {
+			t.Assert(f.id == ZONE_B_ROOM_ID, "c1 expected seamless handoff to Zone B (1002)")
+			t.Assert(f.body.Contains("\"zone\":1002") && f.body.Contains("\"hp\":445") && f.body.Contains("\"atk\":120"), "handoff must preserve HP=445 & atk=120, got: " + f.body)
+		}
+		.Err(e) => t.Fail("handoff to Zone B failed: " + e.ToString())
+	}
+
+	// Kill monster 5002 in Zone B on the SAME unbroken TCP connection using SKILL_HEAVY_STUN.
+	_ = c1.WriteFrame(core.Frame{ kind: "in"; id: 1; body: EncodeCastInput(SKILL_HEAVY_STUN, 5002) })
+	match ReadUntilKind(c1, "state", 10) {
+		.Ok(f) => t.Assert(f.id == ZONE_B_ROOM_ID && f.body.Contains("\"targetHp\":0"), "expected monster 5002 killed in Zone B")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match <-killsCh {
+		.Some(ev) => t.Assert(ev.monsterId == 5002 && ev.playerId == 101 && ev.dropItemId == 302, "Zone B kill event mismatch")
+		.None => t.Fail("missing Zone B kill event")
+	}
+}
+
+@Test
+fun TestCrossRealmPveDungeonBossPhasesAoeDodgeAndWipe(t: ^testing.Test) {
+	// Part A: 3 cross-realm players trigger Phase 2 enrage, dodge Boss AoE, heal teammate, and clear Boss.
+	let clearCh = Channel[BossClearEvent].New(1)
+	let events = box List[String].New()
+	let pStats = CombatStats{
+		maxHp: 400
+		atk: 80
+		defense: 15
+		critRatePct: 10
+		moveSpeed: 80
+	}
+	let participants = [ParticipantRef.WithStats(1, 201, pStats), ParticipantRef.WithStats(1, 202, pStats), ParticipantRef.WithStats(2, 203, pStats)]
+
+	var eng = match NewPveDungeonRoom(PveDungeonConfig{
+		roomId: 3001
+		dungeonId: 9001
+		bossId: 9901
+		bossMaxHp: 400
+		bossAtk: 40
+		bossDef: 10
+		exp: 500
+		gold: 250
+		rewardItemId: 401
+		rewardQty: 1
+		tickMs: 50
+		maxDurationMs: 10000
+		participants: participants
+		pushFn: (_, kind, body) => { (*events).Push(kind + ":" + body) }
+		onBossClear: (ev) => {
+			_ = clearCh.TrySend(ev)
+		}
+	}) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	for p in participants {
+		_ = eng.Bind(p.playerId)
+	}
+
+	// Player 201 & 202 cast SKILL_HEAVY_STUN (80 * 165% - 6 = 126 dmg each -> boss drops below 50% -> Phase 2!).
+	_ = eng.Input(201, 1, 1, EncodeCastInput(SKILL_HEAVY_STUN, 9901))
+	_ = eng.Input(202, 1, 1, EncodeCastInput(SKILL_HEAVY_STUN, 9901))
+
+	var sawPhase2 = false
+	for ev in *events {
+		if ev.Contains("boss_phase") && ev.Contains("\"phase\":2") {
+			sawPhase2 = true
+		}
+	}
+	t.Assert(sawPhase2, "expected Boss Phase 2 enrage broadcast below 50% HP")
+
+	// Advance time to trigger Boss AoE warning (1600ms), then move all players far away to (0, 0) to dodge!
+	var step = 0
+	for step < 32 {
+		_ = eng.Step(50)
+		step += 1
+	}
+	var sawAoeWarn = false
+	for ev in *events {
+		if ev.Contains("boss_aoe_warn") {
+			sawAoeWarn = true
+		}
+	}
+	t.Assert(sawAoeWarn, "expected boss_aoe_warn broadcast")
+
+	// Dodge AoE by moving outside radius 90, then heal teammate 201.
+	_ = eng.Input(201, 1, 2, EncodeMoveInput(0, 0))
+	_ = eng.Input(202, 1, 2, EncodeMoveInput(0, 0))
+	_ = eng.Input(203, 1, 1, EncodeMoveInput(0, 0))
+	match eng.Input(203, 1, 2, EncodeCastInput(SKILL_HEAL_SHIELD, 201)) {
+		.Ok(.Some(rep)) => t.Assert(rep.Contains("\"shieldHp\":80"), "expected teammate shield=80")
+		_ => t.Fail("teammate heal/shield failed")
+	}
+
+	// Step past AoE detonation (500ms windup) -> hit list MUST be empty []!
+	step = 0
+	for step < 12 {
+		_ = eng.Step(50)
+		step += 1
+	}
+	var sawDodgedAoe = false
+	for ev in *events {
+		if ev.Contains("boss_aoe_hit") && ev.Contains("\"hits\":[]") {
+			sawDodgedAoe = true
+		}
+	}
+	t.Assert(sawDodgedAoe, "all players moved outside radius 90 and should dodge Boss AoE (hits:[])")
+
+	// Move back in and finish Boss.
+	_ = eng.Input(201, 1, 3, EncodeMoveInput(160, 200))
+	_ = eng.Input(201, 1, 4, EncodeCastInput(SKILL_WHIRLWIND, 0))
+	_ = eng.Input(202, 1, 3, EncodeMoveInput(160, 200))
+	_ = eng.Input(202, 1, 4, EncodeCastInput(SKILL_WHIRLWIND, 0))
+	match eng.Step(50) {
+		.Some(out) => t.Assert(out.reason == "dungeon_cleared", "expected dungeon_cleared, got: " + out.reason)
+		.None => t.Fail("expected boss defeated and room sealed")
+	}
+	match <-clearCh {
+		.Some(ev) => t.Assert(ev.participants.Len() == 3 && ev.participants[2].realmId == 2, "BossClearEvent realmIds mismatch")
+		.None => t.Fail("missing BossClearEvent")
+	}
+
+	// Part B: Stationary weak player gets wiped -> dungeon_wiped, ZERO onBossClear!
+	let wipeCleared = box false
+	let weakStats = CombatStats{
+		maxHp: 70
+		atk: 10
+		defense: 0
+		critRatePct: 0
+		moveSpeed: 80
+	}
+	var wipeEng = match NewPveDungeonRoom(PveDungeonConfig{
+		roomId: 3002
+		dungeonId: 9001
+		bossId: 9901
+		bossMaxHp: 1000
+		bossAtk: 90
+		bossDef: 10
+		exp: 500
+		gold: 250
+		rewardItemId: 401
+		rewardQty: 1
+		tickMs: 100
+		maxDurationMs: 10000
+		participants: [ParticipantRef.WithStats(1, 299, weakStats)]
+		pushFn: (_, _, _) => {}
+		onBossClear: (_) => {
+			*wipeCleared = true
+		}
+	}) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = wipeEng.Bind(299)
+	var wiped = false
+	var wStep = 0
+	for wStep < 30 {
+		if let .Some(out) = wipeEng.Step(100) {
+			t.Assert(out.reason == "dungeon_wiped", "expected dungeon_wiped, got: " + out.reason)
+			wiped = true
+			break
+		}
+		wStep += 1
+	}
+	t.Assert(wiped && !(*wipeCleared), "stationary weak player must wipe with 0 boss rewards")
+}
+
+fun RunPvpRealCombatMode(t: ^testing.Test, mode: String, roomId: I64, roster: List[PvpParticipant]) {
+	let finishCh = Channel[PvpFinishEvent].New(1)
+	var eng = match NewPvpArenaRoom(PvpArenaConfig{
+		roomId: roomId
+		mode: mode
+		winRatingDelta: 25
+		loseRatingDelta: -15
+		winGold: 150
+		loseGold: 30
+		tickMs: 50
+		maxDurationMs: 20000
+		participants: roster
+		pushFn: (_, _, _) => {}
+		onPvpFinish: (ev) => {
+			_ = finishCh.TrySend(ev)
+		}
+	}) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(mode + " NewPvpArenaRoom failed: " + e.ToString())
+			return
+		}
+	}
+
+	for p in roster {
+		_ = eng.Bind(p.playerId)
+	}
+
+	let attackerId = roster[0].playerId
+	let firstEnemyId = roster[roster.Len() - 1].playerId
+
+	// Initially Team 1 (x=100) and Team 2 (x=220) are 120 units apart -> SKILL_BASIC (range 65) rejected out-of-range!
+	match eng.Input(attackerId, 1, 1, EncodeCastInput(SKILL_BASIC, firstEnemyId)) {
+		.Err(e) => t.Assert(e.code == "out-of-range", mode + " expected out-of-range before moving")
+		_ => t.Fail(mode + " expected out-of-range rejection")
+	}
+
+	// Move attacker into melee/AoE range of Team 2 (x=190, y=220).
+	_ = eng.Input(attackerId, 1, 2, EncodeMoveInput(190, 220))
+
+	// Cast SKILL_HEAVY_STUN on firstEnemyId -> stuns enemy so enemy's cast is rejected as "stunned"!
+	match eng.Input(attackerId, 1, 3, EncodeCastInput(SKILL_HEAVY_STUN, firstEnemyId)) {
+		.Ok(.Some(_)) => {}
+		_ => t.Fail(mode + " SKILL_HEAVY_STUN failed")
+	}
+	match eng.Input(firstEnemyId, 1, 1, EncodeMoveInput(250, 250)) {
+		.Err(e) => t.Assert(e.code == "stunned", mode + " stunned enemy must not move")
+		_ => t.Fail(mode + " expected stunned rejection on enemy move")
+	}
+
+	// Cast SKILL_HEAL_SHIELD on self, then SKILL_WHIRLWIND AoE hitting all Team 2 members!
+	_ = eng.Input(attackerId, 1, 4, EncodeCastInput(SKILL_HEAL_SHIELD, 0))
+	match eng.Input(attackerId, 1, 5, EncodeCastInput(SKILL_WHIRLWIND, 0)) {
+		.Ok(.Some(rep)) => t.Assert(rep.Contains("\"hits\":["), mode + " expected whirlwind hits")
+		_ => t.Fail(mode + " whirlwind failed")
+	}
+
+	// Step ticks & cast basic/whirlwind until Team 2 is eliminated.
+	var seq: I64 = 6
+	var sealed = false
+	var iter = 0
+	for iter < 40 && !sealed {
+		if let .Some(out) = eng.Step(500) {
+			t.Assert(out.reason == "pvp_finished" && out.settlementPayload.Contains("\"winningTeam\":1"), mode + " expected Team 1 victory")
+			sealed = true
+			break
+		}
+		// Cast SKILL_WHIRLWIND whenever CD is ready to finish all enemies.
+		if iter % 4 == 0 {
+			_ = eng.Input(attackerId, 1, seq, EncodeCastInput(SKILL_WHIRLWIND, 0))
+			seq += 1
+		}
+		iter += 1
+	}
+	t.Assert(sealed, mode + " match must finish and seal")
+
+	match <-finishCh {
+		.Some(ev) => {
+			t.Assert(ev.mode == mode && ev.winningTeam == 1 && ev.results.Len() == roster.Len(), mode + " PvpFinishEvent mismatch")
+			for r in ev.results {
+				if r.team == 1 {
+					t.Assert(r.won && r.ratingDelta == 25 && r.gold == 150, mode + " winner result mismatch")
+				} else {
+					t.Assert(!r.won && r.ratingDelta == -15 && r.gold == 30, mode + " loser result mismatch")
+				}
+			}
+		}
+		.None => t.Fail(mode + " missing PvpFinishEvent")
+	}
+}
+
+@Test
+fun TestCrossRealmPvpArena1v1And2v2And3v3RealCombat(t: ^testing.Test) {
+	let strong = CombatStats{
+		maxHp: 400
+		atk: 110
+		defense: 15
+		critRatePct: 20
+		moveSpeed: 80
+	}
+	let target = CombatStats{
+		maxHp: 320
+		atk: 40
+		defense: 5
+		critRatePct: 10
+		moveSpeed: 80
+	}
+
+	RunPvpRealCombatMode(t, "1v1", 4001, [PvpParticipant.New(1, 11, 1, strong), PvpParticipant.New(2, 21, 2, target)])
+	RunPvpRealCombatMode(t, "2v2", 4002, [PvpParticipant.New(1, 11, 1, strong), PvpParticipant.New(2, 12, 1, strong), PvpParticipant.New(1, 21, 2, target), PvpParticipant.New(2, 22, 2, target)])
+	RunPvpRealCombatMode(t, "3v3", 4003, [PvpParticipant.New(1, 11, 1, strong), PvpParticipant.New(2, 12, 1, strong), PvpParticipant.New(1, 13, 1, strong), PvpParticipant.New(2, 21, 2, target), PvpParticipant.New(1, 22, 2, target), PvpParticipant.New(2, 23, 2, target)])
+}
+
+@Test
+fun TestFourZoneCornerGhostVisibilityHysteresisAndDiagonalHandoff(t: ^testing.Test) {
+	let memCoord = memory.MemoryCoordinator.New()
+	let coord = memCoord.Coordinator()
+	let zoneEnterCh = Channel[String].New(16)
+
+	let hostAHolder = box Option[runtime.SceneHost].None
+	let hostBHolder = box Option[runtime.SceneHost].None
+
+	let issueTicket: (I64, I64, String) -> String ! core.Error = (roomId, pid, hostAddr) => {
+		let tok = "scene:4z:" + roomId.ToString() + ":" + pid.ToString()
+		try coord.IssueTicket(runtime.TicketRecord{
+			token: tok
+			kind: "scene"
+			playerId: pid
+			targetId: roomId
+			targetAddr: hostAddr
+			meta: "4zone"
+		}, 15000)
+		.Ok(tok)
+	}
+
+	let makeZone: (I64, I64, I64, I64, I64, Bool) -> OpenWorldZone = (roomId, minX, maxX, minY, maxY, onHostA) => { OpenWorldZone.New(OpenWorldZoneConfig{
+		roomId: roomId
+		minX: minX
+		maxX: maxX
+		minY: minY
+		maxY: maxY
+		tickMs: 20
+		monsters: []
+		onMonsterKill: (_) => {}
+		onZoneEnter: .Some((rid, pid, zid) => {
+			_ = zoneEnterCh.TrySend(rid.ToString() + ":" + pid.ToString() + ":" + zid.ToString())
+		})
+		issueHandoffTicket: issueTicket
+		pushFn: (pids, kind, body) => {
+			let hOpt = if onHostA { *hostAHolder } else { *hostBHolder }
+			if let .Some(h) = hOpt {
+				h.PushToRoomPlayers(roomId, pids, kind, body)
+			}
+		}
+		handoffFn: (pid, nextAddr, nextRoomId, nextTok) => {
+			let hOpt = if onHostA { *hostAHolder } else { *hostBHolder }
+			if let .Some(h) = hOpt {
+				return h.RequestHandoff(roomId, pid, nextAddr, nextRoomId, nextTok)
+			}
+			false
+		}
+	}) }
+
+	// Host A hosts NW (1001) & SW (1003); Host B hosts NE (1002) & SE (1004).
+	let zNW = makeZone(ZONE_NW_ROOM_ID, 0, 1000, 0, 1000, true)
+	let zSW = makeZone(ZONE_SW_ROOM_ID, 0, 1000, 1000, 2000, true)
+	let zNE = makeZone(ZONE_NE_ROOM_ID, 1000, 2000, 0, 1000, false)
+	let zSE = makeZone(ZONE_SE_ROOM_ID, 1000, 2000, 1000, 2000, false)
+
+	var cfgA = runtime.SceneHostConfig.Default()
+	cfgA.hostId = "4z-host-a"
+	cfgA.net.bindHost = "127.0.0.1"
+	cfgA.net.bindPort = 0
+	cfgA.net.advertiseHost = "127.0.0.1"
+	cfgA.net.advertisePort = 0
+	cfgA.heartbeatMs = 200
+	cfgA.hostTtlMs = 2000
+	let hostA = match runtime.SceneHost.Start(cfgA, coord, (res) => {
+		if res.roomId == ZONE_NW_ROOM_ID { return zNW.BuildRoomEngine() }
+		zSW.BuildRoomEngine()
+	}, (_) => { .Ok(.()) }) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	*hostAHolder = .Some(hostA)
+	defer {
+		hostA.Drain()
+	}
+
+	var cfgB = runtime.SceneHostConfig.Default()
+	cfgB.hostId = "4z-host-b"
+	cfgB.net.bindHost = "127.0.0.1"
+	cfgB.net.bindPort = 0
+	cfgB.net.advertiseHost = "127.0.0.1"
+	cfgB.net.advertisePort = 0
+	cfgB.heartbeatMs = 200
+	cfgB.hostTtlMs = 2000
+	let hostB = match runtime.SceneHost.Start(cfgB, coord, (res) => {
+		if res.roomId == ZONE_NE_ROOM_ID { return zNE.BuildRoomEngine() }
+		zSE.BuildRoomEngine()
+	}, (_) => { .Ok(.()) }) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	*hostBHolder = .Some(hostB)
+	defer {
+		hostB.Drain()
+	}
+
+	// Cross-link all 4 zones (cardinal + diagonal 4-way corner!).
+	let linkNW = zNW.AsNeighborLink(hostA.AdvertiseAddr())
+	let linkSW = zSW.AsNeighborLink(hostA.AdvertiseAddr())
+	let linkNE = zNE.AsNeighborLink(hostB.AdvertiseAddr())
+	let linkSE = zSE.AsNeighborLink(hostB.AdvertiseAddr())
+
+	zNW.AddNeighbor(linkNE)
+	zNW.AddNeighbor(linkSW)
+	zNW.AddNeighbor(linkSE)
+
+	zNE.AddNeighbor(linkNW)
+	zNE.AddNeighbor(linkSE)
+	zNE.AddNeighbor(linkSW)
+
+	zSW.AddNeighbor(linkNW)
+	zSW.AddNeighbor(linkSE)
+	zSW.AddNeighbor(linkNE)
+
+	zSE.AddNeighbor(linkNE)
+	zSE.AddNeighbor(linkSW)
+	zSE.AddNeighbor(linkNW)
+
+	// Activate all 4 persistent zones.
+	_ = hostA.Prepare(runtime.RoomReservation{
+		roomId: ZONE_NW_ROOM_ID
+		hostId: cfgA.hostId
+		advertiseAddr: hostA.AdvertiseAddr()
+		controlAddr: hostA.AdvertiseAddr()
+		ttlMs: 10000
+		players: []
+		meta: "nw"
+	})
+	_ = hostA.Activate(ZONE_NW_ROOM_ID)
+	_ = hostA.Prepare(runtime.RoomReservation{
+		roomId: ZONE_SW_ROOM_ID
+		hostId: cfgA.hostId
+		advertiseAddr: hostA.AdvertiseAddr()
+		controlAddr: hostA.AdvertiseAddr()
+		ttlMs: 10000
+		players: []
+		meta: "sw"
+	})
+	_ = hostA.Activate(ZONE_SW_ROOM_ID)
+	_ = hostB.Prepare(runtime.RoomReservation{
+		roomId: ZONE_NE_ROOM_ID
+		hostId: cfgB.hostId
+		advertiseAddr: hostB.AdvertiseAddr()
+		controlAddr: hostB.AdvertiseAddr()
+		ttlMs: 10000
+		players: []
+		meta: "ne"
+	})
+	_ = hostB.Activate(ZONE_NE_ROOM_ID)
+	_ = hostB.Prepare(runtime.RoomReservation{
+		roomId: ZONE_SE_ROOM_ID
+		hostId: cfgB.hostId
+		advertiseAddr: hostB.AdvertiseAddr()
+		controlAddr: hostB.AdvertiseAddr()
+		ttlMs: 10000
+		players: []
+		meta: "se"
+	})
+	_ = hostB.Activate(ZONE_SE_ROOM_ID)
+
+	var sgCfg = runtime.GatewayConfig.Default(0)
+	sgCfg.net.bindHost = "127.0.0.1"
+	sgCfg.net.bindPort = 0
+	let sg = match runtime.SceneGateway.Start(sgCfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		sg.Drain()
+	}
+
+	// Connect observers P2 (NE 1020,960), P3 (SW 960,1020), P4 (SE 1020,1020) near the 4-way corner.
+	zNE.PrepareEntry(2, 1, 1020, 960)
+	zSW.PrepareEntry(3, 1, 960, 1020)
+	zSE.PrepareEntry(4, 1, 1020, 1020)
+	let tok2 = match issueTicket(ZONE_NE_ROOM_ID, 2, hostB.AdvertiseAddr()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let tok3 = match issueTicket(ZONE_SW_ROOM_ID, 3, hostA.AdvertiseAddr()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let tok4 = match issueTicket(ZONE_SE_ROOM_ID, 4, hostB.AdvertiseAddr()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let c2 = match transport.Conn.Dial("127.0.0.1", sg.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c2.Close()
+	}
+	let c3 = match transport.Conn.Dial("127.0.0.1", sg.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c3.Close()
+	}
+	let c4 = match transport.Conn.Dial("127.0.0.1", sg.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c4.Close()
+	}
+
+	_ = c2.WriteFrame(core.Frame{
+		kind: "enter"
+		id: ZONE_NE_ROOM_ID
+		body: hostB.AdvertiseAddr() + "\n2\n" + tok2
+	})
+	_ = ReadUntilKind(c2, "bound", 5)
+	_ = c3.WriteFrame(core.Frame{
+		kind: "enter"
+		id: ZONE_SW_ROOM_ID
+		body: hostA.AdvertiseAddr() + "\n3\n" + tok3
+	})
+	_ = ReadUntilKind(c3, "bound", 5)
+	_ = c4.WriteFrame(core.Frame{
+		kind: "enter"
+		id: ZONE_SE_ROOM_ID
+		body: hostB.AdvertiseAddr() + "\n4\n" + tok4
+	})
+	_ = ReadUntilKind(c4, "bound", 5)
+
+	// Player 1 enters NW at (960, 960) near the 4-way corner -> P2 (NE), P3 (SW), AND P4 (SE) ALL see P1 as ghost:true!
+	zNW.PrepareEntry(1, 1, 960, 960)
+	let tok1 = match issueTicket(ZONE_NW_ROOM_ID, 1, hostA.AdvertiseAddr()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let c1 = match transport.Conn.Dial("127.0.0.1", sg.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c1.Close()
+	}
+	_ = c1.WriteFrame(core.Frame{
+		kind: "enter"
+		id: ZONE_NW_ROOM_ID
+		body: hostA.AdvertiseAddr() + "\n1\n" + tok1
+	})
+	match ReadUntilKind(c1, "bound", 5) {
+		.Ok(f) => t.Assert(f.id == ZONE_NW_ROOM_ID, "P1 expected bound in NW (1001)")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Verify ghost:true visibility on ALL 3 adjacent zones (NE, SW, SE) simultaneously!
+	match ReadUntilKindContaining(c2, "aoi_enter", "\"playerId\":1", 15) {
+		.Ok(f) => t.Assert(f.body.Contains("\"ghost\":true"), "NE observer must see P1 ghost, got: " + f.body)
+		.Err(e) => t.Fail("NE observer missed P1 ghost: " + e.ToString())
+	}
+	match ReadUntilKindContaining(c3, "aoi_enter", "\"playerId\":1", 15) {
+		.Ok(f) => t.Assert(f.body.Contains("\"ghost\":true"), "SW observer must see P1 ghost, got: " + f.body)
+		.Err(e) => t.Fail("SW observer missed P1 ghost: " + e.ToString())
+	}
+	match ReadUntilKindContaining(c4, "aoi_enter", "\"playerId\":1", 15) {
+		.Ok(f) => t.Assert(f.body.Contains("\"ghost\":true"), "SE observer must see P1 ghost, got: " + f.body)
+		.Err(e) => t.Fail("SE observer missed P1 ghost: " + e.ToString())
+	}
+
+	// Hysteresis test: P1 steps to (1010, 960) inside 20-unit hysteresis band -> stays in NW (NO ping-pong)!
+	_ = c1.WriteFrame(core.Frame{ kind: "in"; id: 1; body: EncodeMoveInput(1010, 960) })
+	match ReadUntilKind(c1, "state", 10) {
+		.Ok(f) => t.Assert(f.id == ZONE_NW_ROOM_ID && f.body.Contains("\"x\":1010"), "P1 inside hysteresis band must stay in NW (1001), got: " + f.id.ToString())
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Diagonal 4-way corner handoff: P1 walks to (1030, 1030) -> seamlessly hands off NW (1001) -> SE (1004) on SAME TCP conn!
+	_ = c1.WriteFrame(core.Frame{ kind: "in"; id: 2; body: EncodeMoveInput(1030, 1030) })
+	match ReadUntilKind(c1, "bound", 15) {
+		.Ok(f) => {
+			t.Assert(f.id == ZONE_SE_ROOM_ID, "P1 expected diagonal handoff NW -> SE (1004), got: " + f.id.ToString())
+			t.Assert(f.body.Contains("\"zone\":1004") && f.body.Contains("\"x\":1030") && f.body.Contains("\"y\":1030"), "SE bound snapshot mismatch: " + f.body)
+		}
+		.Err(e) => t.Fail("diagonal handoff NW -> SE failed: " + e.ToString())
+	}
+
+	// Verify onZoneEnter fired for (realm=1, player=1, zone=1004).
+	var sawSeEnter = false
+	var zc = 0
+	for zc < 8 {
+		match zoneEnterCh.TryRecv() {
+			.Ok(tag) => {
+				if tag == "1:1:1004" {
+					sawSeEnter = true
+				}
+			}
+			_ => break
+		}
+		zc += 1
+	}
+	t.Assert(sawSeEnter, "expected onZoneEnter(1, 1, 1004) after diagonal handoff")
+
+	// Speed-hack jump test in SE: move(1900, 1900) from (1030, 1030) must clamp to maxStep=160!
+	_ = c1.WriteFrame(core.Frame{ kind: "in"; id: 1; body: EncodeMoveInput(1900, 1900) })
+	match ReadUntilKind(c1, "state", 10) {
+		.Ok(f) => {
+			t.Assert(f.id == ZONE_SE_ROOM_ID, "expected SE state frame")
+			t.Assert(!f.body.Contains("1900"), "speed-hack teleport to 1900 must be clamped, got: " + f.body)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}

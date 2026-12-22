@@ -1,0 +1,185 @@
+//! Self-contained JSON protocol and settlement event types for M2.5 server-authoritative
+//! ARPG scene rooms (Seamless Open World, Cross-Realm PVE Dungeon, Cross-Realm PVP Arena).
+//!
+//! Zero client-supplied damage: clients send only `move`, `cast(skillId, targetId)`,
+//! and `respawn`.
+
+import line.core
+import std.json
+import std.strings
+
+/// Identifies a player along with their home logical realm (`shardId`) and server-derived `CombatStats`.
+pub struct ParticipantRef {
+	pub realmId: I64
+	pub playerId: I64
+	pub stats: CombatStats
+}
+
+def ParticipantRef {
+	pub fun New(realmId: I64, playerId: I64) -> ParticipantRef {
+		ParticipantRef{
+			realmId: realmId
+			playerId: playerId
+			stats: CombatStatsFromPower(1, 100)
+		}
+	}
+
+	pub fun WithStats(realmId: I64, playerId: I64, stats: CombatStats) -> ParticipantRef {
+		ParticipantRef{ realmId: realmId; playerId: playerId; stats: stats }
+	}
+}
+
+/// Settlement payload emitted when an open-world monster is killed.
+pub struct MonsterKillEvent {
+	pub realmId: I64
+	pub playerId: I64
+	pub monsterId: I64
+	pub exp: I64
+	pub gold: I64
+	pub dropItemId: I64
+	pub dropQty: I64
+}
+
+/// Settlement payload emitted when a cross-realm PVE dungeon boss is cleared.
+pub struct BossClearEvent {
+	pub participants: List[ParticipantRef]
+	pub dungeonId: I64
+	pub bossId: I64
+	pub exp: I64
+	pub gold: I64
+	pub rewardItemId: I64
+	pub rewardQty: I64
+}
+
+/// Per-player outcome emitted when a cross-realm PVP arena match finishes.
+pub struct PvpPlayerResult {
+	pub realmId: I64
+	pub playerId: I64
+	pub team: I64
+	pub won: Bool
+	pub ratingDelta: I64
+	pub gold: I64
+}
+
+/// Match-wide outcome emitted when a cross-realm PVP arena match finishes.
+pub struct PvpFinishEvent {
+	pub mode: String
+	pub winningTeam: I64
+	pub results: List[PvpPlayerResult]
+}
+
+// ---------------------------------------------------------------------------
+// Unified Server-Authoritative Scene Inputs (NO client damage field)
+// ---------------------------------------------------------------------------
+
+pub struct SceneInput {
+	pub op: String
+	pub x: I64
+	pub y: I64
+	pub skillId: I64
+	pub targetId: I64
+}
+
+fun ParseJsonObj(raw: String) -> json.JsonValue ! core.Error {
+	if raw.Len() == 0 {
+		return .Err(core.Error.Invalid("json-empty", "expected JSON object"))
+	}
+	let v = *json.JsonValue.Parse(raw)
+	match v {
+		.Obj(_) => .Ok(v)
+		_ => .Err(core.Error.Invalid("json-object", "expected JSON object"))
+	}
+}
+
+fun JsonGetStr(obj: json.JsonValue, key: String) -> String {
+	match *obj.Get(key) {
+		.Str(s) => s
+		_ => ""
+	}
+}
+
+fun JsonGetI64(obj: json.JsonValue, key: String, fallback: I64) -> I64 {
+	match *obj.Get(key) {
+		.Int(n) => n
+		_ => fallback
+	}
+}
+
+pub fun EncodeMoveInput(x: I64, y: I64) -> String {
+	"{\"op\":\"move\",\"x\":" + x.ToString() + ",\"y\":" + y.ToString() + "}"
+}
+
+pub fun EncodeCastInput(skillId: I64, targetId: I64) -> String {
+	"{\"op\":\"cast\",\"skillId\":" + skillId.ToString() + ",\"targetId\":" + targetId.ToString() + "}"
+}
+
+pub fun EncodeRespawnInput() -> String {
+	"{\"op\":\"respawn\"}"
+}
+
+pub fun ParseSceneInput(payload: String) -> SceneInput ! core.Error {
+	let obj = try ParseJsonObj(payload)
+	let op = JsonGetStr(obj, "op")
+	if op != "move" && op != "cast" && op != "respawn" {
+		return .Err(core.Error.Invalid("scene-op", "unsupported op: " + op))
+	}
+	.Ok(SceneInput{
+		op: op
+		x: JsonGetI64(obj, "x", 0)
+		y: JsonGetI64(obj, "y", 0)
+		skillId: JsonGetI64(obj, "skillId", 0)
+		targetId: JsonGetI64(obj, "targetId", 0)
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Combat & Room Broadcast Encoders
+// ---------------------------------------------------------------------------
+
+pub fun EncodeIntListJson(nums: List[I64]) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("[")
+	var i = 0
+	for n in nums {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append(n.ToString())
+		i += 1
+	}
+	sb.Append("]")
+	sb.Build()
+}
+
+pub fun EncodeCombatEvent(actorId: I64, targetId: I64, skillId: I64, dmg: I64, crit: Bool, absorbed: I64, targetHp: I64) -> String {
+	let critStr = if crit { "true" } else { "false" }
+	"{\"op\":\"combat_event\",\"actorId\":" + actorId.ToString() + ",\"targetId\":" + targetId.ToString() + ",\"skillId\":" + skillId.ToString() + ",\"dmg\":" + dmg.ToString() + ",\"crit\":" + critStr + ",\"absorbed\":" + absorbed.ToString() + ",\"targetHp\":" + targetHp.ToString() + "}"
+}
+
+pub fun EncodeHealEvent(actorId: I64, targetId: I64, skillId: I64, healed: I64, shieldHp: I64, targetHp: I64) -> String {
+	"{\"op\":\"combat_event\",\"actorId\":" + actorId.ToString() + ",\"targetId\":" + targetId.ToString() + ",\"skillId\":" + skillId.ToString() + ",\"healed\":" + healed.ToString() + ",\"shieldHp\":" + shieldHp.ToString() + ",\"targetHp\":" + targetHp.ToString() + "}"
+}
+
+pub fun EncodeBossPhase(bossId: I64, phase: I64, bossHp: I64, bossAtk: I64) -> String {
+	"{\"op\":\"boss_phase\",\"bossId\":" + bossId.ToString() + ",\"phase\":" + phase.ToString() + ",\"bossHp\":" + bossHp.ToString() + ",\"bossAtk\":" + bossAtk.ToString() + "}"
+}
+
+pub fun EncodeBossAoeWarn(bossId: I64, cx: I64, cy: I64, radius: I64, explodeAtMs: I64) -> String {
+	"{\"op\":\"boss_aoe_warn\",\"bossId\":" + bossId.ToString() + ",\"cx\":" + cx.ToString() + ",\"cy\":" + cy.ToString() + ",\"radius\":" + radius.ToString() + ",\"explodeAtMs\":" + explodeAtMs.ToString() + "}"
+}
+
+pub fun EncodeBossAoeHit(bossId: I64, cx: I64, cy: I64, radius: I64, hitPlayers: List[I64]) -> String {
+	"{\"op\":\"boss_aoe_hit\",\"bossId\":" + bossId.ToString() + ",\"cx\":" + cx.ToString() + ",\"cy\":" + cy.ToString() + ",\"radius\":" + radius.ToString() + ",\"hits\":" + EncodeIntListJson(hitPlayers) + "}"
+}
+
+pub fun EncodePlayerDead(playerId: I64, killerId: I64) -> String {
+	"{\"op\":\"player_dead\",\"playerId\":" + playerId.ToString() + ",\"killerId\":" + killerId.ToString() + "}"
+}
+
+pub fun EncodePlayerRespawn(playerId: I64, x: I64, y: I64, hp: I64) -> String {
+	"{\"op\":\"player_respawn\",\"playerId\":" + playerId.ToString() + ",\"x\":" + x.ToString() + ",\"y\":" + y.ToString() + ",\"hp\":" + hp.ToString() + "}"
+}
+
+pub fun EncodeMonsterAi(monsterId: I64, state: String, x: I64, y: I64, hp: I64, targetId: I64) -> String {
+	"{\"op\":\"monster_ai\",\"monsterId\":" + monsterId.ToString() + ",\"state\":\"" + state + "\",\"x\":" + x.ToString() + ",\"y\":" + y.ToString() + ",\"hp\":" + hp.ToString() + ",\"targetId\":" + targetId.ToString() + "}"
+}

@@ -1,0 +1,347 @@
+//! Cross-Realm PVP Arena room engine (`1v1`, `2v2`, `3v3`) with 2D positioning,
+//! kiting, and server-authoritative 4-skill ARPG combat (Basic Strike, Heavy Crush
+//! Stun+Bleed, Whirlwind AoE, Battle Mend Heal+Shield).
+
+import line.core
+
+pub struct PvpParticipant {
+	pub realmId: I64
+	pub playerId: I64
+	pub team: I64
+	pub stats: CombatStats
+}
+
+def PvpParticipant {
+	pub fun New(realmId: I64, playerId: I64, team: I64, stats: CombatStats) -> PvpParticipant {
+		PvpParticipant{
+			realmId: realmId
+			playerId: playerId
+			team: team
+			stats: stats
+		}
+	}
+}
+
+pub struct PvpArenaConfig {
+	pub roomId: I64
+	pub mode: String
+	pub winRatingDelta: I64
+	pub loseRatingDelta: I64
+	pub winGold: I64
+	pub loseGold: I64
+	pub tickMs: I64
+	pub maxDurationMs: I64
+	pub participants: List[PvpParticipant]
+	pub pushFn: (List[I64], String, String) -> Unit
+	pub onPvpFinish: (PvpFinishEvent) -> Unit
+}
+
+struct Combatant {
+	info: PvpParticipant
+	x: I64
+	y: I64
+	hp: I64
+	effects: ^StatusEffects
+}
+
+fun ExpectedTeamSize(mode: String) -> I64 {
+	if mode == "1v1" { return 1 }
+	if mode == "2v2" { return 2 }
+	if mode == "3v3" { return 3 }
+	0
+}
+
+/// Builds a `core.RoomEngine` for a cross-realm `1v1`, `2v2`, or `3v3` ARPG PVP arena match.
+pub fun NewPvpArenaRoom(cfg: PvpArenaConfig) -> core.RoomEngine ! core.Error {
+	let teamSize = ExpectedTeamSize(cfg.mode)
+	if teamSize == 0 {
+		return .Err(core.Error.Invalid("pvp-mode", "mode must be 1v1, 2v2, or 3v3"))
+	}
+	var countA: I64 = 0
+	var countB: I64 = 0
+	let playerIds: List[I64] = []
+	let combatants: Map[I64, Combatant] = [:]
+
+	for p in cfg.participants {
+		let stats = if p.stats.maxHp > 0 { p.stats } else { CombatStatsFromPower(1, 100) }
+		let normP = PvpParticipant{
+			realmId: p.realmId
+			playerId: p.playerId
+			team: p.team
+			stats: stats
+		}
+		var sx: I64 = 100
+		var sy: I64 = 200
+		if p.team == 1 {
+			sx = 100
+			sy = 200 + countA * 40
+			countA += 1
+		} else if p.team == 2 {
+			sx = 220
+			sy = 200 + countB * 40
+			countB += 1
+		} else {
+			return .Err(core.Error.Invalid("pvp-team", "team must be 1 or 2"))
+		}
+		playerIds.Push(p.playerId)
+		combatants.Set(p.playerId, Combatant{
+			info: normP
+			x: sx
+			y: sy
+			hp: stats.maxHp
+			effects: box StatusEffects.New()
+		})
+	}
+	if countA != teamSize || countB != teamSize {
+		return .Err(core.Error.Invalid("pvp-roster", "teams must match mode " + cfg.mode))
+	}
+
+	let winnerTeam = box 0
+	let settled = box false
+	let nowMs = box 0
+	let rngSeed = box 1
+
+	let recountTeams: () -> I64 = () => {
+		var aliveA: I64 = 0
+		var aliveB: I64 = 0
+		for c in combatants.Values() {
+			if c.hp > 0 {
+				if c.info.team == 1 {
+					aliveA += 1
+				} else {
+					aliveB += 1
+				}
+			}
+		}
+		if aliveA == 0 {
+			*winnerTeam = 2
+		} else if aliveB == 0 {
+			*winnerTeam = 1
+		}
+		*winnerTeam
+	}
+
+	let hooks = core.RoomHooks{
+		onJoin: (pid, _) => {
+			let c = match combatants.Get(pid) {
+				.Some(v) => v
+				.None => return .Err(core.Error.Rejected("not-a-member", "combatant missing"))
+			}
+			let snap = "{\"mode\":\"" + cfg.mode + "\",\"playerId\":" + pid.ToString() + ",\"team\":" + c.info.team.ToString() + ",\"x\":" + c.x.ToString() + ",\"y\":" + c.y.ToString() + ",\"hp\":" + c.hp.ToString() + ",\"maxHp\":" + c.info.stats.maxHp.ToString() + "}"
+			.Ok(snap)
+		}
+		onInput: (pid, _, payload) => {
+			let inp = try ParseSceneInput(payload)
+			var attacker = match combatants.Get(pid) {
+				.Some(v) => v
+				.None => return .Err(core.Error.Rejected("not-a-member", "attacker missing"))
+			}
+			let curNow = *nowMs
+			if attacker.hp <= 0 {
+				return .Err(core.Error.Rejected("attacker-dead", "defeated player cannot act"))
+			}
+			if (*attacker.effects).IsStunned(curNow) {
+				return .Err(core.Error.Rejected("stunned", "combatant is stunned"))
+			}
+
+			if inp.op == "move" {
+				let clamped = ClampMoveStep(attacker.x, attacker.y, inp.x, inp.y, attacker.info.stats.moveSpeed * 2)
+				var nx = clamped.x
+				var ny = clamped.y
+				if nx < 0 {
+					nx = 0
+				}
+				if nx > 500 {
+					nx = 500
+				}
+				if ny < 0 {
+					ny = 0
+				}
+				if ny > 500 {
+					ny = 500
+				}
+				attacker.x = nx
+				attacker.y = ny
+				combatants.Set(pid, attacker)
+				return .Ok(.Some("{\"op\":\"move\",\"playerId\":" + pid.ToString() + ",\"x\":" + attacker.x.ToString() + ",\"y\":" + attacker.y.ToString() + "}"))
+			}
+			if inp.op != "cast" {
+				return .Err(core.Error.Invalid("pvp-op", "unsupported pvp op: " + inp.op))
+			}
+
+			let spec = match LookupSkill(inp.skillId) {
+				.Some(s) => s
+				.None => return .Err(core.Error.Invalid("unknown-skill", "unknown skillId"))
+			}
+			if !(*attacker.effects).CooldownReady(spec.id, curNow) {
+				return .Err(core.Error.Rejected("on-cooldown", "skill is on cooldown"))
+			}
+
+			if spec.isSupport {
+				let targetPid = if inp.targetId == 0 || inp.targetId == pid { pid } else { inp.targetId }
+				var ally = match combatants.Get(targetPid) {
+					.Some(v) => v
+					.None => return .Err(core.Error.Rejected("target-not-found", "ally not in arena"))
+				}
+				if ally.info.team != attacker.info.team {
+					return .Err(core.Error.Rejected("not-an-ally", "cannot heal enemy"))
+				}
+				if ally.hp <= 0 {
+					return .Err(core.Error.Rejected("target-dead", "cannot heal dead ally"))
+				}
+				if !InRange(attacker.x, attacker.y, ally.x, ally.y, spec.range) {
+					return .Err(core.Error.Rejected("out-of-range", "ally out of range"))
+				}
+				let healAmt = ally.info.stats.maxHp * spec.healMaxHpPct / 100
+				let shieldAmt = ally.info.stats.maxHp * spec.shieldMaxHpPct / 100
+				let prevHp = ally.hp
+				ally.hp += healAmt
+				if ally.hp > ally.info.stats.maxHp {
+					ally.hp = ally.info.stats.maxHp
+				}
+				(*ally.effects).ApplyShield(shieldAmt, curNow + spec.shieldDurationMs)
+				combatants.Set(targetPid, ally)
+				(*attacker.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+
+				let evBody = EncodeHealEvent(pid, targetPid, spec.id, ally.hp - prevHp, (*ally.effects).shieldHp, ally.hp)
+				let others: List[I64] = []
+				for id in playerIds {
+					if id != pid {
+						others.Push(id)
+					}
+				}
+				if others.Len() > 0 {
+					cfg.pushFn(others, "combat_event", evBody)
+				}
+				return .Ok(.Some(evBody))
+			}
+
+			if spec.isAoe {
+				(*attacker.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+				let hitIds: List[I64] = []
+				var totalDmg: I64 = 0
+				for tid in playerIds {
+					if let .Some(c) = combatants.Get(tid) {
+						if c.info.team == attacker.info.team || c.hp <= 0 { continue }
+						if !InRange(attacker.x, attacker.y, c.x, c.y, spec.range) { continue }
+						*rngSeed += 1
+						let calc = ComputeSkillDamage(attacker.info.stats.atk, spec.atkPct, c.info.stats.defense, attacker.info.stats.critRatePct, *rngSeed)
+						let out = ApplyDamage(c.hp, c.effects, calc.amount, calc.crit, curNow)
+						var uc = c
+						uc.hp = out.remainingHp
+						combatants.Set(tid, uc)
+						hitIds.Push(tid)
+						totalDmg += out.hpLost
+						if out.killed {
+							cfg.pushFn(playerIds, "player_dead", EncodePlayerDead(tid, pid))
+						}
+					}
+				}
+				let win = recountTeams()
+				let rep = "{\"op\":\"arena_state\",\"mode\":\"" + cfg.mode + "\",\"attackerId\":" + pid.ToString() + ",\"skillId\":" + spec.id.ToString() + ",\"hits\":" + EncodeIntListJson(hitIds) + ",\"totalDmg\":" + totalDmg.ToString() + ",\"winningTeam\":" + win.ToString() + "}"
+				let others: List[I64] = []
+				for id in playerIds {
+					if id != pid {
+						others.Push(id)
+					}
+				}
+				if others.Len() > 0 {
+					cfg.pushFn(others, "arena_state", rep)
+				}
+				return .Ok(.Some(rep))
+			}
+
+			var target = match combatants.Get(inp.targetId) {
+				.Some(v) => v
+				.None => return .Err(core.Error.Rejected("target-not-found", "target not in arena"))
+			}
+			if target.info.team == attacker.info.team {
+				return .Err(core.Error.Rejected("friendly-fire", "cannot attack teammate"))
+			}
+			if target.hp <= 0 {
+				return .Err(core.Error.Rejected("target-dead", "target already defeated"))
+			}
+			if !InRange(attacker.x, attacker.y, target.x, target.y, spec.range) {
+				return .Err(core.Error.Rejected("out-of-range", "target out of skill range"))
+			}
+			(*attacker.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+			*rngSeed += 1
+			let calc = ComputeSkillDamage(attacker.info.stats.atk, spec.atkPct, target.info.stats.defense, attacker.info.stats.critRatePct, *rngSeed)
+			let out = ApplyDamage(target.hp, target.effects, calc.amount, calc.crit, curNow)
+			target.hp = out.remainingHp
+			if spec.stunMs > 0 {
+				(*target.effects).ApplyStun(curNow + spec.stunMs)
+			}
+			if spec.bleedTicks > 0 {
+				let bleedPerTick = attacker.info.stats.atk * spec.bleedAtkPct / 100
+				(*target.effects).ApplyBleed(if bleedPerTick < 1 { 1 } else { bleedPerTick }, spec.bleedTicks, spec.bleedIntervalMs, curNow, pid, attacker.info.realmId)
+			}
+			combatants.Set(inp.targetId, target)
+			if out.killed {
+				cfg.pushFn(playerIds, "player_dead", EncodePlayerDead(inp.targetId, pid))
+			}
+			let win = recountTeams()
+			let stateBody = "{\"op\":\"arena_state\",\"mode\":\"" + cfg.mode + "\",\"attackerId\":" + pid.ToString() + ",\"targetId\":" + inp.targetId.ToString() + ",\"skillId\":" + spec.id.ToString() + ",\"dmg\":" + out.hpLost.ToString() + ",\"targetHp\":" + target.hp.ToString() + ",\"winningTeam\":" + win.ToString() + "}"
+			let others: List[I64] = []
+			for id in playerIds {
+				if id != pid {
+					others.Push(id)
+				}
+			}
+			if others.Len() > 0 {
+				cfg.pushFn(others, "arena_state", stateBody)
+			}
+			.Ok(.Some(stateBody))
+		}
+		onTick: (elapsedMs) => {
+			*nowMs = elapsedMs
+			for pid in playerIds {
+				if let .Some(c) = combatants.Get(pid) {
+					if c.hp <= 0 { continue }
+					let te = TickEffects(c.hp, c.effects, elapsedMs)
+					if te.bleedTicked {
+						var uc = c
+						uc.hp = te.remainingHp
+						combatants.Set(pid, uc)
+						cfg.pushFn(playerIds, "combat_event", EncodeCombatEvent(te.bleedSourceId, pid, SKILL_HEAVY_STUN, te.hpLost, false, te.absorbed, te.remainingHp))
+						if te.killed {
+							cfg.pushFn(playerIds, "player_dead", EncodePlayerDead(pid, te.bleedSourceId))
+						}
+					}
+				}
+			}
+			_ = recountTeams()
+			if *winnerTeam > 0 && !(*settled) {
+				*settled = true
+				let results: List[PvpPlayerResult] = []
+				for p in cfg.participants {
+					let won = p.team == *winnerTeam
+					results.Push(PvpPlayerResult{
+						realmId: p.realmId
+						playerId: p.playerId
+						team: p.team
+						won: won
+						ratingDelta: if won { cfg.winRatingDelta } else { cfg.loseRatingDelta }
+						gold: if won { cfg.winGold } else { cfg.loseGold }
+					})
+				}
+				cfg.onPvpFinish(PvpFinishEvent{ mode: cfg.mode; winningTeam: *winnerTeam; results: results })
+				let settleJson = "{\"mode\":\"" + cfg.mode + "\",\"winningTeam\":" + (*winnerTeam).ToString() + "}"
+				return .Some(core.RoomOutcome{
+					roomId: cfg.roomId
+					reason: "pvp_finished"
+					settlementPayload: settleJson
+				})
+			}
+			.None
+		}
+		onLeave: (_) => {}
+	}
+
+	core.RoomEngine.New(core.RoomConfig{
+		roomId: cfg.roomId
+		tickMs: cfg.tickMs
+		maxDurationMs: cfg.maxDurationMs
+		players: playerIds
+	}, hooks)
+}

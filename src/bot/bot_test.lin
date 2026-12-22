@@ -1,0 +1,149 @@
+//! M3 204-Bot Concurrent Mixed-Activity Stress Tests (Memory + Live MongoDB 8.0 & Redis 7.4).
+
+@file:When(BuildTarget.IS_TEST)
+
+import line.adapters.mongo as mongo_adapter
+import line.adapters.redis as redis_adapter
+import line_mmo.server
+import std.os
+import std.strings
+import std.testing
+import std.time
+
+fun EnvPort(key: String) -> ?I64 {
+	match os.LookupEnv(key) {
+		.Some(v) => {
+			if v.Len() == 0 { return .None }
+			I64.Parse(v)
+		}
+		.None => .None
+	}
+}
+
+fun EnvHost(key: String) -> String {
+	match os.LookupEnv(key) {
+		.Some(v) => if v.Len() > 0 { v } else { "127.0.0.1" }
+		.None => "127.0.0.1"
+	}
+}
+
+fun AssertSwarmReport(t: ^testing.Test, report: SwarmReport, cluster: server.MmoCluster) {
+	Println(report.FormatSummary())
+	t.Assert(report.botCount == 204, "expected 204 bots")
+	t.Assert(report.totalErrors == 0, "expected 0 errors, got " + report.totalErrors.ToString())
+	t.Assert(report.handoffsCompleted > 0, "expected seamless handoffs > 0, got " + report.handoffsCompleted.ToString())
+	t.Assert(report.pveDungeonsCleared == 16, "expected 16 PVE dungeons cleared, got " + report.pveDungeonsCleared.ToString())
+	t.Assert(report.pvp1v1Finished == 6, "expected 6 PVP 1v1 finished, got " + report.pvp1v1Finished.ToString())
+	t.Assert(report.pvp2v2Finished == 6, "expected 6 PVP 2v2 finished, got " + report.pvp2v2Finished.ToString())
+	t.Assert(report.pvp3v3Finished == 4, "expected 4 PVP 3v3 finished, got " + report.pvp3v3Finished.ToString())
+	t.Assert(cluster.chatHub.SnapshotRealmLeaderboard(1).entries.Len() > 0, "realm 1 leaderboard should be populated")
+	t.Assert(cluster.chatHub.SnapshotRealmLeaderboard(2).entries.Len() > 0, "realm 2 leaderboard should be populated")
+	t.Assert(cluster.chatHub.SnapshotGlobalLeaderboard().entries.Len() > 0, "global leaderboard should be populated")
+}
+
+@Test
+fun TestM3BotSwarm204MemoryBackend(t: ^testing.Test) {
+	let cluster = match server.MmoCluster.StartMemory() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("StartMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		cluster.Shutdown()
+	}
+
+	let report = match RunBotSwarm(cluster, SwarmConfig.Default()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("RunBotSwarm(Memory) failed: " + e.ToString())
+			return
+		}
+	}
+	AssertSwarmReport(t, report, cluster)
+}
+
+@Test
+fun TestM3BotSwarm204LiveMongoRedisBackend(t: ^testing.Test) {
+	let mongoPort = match EnvPort("LINE_MMO_LIVE_MONGO_PORT") {
+		.Some(p) => p
+		.None => return
+	}
+	let redisPort = match EnvPort("LINE_MMO_LIVE_REDIS_PORT") {
+		.Some(p) => p
+		.None => return
+	}
+
+	let suffix = (time.NowNanos() % 100000000).ToString()
+	var mongoCfg = mongo_adapter.Config.Default()
+	mongoCfg.host = EnvHost("LINE_MMO_LIVE_MONGO_HOST")
+	mongoCfg.port = mongoPort
+	mongoCfg.database = "line_mmo_m3_" + suffix
+	mongoCfg.poolSize = 64
+	mongoCfg.waitMs = 10000
+	mongoCfg.ioMs = 10000
+
+	var redisCfg = redis_adapter.Config.Default()
+	redisCfg.host = EnvHost("LINE_MMO_LIVE_REDIS_HOST")
+	redisCfg.port = redisPort
+	redisCfg.keyPrefix = "line_mmo_m3_" + suffix
+	redisCfg.maxOpen = 64
+	redisCfg.waitTimeoutMs = 10000
+
+	let cluster = match server.MmoCluster.StartMongoRedis(mongoCfg, redisCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("StartMongoRedis failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		cluster.Shutdown()
+	}
+
+	let report = match RunBotSwarm(cluster, SwarmConfig.Default()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("RunBotSwarm(MongoRedis) failed: " + e.ToString())
+			return
+		}
+	}
+	AssertSwarmReport(t, report, cluster)
+
+	let raw = match RunRawThroughputBench(cluster, 204, 30) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("RunRawThroughputBench(MongoRedis) failed: " + e.ToString())
+			return
+		}
+	}
+	Println(raw.FormatSummary())
+	t.Assert(raw.totalErrors == 0, "expected 0 errors in live raw bench, got " + raw.totalErrors.ToString())
+	t.Assert(raw.totalRpcs == 6120, "expected 6120 RPCs in live raw bench")
+}
+
+@Test
+fun TestM3RawThroughputMemory(t: ^testing.Test) {
+	let cluster = match server.MmoCluster.StartMemory() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("StartMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		cluster.Shutdown()
+	}
+
+	let raw = match RunRawThroughputBench(cluster, 204, 30) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("RunRawThroughputBench(Memory) failed: " + e.ToString())
+			return
+		}
+	}
+	Println(raw.FormatSummary())
+	t.Assert(raw.totalErrors == 0, "expected 0 errors in memory raw bench, got " + raw.totalErrors.ToString())
+	t.Assert(raw.totalRpcs == 6120, "expected 6120 RPCs in memory raw bench")
+}

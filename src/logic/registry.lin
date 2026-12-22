@@ -1,0 +1,1402 @@
+//! Out-of-game MMOARPG M1 logic commands and read-only queries registered onto `core.LogicRegistry`.
+//!
+//! Every single command stays within `core.MAX_TX_ENTITIES` (<= 8 entities),
+//! scopes realm-local entities by `(realmId, playerId)`, and implements 3-tier
+//! mail with zero write amplification via `lastRealmMailId` / `lastGlobalMailId` cursors.
+
+import line.core
+import line_mmo.domain
+import line_mmo.protocol
+import std.json
+import std.strings
+
+fun EmitLeaderboardUpdate(ctx: ^core.TxContext, hub: ChatHub, realmId: I64, ch: domain.Character) -> Unit ! core.Error {
+	// Persist async projection intent in transactional outbox and update
+	// out-of-band in-memory projection (zero JsonValue AST boxing on hot path).
+	let sb = StringBuilder.New()
+	sb.Append("{\"realmId\":")
+	sb.AppendI64(realmId)
+	sb.Append(",\"playerId\":")
+	sb.AppendI64(ch.playerId)
+	sb.Append(",\"name\":\"")
+	AppendEscapedJson(sb, ch.name)
+	sb.Append("\",\"job\":\"")
+	AppendEscapedJson(sb, ch.job)
+	sb.Append("\",\"level\":")
+	sb.AppendI64(ch.level)
+	sb.Append(",\"power\":")
+	sb.AppendI64(ch.power)
+	sb.Append("}")
+	try ctx.EmitOutbox("leaderboard.upsert", sb.Build())
+	hub.UpsertLeaderboard(realmId, ch)
+	.Ok(.())
+}
+
+fun EncodeCharacterJson(ch: domain.Character) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("{\"playerId\":")
+	sb.AppendI64(ch.playerId)
+	sb.Append(",\"realmId\":")
+	sb.AppendI64(ch.realmId)
+	sb.Append(",\"name\":\"")
+	AppendEscapedJson(sb, ch.name)
+	sb.Append("\",\"job\":\"")
+	AppendEscapedJson(sb, ch.job)
+	sb.Append("\",\"level\":")
+	sb.AppendI64(ch.level)
+	sb.Append(",\"exp\":")
+	sb.AppendI64(ch.exp)
+	sb.Append(",\"gold\":")
+	sb.AppendI64(ch.gold)
+	sb.Append(",\"power\":")
+	sb.AppendI64(ch.power)
+	sb.Append(",\"zoneId\":")
+	sb.AppendI64(ch.zoneId)
+	sb.Append(",\"arenaRating\":")
+	sb.AppendI64(ch.arenaRating)
+	sb.Append("}")
+	sb.Build()
+}
+
+fun AdvanceActiveQuests(qs: domain.QuestState, delta: I64) -> domain.QuestState {
+	if delta <= 0 { return qs }
+	let next: List[domain.QuestEntry] = []
+	for q in qs.quests {
+		if !q.completed && !q.rewarded {
+			var u = q
+			u.progress += delta
+			if u.progress >= u.targetCount {
+				u.progress = u.targetCount
+				u.completed = true
+			}
+			next.Push(u)
+		} else {
+			next.Push(q)
+		}
+	}
+	domain.QuestState{ quests: next }
+}
+
+fun EncodeLeaderboardReply(lb: domain.Leaderboard, sortBy: String, limit: I64) -> String {
+	let byLevel = sortBy == "level"
+	let sorted = domain.SortLeaderboardEntries(lb.entries, byLevel, limit)
+	let arr: List[^json.JsonValue] = []
+	for e in sorted {
+		arr.Push(domain.EncodeLeaderboardEntry(e))
+	}
+	json.JsonValue.Obj([protocol.JInt("realmId", lb.realmId), protocol.JStr("sortBy", if byLevel { "level" } else { "power" }), protocol.JInt("count", sorted.Len()), protocol.JVal("entries", box json.JsonValue.Arr(arr))]).Stringify()
+}
+
+/// Builds a `core.LogicRegistry` bound to a specific logical `realmId` (`shardId`)
+/// and shared `ChatHub` push directory (with a default local `Matchmaker`).
+pub fun BuildMmoRegistry(realmId: I64, hub: ChatHub) -> core.LogicRegistry ! core.Error {
+	BuildMmoRegistryWithMatchmaker(realmId, hub, Matchmaker.New((_) => {}))
+}
+
+/// Builds a `core.LogicRegistry` bound to `realmId`, shared `ChatHub`, and shared
+/// cross-realm `Matchmaker`.
+pub fun BuildMmoRegistryWithMatchmaker(realmId: I64, hub: ChatHub, mm: Matchmaker) -> core.LogicRegistry ! core.Error {
+	if !domain.IsValidRealm(realmId) {
+		return .Err(core.Error.Invalid("realm-id", "unknown realmId: " + realmId.ToString()))
+	}
+
+	let accountCodec = domain.AccountCodec()
+	let charCodec = domain.CharacterCodec()
+	let bagCodec = domain.BagCodec()
+	let questCodec = domain.QuestStateCodec()
+	let mailboxCodec = domain.PlayerMailBoxCodec()
+	let realmMailCodec = domain.MailFeedCodec(domain.KIND_REALM_MAIL)
+	let globalMailCodec = domain.MailFeedCodec(domain.KIND_GLOBAL_MAIL)
+
+	var reg = core.LogicRegistry.New()
+
+	// =========================================================================
+	// 1. Realm selection & Character lifecycle
+	// =========================================================================
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_SELECT_REALM
+		participants: (actorId, _payload) => .Ok([domain.AccountKey(actorId)])
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetRealm = try protocol.ReqInt(obj, "realmId")
+			if !domain.IsValidRealm(targetRealm) {
+				return .Err(core.Error.Rejected("invalid-realm", "realm does not exist"))
+			}
+			var acc = match try ctx.Load(accountCodec, actorId) {
+				.Some(a) => a
+				.None => domain.Account{ playerId: actorId; selectedRealmId: targetRealm; realms: [] }
+			}
+			acc.selectedRealmId = targetRealm
+			try ctx.Save(accountCodec, actorId, acc)
+			hub.SetSelectedRealm(actorId, targetRealm)
+			.Ok(json.JsonValue.Obj([protocol.JInt("playerId", actorId), protocol.JInt("selectedRealmId", targetRealm)]).Stringify())
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_CREATE_CHARACTER
+		participants: (actorId, _payload) => { .Ok([domain.AccountKey(actorId), try domain.CharacterKey(realmId, actorId), try domain.BagKey(realmId, actorId), try domain.QuestsKey(realmId, actorId), try domain.MailboxKey(realmId, actorId)]) }
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let name = try protocol.ReqStr(obj, "name")
+			let job = try protocol.ReqStr(obj, "job")
+			if name.Len() < 2 || name.Len() > 24 {
+				return .Err(core.Error.Invalid("char-name", "name must be 2..24 chars"))
+			}
+			if !domain.IsValidJob(job) {
+				return .Err(core.Error.Invalid("char-job", "job must be warrior/mage/ranger/assassin"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			if let .Some(_) = try ctx.Load(charCodec, rk) {
+				return .Err(core.Error.Rejected("character-exists", "character already exists on this realm"))
+			}
+			var acc = match try ctx.Load(accountCodec, actorId) {
+				.Some(a) => a
+				.None => domain.Account{ playerId: actorId; selectedRealmId: realmId; realms: [] }
+			}
+			acc.selectedRealmId = realmId
+			var hasRealm = false
+			for r in acc.realms {
+				if r == realmId {
+					hasRealm = true
+					break
+				}
+			}
+			if !hasRealm {
+				acc.realms.Push(realmId)
+			}
+			let starterBag = domain.Bag{
+				items: [domain.BagItem{
+					itemId: 1001
+					name: "Novice Potion"
+					count: 3
+					powerBonus: 0
+				}]
+			}
+			let ch = domain.Character{
+				playerId: actorId
+				realmId: realmId
+				name: name
+				job: job
+				level: 1
+				exp: 0
+				gold: 100
+				power: domain.CalculatePower(1, starterBag)
+				zoneId: domain.DEFAULT_ZONE_ID
+				arenaRating: domain.DEFAULT_ARENA_RATING
+			}
+			let emptyQuests = domain.QuestState{ quests: [] }
+			let emptyMailbox = domain.PlayerMailBox{
+				lastRealmMailId: 0
+				lastGlobalMailId: 0
+				nextLocalMailId: 0
+				mails: []
+			}
+			try ctx.Save(accountCodec, actorId, acc)
+			try ctx.Save(charCodec, rk, ch)
+			try ctx.Save(bagCodec, rk, starterBag)
+			try ctx.Save(questCodec, rk, emptyQuests)
+			try ctx.Save(mailboxCodec, rk, emptyMailbox)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			hub.SetOnline(realmId, actorId, ch.name, ch.zoneId)
+			.Ok(EncodeCharacterJson(ch))
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_SELECT_CHARACTER
+		participants: (actorId, _payload) => { .Ok([domain.AccountKey(actorId), try domain.CharacterKey(realmId, actorId)]) }
+		handle: (ctx, actorId, _payload) => {
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			let ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "no character on this realm"))
+			}
+			var acc = match try ctx.Load(accountCodec, actorId) {
+				.Some(a) => a
+				.None => domain.Account{ playerId: actorId; selectedRealmId: realmId; realms: [realmId] }
+			}
+			acc.selectedRealmId = realmId
+			try ctx.Save(accountCodec, actorId, acc)
+			hub.SetOnline(realmId, actorId, ch.name, ch.zoneId)
+			.Ok(EncodeCharacterJson(ch))
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_SET_ZONE
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let zoneId = try protocol.ReqInt(obj, "zoneId")
+			if zoneId <= 0 {
+				return .Err(core.Error.Invalid("zone-id", "zoneId must be positive"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			ch.zoneId = zoneId
+			try ctx.Save(charCodec, rk, ch)
+			hub.SetOnline(realmId, actorId, ch.name, ch.zoneId)
+			.Ok(json.JsonValue.Obj([protocol.JInt("playerId", actorId), protocol.JInt("zoneId", zoneId)]).Stringify())
+		}
+	})
+
+	// =========================================================================
+	// 2. GM Commands
+	// =========================================================================
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_GM_GRANT_ITEM
+		participants: (_actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			.Ok([try domain.CharacterKey(realmId, targetId), try domain.BagKey(realmId, targetId)])
+		}
+		handle: (ctx, _actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			let itemId = try protocol.ReqInt(obj, "itemId")
+			let itemName = try protocol.ReqStr(obj, "itemName")
+			let count = try protocol.ReqInt(obj, "count")
+			let powerBonus = protocol.OptInt(obj, "powerBonus", 0)
+			if itemId <= 0 || itemName.Len() == 0 || count <= 0 {
+				return .Err(core.Error.Invalid("gm-item", "invalid item arguments"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, targetId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "target character missing"))
+			}
+			let bag0 = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => domain.Bag{ items: [] }
+			}
+			let bag1 = domain.AddBagItem(bag0, itemId, itemName, count, powerBonus)
+			ch.power = domain.CalculatePower(ch.level, bag1)
+			try ctx.Save(bagCodec, rk, bag1)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(json.JsonValue.Obj([protocol.JInt("targetPlayerId", targetId), protocol.JInt("itemId", itemId), protocol.JInt("power", ch.power)]).Stringify())
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_GM_SEND_PERSONAL_MAIL
+		participants: (_actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			.Ok([try domain.MailboxKey(realmId, targetId)])
+		}
+		handle: (ctx, _actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			let title = try protocol.ReqStr(obj, "title")
+			let content = try protocol.ReqStr(obj, "content")
+			let gold = protocol.OptInt(obj, "gold", 0)
+			let itemId = protocol.OptInt(obj, "itemId", 0)
+			let itemName = protocol.OptStr(obj, "itemName", "")
+			let itemCount = protocol.OptInt(obj, "itemCount", 0)
+			let itemPower = protocol.OptInt(obj, "itemPowerBonus", 0)
+			if title.Len() == 0 {
+				return .Err(core.Error.Invalid("mail-title", "mail title required"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, targetId)
+			var mb = match try ctx.Load(mailboxCodec, rk) {
+				.Some(m) => m
+				.None => return .Err(core.Error.Rejected("mailbox-not-found", "target mailbox missing"))
+			}
+			mb.nextLocalMailId += 1
+			let mailId = mb.nextLocalMailId
+			mb.mails.Push(domain.MailItem{
+				mailId: mailId
+				scope: "personal"
+				title: title
+				content: content
+				gold: gold
+				itemId: itemId
+				itemName: itemName
+				itemCount: itemCount
+				itemPowerBonus: itemPower
+				claimed: false
+			})
+			try ctx.Save(mailboxCodec, rk, mb)
+			.Ok(json.JsonValue.Obj([protocol.JInt("mailId", mailId), protocol.JStr("scope", "personal")]).Stringify())
+		}
+	})
+
+	// Realm broadcast mail: written ONCE to RealmMailFeed(realmId) — ZERO fan-out!
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_GM_SEND_REALM_MAIL
+		participants: (_actorId, _payload) => .Ok([domain.RealmMailFeedKey(realmId)])
+		handle: (ctx, _actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let title = try protocol.ReqStr(obj, "title")
+			let content = try protocol.ReqStr(obj, "content")
+			let gold = protocol.OptInt(obj, "gold", 0)
+			let itemId = protocol.OptInt(obj, "itemId", 0)
+			let itemName = protocol.OptStr(obj, "itemName", "")
+			let itemCount = protocol.OptInt(obj, "itemCount", 0)
+			let itemPower = protocol.OptInt(obj, "itemPowerBonus", 0)
+			if title.Len() == 0 {
+				return .Err(core.Error.Invalid("mail-title", "mail title required"))
+			}
+			var feed = match try ctx.Load(realmMailCodec, realmId) {
+				.Some(f) => f
+				.None => domain.MailFeed{ nextMailId: 0; mails: [] }
+			}
+			feed.nextMailId += 1
+			let mailId = feed.nextMailId
+			let item = domain.MailItem{
+				mailId: mailId
+				scope: "realm"
+				title: title
+				content: content
+				gold: gold
+				itemId: itemId
+				itemName: itemName
+				itemCount: itemCount
+				itemPowerBonus: itemPower
+				claimed: false
+			}
+			feed.mails.Push(item)
+			try ctx.Save(realmMailCodec, realmId, feed)
+			hub.RecordRealmMail(realmId, item)
+			.Ok(json.JsonValue.Obj([protocol.JInt("mailId", mailId), protocol.JStr("scope", "realm"), protocol.JInt("realmId", realmId)]).Stringify())
+		}
+	})
+
+	// Global broadcast mail: written ONCE to GlobalMailFeed(1) — ZERO fan-out!
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_GM_SEND_GLOBAL_MAIL
+		participants: (_actorId, _payload) => .Ok([domain.GlobalMailFeedKey()])
+		handle: (ctx, _actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let title = try protocol.ReqStr(obj, "title")
+			let content = try protocol.ReqStr(obj, "content")
+			let gold = protocol.OptInt(obj, "gold", 0)
+			let itemId = protocol.OptInt(obj, "itemId", 0)
+			let itemName = protocol.OptStr(obj, "itemName", "")
+			let itemCount = protocol.OptInt(obj, "itemCount", 0)
+			let itemPower = protocol.OptInt(obj, "itemPowerBonus", 0)
+			if title.Len() == 0 {
+				return .Err(core.Error.Invalid("mail-title", "mail title required"))
+			}
+			var feed = match try ctx.Load(globalMailCodec, domain.GLOBAL_ID) {
+				.Some(f) => f
+				.None => domain.MailFeed{ nextMailId: 0; mails: [] }
+			}
+			feed.nextMailId += 1
+			let mailId = feed.nextMailId
+			let item = domain.MailItem{
+				mailId: mailId
+				scope: "global"
+				title: title
+				content: content
+				gold: gold
+				itemId: itemId
+				itemName: itemName
+				itemCount: itemCount
+				itemPowerBonus: itemPower
+				claimed: false
+			}
+			feed.mails.Push(item)
+			try ctx.Save(globalMailCodec, domain.GLOBAL_ID, feed)
+			hub.RecordGlobalMail(item)
+			.Ok(json.JsonValue.Obj([protocol.JInt("mailId", mailId), protocol.JStr("scope", "global")]).Stringify())
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_GM_COMPLETE_QUEST
+		participants: (_actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			.Ok([try domain.CharacterKey(realmId, targetId), try domain.BagKey(realmId, targetId), try domain.QuestsKey(realmId, targetId)])
+		}
+		handle: (ctx, _actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			let questId = try protocol.ReqInt(obj, "questId")
+			let rk = try domain.RealmPlayerKeyId(realmId, targetId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "target character missing"))
+			}
+			var bag = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => domain.Bag{ items: [] }
+			}
+			var qs = match try ctx.Load(questCodec, rk) {
+				.Some(q) => q
+				.None => domain.QuestState{ quests: [] }
+			}
+			let nextQuests: List[domain.QuestEntry] = []
+			var found = false
+			for q in qs.quests {
+				if q.questId == questId {
+					found = true
+					if q.rewarded {
+						return .Err(core.Error.Rejected("quest-already-rewarded", "quest already rewarded"))
+					}
+					var doneQ = q
+					doneQ.progress = doneQ.targetCount
+					doneQ.completed = true
+					doneQ.rewarded = true
+					ch = domain.ApplyExp(ch, doneQ.rewardExp)
+					ch.gold += doneQ.rewardGold
+					if doneQ.rewardItemId > 0 && doneQ.rewardItemCount > 0 {
+						bag = domain.AddBagItem(bag, doneQ.rewardItemId, doneQ.rewardItemName, doneQ.rewardItemCount, doneQ.rewardItemPower)
+					}
+					nextQuests.Push(doneQ)
+				} else {
+					nextQuests.Push(q)
+				}
+			}
+			if !found {
+				match domain.QuestTemplate(questId) {
+					.Some(tmpl) => {
+						var doneQ = tmpl
+						doneQ.progress = doneQ.targetCount
+						doneQ.completed = true
+						doneQ.rewarded = true
+						ch = domain.ApplyExp(ch, doneQ.rewardExp)
+						ch.gold += doneQ.rewardGold
+						if doneQ.rewardItemId > 0 && doneQ.rewardItemCount > 0 {
+							bag = domain.AddBagItem(bag, doneQ.rewardItemId, doneQ.rewardItemName, doneQ.rewardItemCount, doneQ.rewardItemPower)
+						}
+						nextQuests.Push(doneQ)
+					}
+					.None => return .Err(core.Error.Rejected("unknown-quest", "quest template not found"))
+				}
+			}
+			qs.quests = nextQuests
+			ch.power = domain.CalculatePower(ch.level, bag)
+			try ctx.Save(questCodec, rk, qs)
+			try ctx.Save(bagCodec, rk, bag)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(EncodeCharacterJson(ch))
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_GM_LEVEL_UP
+		participants: (_actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			.Ok([try domain.CharacterKey(realmId, targetId), try domain.BagKey(realmId, targetId)])
+		}
+		handle: (ctx, _actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			let levels = try protocol.ReqInt(obj, "levels")
+			if levels <= 0 || levels > 100 {
+				return .Err(core.Error.Invalid("gm-levels", "levels must be in 1..100"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, targetId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "target character missing"))
+			}
+			let bag = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => domain.Bag{ items: [] }
+			}
+			ch.level += levels
+			ch.power = domain.CalculatePower(ch.level, bag)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(EncodeCharacterJson(ch))
+		}
+	})
+
+	// =========================================================================
+	// 3. Inventory / Bag
+	// =========================================================================
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_BAG_USE_ITEM
+		participants: (actorId, _payload) => { .Ok([try domain.CharacterKey(realmId, actorId), try domain.BagKey(realmId, actorId)]) }
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let itemId = try protocol.ReqInt(obj, "itemId")
+			let count = try protocol.ReqInt(obj, "count")
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			let bag0 = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => return .Err(core.Error.Rejected("bag-not-found", "bag missing"))
+			}
+			let bag1 = try domain.RemoveBagItem(bag0, itemId, count)
+			ch = domain.ApplyExp(ch, count * 25)
+			ch.power = domain.CalculatePower(ch.level, bag1)
+			try ctx.Save(bagCodec, rk, bag1)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(EncodeCharacterJson(ch))
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_BAG_REMOVE_ITEM
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId), try domain.BagKey(realmId, actorId)])
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let itemId = try protocol.ReqInt(obj, "itemId")
+			let count = try protocol.ReqInt(obj, "count")
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			let bag0 = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => return .Err(core.Error.Rejected("bag-not-found", "bag missing"))
+			}
+			let bag1 = try domain.RemoveBagItem(bag0, itemId, count)
+			ch.power = domain.CalculatePower(ch.level, bag1)
+			try ctx.Save(bagCodec, rk, bag1)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(json.JsonValue.Obj([protocol.JInt("itemId", itemId), protocol.JInt("remainingKinds", bag1.items.Len()), protocol.JInt("power", ch.power)]).Stringify())
+		}
+	})
+
+	// =========================================================================
+	// 4. Solo Quest System
+	// =========================================================================
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_QUEST_ACCEPT
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId), try domain.QuestsKey(realmId, actorId)])
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let questId = try protocol.ReqInt(obj, "questId")
+			let tmpl = match domain.QuestTemplate(questId) {
+				.Some(q) => q
+				.None => return .Err(core.Error.Rejected("unknown-quest", "quest does not exist"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			if let .None = try ctx.Load(charCodec, rk) {
+				return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			var qs = match try ctx.Load(questCodec, rk) {
+				.Some(q) => q
+				.None => domain.QuestState{ quests: [] }
+			}
+			for existing in qs.quests {
+				if existing.questId == questId {
+					return .Err(core.Error.Rejected("quest-exists", "quest already accepted"))
+				}
+			}
+			qs.quests.Push(tmpl)
+			try ctx.Save(questCodec, rk, qs)
+			.Ok(json.JsonValue.Obj([protocol.JInt("questId", questId), protocol.JStr("title", tmpl.title)]).Stringify())
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_QUEST_PROGRESS
+		participants: (actorId, _payload) => .Ok([try domain.QuestsKey(realmId, actorId)])
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let questId = try protocol.ReqInt(obj, "questId")
+			let delta = try protocol.ReqInt(obj, "delta")
+			if delta <= 0 {
+				return .Err(core.Error.Invalid("quest-delta", "delta must be positive"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			var qs = match try ctx.Load(questCodec, rk) {
+				.Some(q) => q
+				.None => return .Err(core.Error.Rejected("quests-not-found", "quest state missing"))
+			}
+			let nextQuests: List[domain.QuestEntry] = []
+			var found = false
+			var finalProg: I64 = 0
+			var isComp = false
+			for q in qs.quests {
+				if q.questId == questId {
+					found = true
+					if q.rewarded {
+						return .Err(core.Error.Rejected("quest-already-rewarded", "quest already turned in"))
+					}
+					var u = q
+					u.progress += delta
+					if u.progress >= u.targetCount {
+						u.progress = u.targetCount
+						u.completed = true
+					}
+					finalProg = u.progress
+					isComp = u.completed
+					nextQuests.Push(u)
+				} else {
+					nextQuests.Push(q)
+				}
+			}
+			if !found {
+				return .Err(core.Error.Rejected("quest-not-accepted", "quest not accepted"))
+			}
+			qs.quests = nextQuests
+			try ctx.Save(questCodec, rk, qs)
+			.Ok(json.JsonValue.Obj([protocol.JInt("questId", questId), protocol.JInt("progress", finalProg), protocol.JBool("completed", isComp)]).Stringify())
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_QUEST_TURN_IN
+		participants: (actorId, _payload) => { .Ok([try domain.CharacterKey(realmId, actorId), try domain.BagKey(realmId, actorId), try domain.QuestsKey(realmId, actorId)]) }
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let questId = try protocol.ReqInt(obj, "questId")
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			var bag = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => domain.Bag{ items: [] }
+			}
+			var qs = match try ctx.Load(questCodec, rk) {
+				.Some(q) => q
+				.None => return .Err(core.Error.Rejected("quests-not-found", "quest state missing"))
+			}
+			let nextQuests: List[domain.QuestEntry] = []
+			var found = false
+			for q in qs.quests {
+				if q.questId == questId {
+					found = true
+					if !q.completed {
+						return .Err(core.Error.Rejected("quest-incomplete", "quest objectives not met"))
+					}
+					if q.rewarded {
+						return .Err(core.Error.Rejected("quest-already-rewarded", "quest already rewarded"))
+					}
+					var u = q
+					u.rewarded = true
+					ch = domain.ApplyExp(ch, u.rewardExp)
+					ch.gold += u.rewardGold
+					if u.rewardItemId > 0 && u.rewardItemCount > 0 {
+						bag = domain.AddBagItem(bag, u.rewardItemId, u.rewardItemName, u.rewardItemCount, u.rewardItemPower)
+					}
+					nextQuests.Push(u)
+				} else {
+					nextQuests.Push(q)
+				}
+			}
+			if !found {
+				return .Err(core.Error.Rejected("quest-not-accepted", "quest not accepted"))
+			}
+			qs.quests = nextQuests
+			ch.power = domain.CalculatePower(ch.level, bag)
+			try ctx.Save(questCodec, rk, qs)
+			try ctx.Save(bagCodec, rk, bag)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(EncodeCharacterJson(ch))
+		}
+	})
+
+	// =========================================================================
+	// 5. 3-Tier Mail Lazy Sync & Claim (Anti-Write-Amplification)
+	// =========================================================================
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_MAIL_SYNC
+		participants: (actorId, _payload) => { .Ok([try domain.MailboxKey(realmId, actorId)]) }
+		handle: (ctx, actorId, _payload) => {
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			var mb = match try ctx.Load(mailboxCodec, rk) {
+				.Some(m) => m
+				.None => return .Err(core.Error.Rejected("mailbox-not-found", "mailbox missing"))
+			}
+			var pulled: I64 = 0
+			for m in hub.RealmMailsAfter(realmId, mb.lastRealmMailId) {
+				mb.nextLocalMailId += 1
+				var copy = m
+				copy.mailId = mb.nextLocalMailId
+				copy.claimed = false
+				mb.mails.Push(copy)
+				if m.mailId > mb.lastRealmMailId {
+					mb.lastRealmMailId = m.mailId
+				}
+				pulled += 1
+			}
+			for m in hub.GlobalMailsAfter(mb.lastGlobalMailId) {
+				mb.nextLocalMailId += 1
+				var copy = m
+				copy.mailId = mb.nextLocalMailId
+				copy.claimed = false
+				mb.mails.Push(copy)
+				if m.mailId > mb.lastGlobalMailId {
+					mb.lastGlobalMailId = m.mailId
+				}
+				pulled += 1
+			}
+			if pulled > 0 {
+				try ctx.Save(mailboxCodec, rk, mb)
+			}
+			.Ok(json.JsonValue.Obj([protocol.JInt("pulled", pulled), protocol.JInt("totalMails", mb.mails.Len()), protocol.JInt("lastRealmMailId", mb.lastRealmMailId), protocol.JInt("lastGlobalMailId", mb.lastGlobalMailId)]).Stringify())
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_MAIL_CLAIM
+		participants: (actorId, _payload) => { .Ok([try domain.CharacterKey(realmId, actorId), try domain.BagKey(realmId, actorId), try domain.MailboxKey(realmId, actorId)]) }
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let mailId = try protocol.ReqInt(obj, "mailId")
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			var bag = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => domain.Bag{ items: [] }
+			}
+			var mb = match try ctx.Load(mailboxCodec, rk) {
+				.Some(m) => m
+				.None => return .Err(core.Error.Rejected("mailbox-not-found", "mailbox missing"))
+			}
+			let nextMails: List[domain.MailItem] = []
+			var found = false
+			for m in mb.mails {
+				if m.mailId == mailId {
+					found = true
+					if m.claimed {
+						return .Err(core.Error.Rejected("mail-already-claimed", "mail already claimed"))
+					}
+					var u = m
+					u.claimed = true
+					ch.gold += u.gold
+					if u.itemId > 0 && u.itemCount > 0 {
+						bag = domain.AddBagItem(bag, u.itemId, u.itemName, u.itemCount, u.itemPowerBonus)
+					}
+					nextMails.Push(u)
+				} else {
+					nextMails.Push(m)
+				}
+			}
+			if !found {
+				return .Err(core.Error.Rejected("mail-not-found", "mail not found"))
+			}
+			mb.mails = nextMails
+			ch.power = domain.CalculatePower(ch.level, bag)
+			try ctx.Save(mailboxCodec, rk, mb)
+			try ctx.Save(bagCodec, rk, bag)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(EncodeCharacterJson(ch))
+		}
+	})
+
+	// =========================================================================
+	// 6. 3-Tier Chat (Private Whisper, Zone Chat, Realm World Chat)
+	// =========================================================================
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_CHAT_PRIVATE
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			let message = try protocol.ReqStr(obj, "message")
+			if targetId <= 0 || message.Len() == 0 {
+				return .Err(core.Error.Invalid("chat-private", "targetPlayerId > 0 and non-empty message required"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			let ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			let delivered = hub.SendPrivate(realmId, actorId, ch.name, targetId, message)
+			.Ok(json.JsonValue.Obj([protocol.JBool("delivered", delivered), protocol.JInt("targetPlayerId", targetId)]).Stringify())
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_CHAT_ZONE
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let message = try protocol.ReqStr(obj, "message")
+			if message.Len() == 0 {
+				return .Err(core.Error.Invalid("chat-zone", "non-empty message required"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			let ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			let count = hub.SendZone(realmId, ch.zoneId, actorId, ch.name, message)
+			.Ok(json.JsonValue.Obj([protocol.JInt("delivered", count), protocol.JInt("zoneId", ch.zoneId)]).Stringify())
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_CHAT_WORLD
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let message = try protocol.ReqStr(obj, "message")
+			if message.Len() == 0 {
+				return .Err(core.Error.Invalid("chat-world", "non-empty message required"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			let ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			let count = hub.SendWorld(realmId, actorId, ch.name, message)
+			.Ok(json.JsonValue.Obj([protocol.JInt("delivered", count), protocol.JInt("realmId", realmId)]).Stringify())
+		}
+	})
+
+	// =========================================================================
+	// 7. Read-Only Queries (bypass Scheduler via LogicWorker.ExecuteQuery)
+	// =========================================================================
+
+	try reg.RegisterQuery(core.QuerySpec{
+		name: protocol.QRY_GET_REALMS
+		participants: (_actorId, _payload) => .Ok([])
+		handle: (_ctx, actorId, _payload) => {
+			let selectedRealm = hub.GetSelectedRealm(actorId)
+			let arr: List[^json.JsonValue] = []
+			for r in domain.DefaultRealms() {
+				arr.Push(box json.JsonValue.Obj([protocol.JInt("realmId", r.realmId), protocol.JStr("name", r.name), protocol.JStr("status", r.status)]))
+			}
+			.Ok(json.JsonValue.Obj([protocol.JInt("selectedRealmId", selectedRealm), protocol.JVal("realms", box json.JsonValue.Arr(arr))]).Stringify())
+		}
+	})
+
+	try reg.RegisterQuery(core.QuerySpec{
+		name: protocol.QRY_GET_PROFILE
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (ctx, actorId, _payload) => {
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			let ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			.Ok(EncodeCharacterJson(ch))
+		}
+	})
+
+	try reg.RegisterQuery(core.QuerySpec{
+		name: protocol.QRY_GET_BAG
+		participants: (actorId, _payload) => .Ok([try domain.BagKey(realmId, actorId)])
+		handle: (ctx, actorId, _payload) => {
+			let key = try domain.BagKey(realmId, actorId)
+			match try ctx.GetRaw(key) {
+				.Some(raw) => .Ok(raw)
+				.None => bagCodec.encode(domain.Bag{ items: [] })
+			}
+		}
+	})
+
+	try reg.RegisterQuery(core.QuerySpec{
+		name: protocol.QRY_GET_QUESTS
+		participants: (actorId, _payload) => .Ok([try domain.QuestsKey(realmId, actorId)])
+		handle: (ctx, actorId, _payload) => {
+			let key = try domain.QuestsKey(realmId, actorId)
+			match try ctx.GetRaw(key) {
+				.Some(raw) => .Ok(raw)
+				.None => questCodec.encode(domain.QuestState{ quests: [] })
+			}
+		}
+	})
+
+	try reg.RegisterQuery(core.QuerySpec{
+		name: protocol.QRY_GET_MAILS
+		participants: (actorId, _payload) => .Ok([try domain.MailboxKey(realmId, actorId)])
+		handle: (ctx, actorId, _payload) => {
+			let key = try domain.MailboxKey(realmId, actorId)
+			match try ctx.GetRaw(key) {
+				.Some(raw) => .Ok(raw)
+				.None => mailboxCodec.encode(domain.PlayerMailBox{
+					lastRealmMailId: 0
+					lastGlobalMailId: 0
+					nextLocalMailId: 0
+					mails: []
+				})
+			}
+		}
+	})
+
+	try reg.RegisterQuery(core.QuerySpec{
+		name: protocol.QRY_GET_REALM_LEADERBOARD
+		participants: (_actorId, _payload) => .Ok([])
+		handle: (_ctx, _actorId, payload) => {
+			var sortBy = "power"
+			var limit: I64 = 10
+			if payload.Len() > 0 {
+				let obj = try protocol.ParseObject(payload)
+				sortBy = protocol.OptStr(obj, "sortBy", "power")
+				limit = protocol.OptInt(obj, "limit", 10)
+			}
+			.Ok(hub.GetRealmLeaderboardJson(realmId, sortBy, limit))
+		}
+	})
+
+	try reg.RegisterQuery(core.QuerySpec{
+		name: protocol.QRY_GET_GLOBAL_LEADERBOARD
+		participants: (_actorId, _payload) => .Ok([])
+		handle: (_ctx, _actorId, payload) => {
+			var sortBy = "power"
+			var limit: I64 = 10
+			if payload.Len() > 0 {
+				let obj = try protocol.ParseObject(payload)
+				sortBy = protocol.OptStr(obj, "sortBy", "power")
+				limit = protocol.OptInt(obj, "limit", 10)
+			}
+			.Ok(hub.GetGlobalLeaderboardJson(sortBy, limit))
+		}
+	})
+
+	// =========================================================================
+	// 8. M2 Party System (1-3 players + real-time Server Push)
+	// =========================================================================
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_PARTY_CREATE
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (ctx, actorId, _payload) => {
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			let ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			let p = try hub.CreateParty(realmId, actorId, ch.name)
+			.Ok(domain.EncodePartyJson(p))
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_PARTY_INVITE
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (_ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			let p = try hub.InviteToParty(realmId, actorId, targetId)
+			.Ok(domain.EncodePartyJson(p))
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_PARTY_JOIN
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let partyId = try protocol.ReqInt(obj, "partyId")
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			let ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			let p = try hub.JoinParty(realmId, actorId, ch.name, partyId)
+			.Ok(domain.EncodePartyJson(p))
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_PARTY_LEAVE
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (_ctx, actorId, _payload) => {
+			match try hub.LeaveParty(realmId, actorId) {
+				.Some(p) => .Ok(domain.EncodePartyJson(p))
+				.None => .Ok(json.JsonValue.Obj([protocol.JBool("disbanded", true)]).Stringify())
+			}
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_PARTY_TRANSFER_LEADER
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (_ctx, actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let newLeaderId = try protocol.ReqInt(obj, "newLeaderId")
+			let p = try hub.TransferPartyLeader(realmId, actorId, newLeaderId)
+			.Ok(domain.EncodePartyJson(p))
+		}
+	})
+
+	try reg.RegisterQuery(core.QuerySpec{
+		name: protocol.QRY_GET_PARTY
+		participants: (_actorId, _payload) => .Ok([])
+		handle: (_ctx, actorId, _payload) => {
+			match hub.GetPlayerParty(realmId, actorId) {
+				.Some(p) => .Ok(domain.EncodePartyJson(p))
+				.None => .Ok(json.JsonValue.Obj([protocol.JBool("inParty", false)]).Stringify())
+			}
+		}
+	})
+
+	// =========================================================================
+	// 9. M2 Cross-Realm Matchmaking (PVE 1-3 & PVP 1v1 / 2v2 / 3v3)
+	// =========================================================================
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_MATCH_PVE_ENQUEUE
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (ctx, actorId, payload) => {
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			if let .None = try ctx.Load(charCodec, rk) {
+				return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			var minPlayers: I64 = 3
+			if payload.Len() > 0 {
+				let obj = try protocol.ParseObject(payload)
+				minPlayers = protocol.OptInt(obj, "minPlayers", 3)
+			}
+			let members: List[MatchParticipant] = []
+			match hub.GetPlayerParty(realmId, actorId) {
+				.Some(p) => {
+					if p.leaderId != actorId {
+						return .Err(core.Error.Rejected("not-party-leader", "only party leader may enqueue party"))
+					}
+					for m in p.members {
+						members.Push(MatchParticipant{ realmId: m.realmId; playerId: m.playerId; team: 0 })
+					}
+				}
+				.None => {
+					members.Push(MatchParticipant{ realmId: realmId; playerId: actorId; team: 0 })
+				}
+			}
+			match try mm.EnqueuePve(members, minPlayers) {
+				.Some(mf) => .Ok(json.JsonValue.Obj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
+				.None => .Ok(json.JsonValue.Obj([protocol.JBool("matched", false), protocol.JStr("mode", "pve")]).Stringify())
+			}
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_MATCH_PVE_CANCEL
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (_ctx, actorId, _payload) => {
+			let ok = mm.CancelPve(realmId, actorId)
+			.Ok(json.JsonValue.Obj([protocol.JBool("cancelled", ok)]).Stringify())
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_MATCH_PVP_ENQUEUE
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (ctx, actorId, payload) => {
+			let rk = try domain.RealmPlayerKeyId(realmId, actorId)
+			if let .None = try ctx.Load(charCodec, rk) {
+				return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			let obj = try protocol.ParseObject(payload)
+			let mode = try protocol.ReqStr(obj, "mode")
+			match try mm.EnqueuePvp(mode, realmId, actorId) {
+				.Some(mf) => .Ok(json.JsonValue.Obj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
+				.None => .Ok(json.JsonValue.Obj([protocol.JBool("matched", false), protocol.JStr("mode", mode)]).Stringify())
+			}
+		}
+	})
+
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_MATCH_PVP_CANCEL
+		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
+		handle: (_ctx, actorId, _payload) => {
+			let ok = mm.CancelPvp(realmId, actorId)
+			.Ok(json.JsonValue.Obj([protocol.JBool("cancelled", ok)]).Stringify())
+		}
+	})
+
+	try reg.RegisterQuery(core.QuerySpec{
+		name: protocol.QRY_GET_MATCH_STATUS
+		participants: (_actorId, _payload) => .Ok([])
+		handle: (_ctx, actorId, _payload) => {
+			let st = mm.GetStatus(realmId, actorId)
+			.Ok(json.JsonValue.Obj([protocol.JBool("queued", st.queued), protocol.JStr("mode", st.mode), protocol.JInt("queueSize", st.queueSize)]).Stringify())
+		}
+	})
+
+	// =========================================================================
+	// 9b. Ephemeral Actions (`ActionSpec` / `"act"` fast path — zero Scheduler/DB/receipts)
+	// =========================================================================
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_CHAT_PRIVATE
+		handle: (actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			let message = try protocol.ReqStr(obj, "message")
+			if targetId <= 0 || message.Len() == 0 {
+				return .Err(core.Error.Invalid("chat-private", "targetPlayerId > 0 and non-empty message required"))
+			}
+			let name = match hub.GetOnlineMember(realmId, actorId) {
+				.Some(m) => m.charName
+				.None => "Player-" + actorId.ToString()
+			}
+			let delivered = hub.SendPrivate(realmId, actorId, name, targetId, message)
+			.Ok(json.JsonValue.Obj([protocol.JBool("delivered", delivered), protocol.JInt("targetPlayerId", targetId)]).Stringify())
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_CHAT_ZONE
+		handle: (actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let message = try protocol.ReqStr(obj, "message")
+			if message.Len() == 0 {
+				return .Err(core.Error.Invalid("chat-zone", "non-empty message required"))
+			}
+			var zoneId: I64 = 1
+			var name = "Player-" + actorId.ToString()
+			if let .Some(m) = hub.GetOnlineMember(realmId, actorId) {
+				zoneId = m.zoneId
+				name = m.charName
+			}
+			let count = hub.SendZone(realmId, zoneId, actorId, name, message)
+			.Ok(json.JsonValue.Obj([protocol.JInt("delivered", count), protocol.JInt("zoneId", zoneId)]).Stringify())
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_CHAT_WORLD
+		handle: (actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let message = try protocol.ReqStr(obj, "message")
+			if message.Len() == 0 {
+				return .Err(core.Error.Invalid("chat-world", "non-empty message required"))
+			}
+			let name = match hub.GetOnlineMember(realmId, actorId) {
+				.Some(m) => m.charName
+				.None => "Player-" + actorId.ToString()
+			}
+			let count = hub.SendWorld(realmId, actorId, name, message)
+			.Ok(json.JsonValue.Obj([protocol.JInt("delivered", count), protocol.JInt("realmId", realmId)]).Stringify())
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_PARTY_CREATE
+		handle: (actorId, _payload) => {
+			let name = match hub.GetOnlineMember(realmId, actorId) {
+				.Some(m) => m.charName
+				.None => "Player-" + actorId.ToString()
+			}
+			let p = try hub.CreateParty(realmId, actorId, name)
+			.Ok(domain.EncodePartyJson(p))
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_PARTY_INVITE
+		handle: (actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let targetId = try protocol.ReqInt(obj, "targetPlayerId")
+			let p = try hub.InviteToParty(realmId, actorId, targetId)
+			.Ok(domain.EncodePartyJson(p))
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_PARTY_JOIN
+		handle: (actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let partyId = try protocol.ReqInt(obj, "partyId")
+			let name = match hub.GetOnlineMember(realmId, actorId) {
+				.Some(m) => m.charName
+				.None => "Player-" + actorId.ToString()
+			}
+			let p = try hub.JoinParty(realmId, actorId, name, partyId)
+			.Ok(domain.EncodePartyJson(p))
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_PARTY_LEAVE
+		handle: (actorId, _payload) => {
+			match try hub.LeaveParty(realmId, actorId) {
+				.Some(p) => .Ok(domain.EncodePartyJson(p))
+				.None => .Ok(json.JsonValue.Obj([protocol.JBool("disbanded", true)]).Stringify())
+			}
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_PARTY_TRANSFER_LEADER
+		handle: (actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let newLeaderId = try protocol.ReqInt(obj, "newLeaderId")
+			let p = try hub.TransferPartyLeader(realmId, actorId, newLeaderId)
+			.Ok(domain.EncodePartyJson(p))
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_MATCH_PVE_ENQUEUE
+		handle: (actorId, payload) => {
+			var minPlayers: I64 = 3
+			if payload.Len() > 0 {
+				let obj = try protocol.ParseObject(payload)
+				minPlayers = protocol.OptInt(obj, "minPlayers", 3)
+			}
+			let members: List[MatchParticipant] = []
+			match hub.GetPlayerParty(realmId, actorId) {
+				.Some(p) => {
+					if p.leaderId != actorId {
+						return .Err(core.Error.Rejected("not-party-leader", "only party leader may enqueue party"))
+					}
+					for m in p.members {
+						members.Push(MatchParticipant{ realmId: m.realmId; playerId: m.playerId; team: 0 })
+					}
+				}
+				.None => {
+					members.Push(MatchParticipant{ realmId: realmId; playerId: actorId; team: 0 })
+				}
+			}
+			match try mm.EnqueuePve(members, minPlayers) {
+				.Some(mf) => .Ok(json.JsonValue.Obj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
+				.None => .Ok(json.JsonValue.Obj([protocol.JBool("matched", false), protocol.JStr("mode", "pve")]).Stringify())
+			}
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_MATCH_PVE_CANCEL
+		handle: (actorId, _payload) => {
+			let ok = mm.CancelPve(realmId, actorId)
+			.Ok(json.JsonValue.Obj([protocol.JBool("cancelled", ok)]).Stringify())
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_MATCH_PVP_ENQUEUE
+		handle: (actorId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let mode = try protocol.ReqStr(obj, "mode")
+			match try mm.EnqueuePvp(mode, realmId, actorId) {
+				.Some(mf) => .Ok(json.JsonValue.Obj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
+				.None => .Ok(json.JsonValue.Obj([protocol.JBool("matched", false), protocol.JStr("mode", mode)]).Stringify())
+			}
+		}
+	})
+
+	try reg.RegisterAction(core.ActionSpec{
+		name: protocol.CMD_MATCH_PVP_CANCEL
+		handle: (actorId, _payload) => {
+			let ok = mm.CancelPvp(realmId, actorId)
+			.Ok(json.JsonValue.Obj([protocol.JBool("cancelled", ok)]).Stringify())
+		}
+	})
+
+	// =========================================================================
+	// 10. M2 Settlement PlayerEvents (strictly player-local <= 3 entities)
+	// =========================================================================
+
+	try reg.RegisterEvent(core.EventSpec{
+		name: protocol.EVT_WORLD_MONSTER_KILL
+		participants: (targetPlayerId, _payload) => { .Ok([try domain.CharacterKey(realmId, targetPlayerId), try domain.BagKey(realmId, targetPlayerId), try domain.QuestsKey(realmId, targetPlayerId)]) }
+		handle: (ctx, targetPlayerId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let exp = protocol.OptInt(obj, "exp", 0)
+			let gold = protocol.OptInt(obj, "gold", 0)
+			let dropItemId = protocol.OptInt(obj, "dropItemId", 0)
+			let dropQty = protocol.OptInt(obj, "dropQty", 0)
+			let rk = try domain.RealmPlayerKeyId(realmId, targetPlayerId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			var bag = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => domain.Bag{ items: [] }
+			}
+			var qs = match try ctx.Load(questCodec, rk) {
+				.Some(q) => q
+				.None => domain.QuestState{ quests: [] }
+			}
+			ch = domain.ApplyExp(ch, exp)
+			ch.gold += gold
+			if dropItemId > 0 && dropQty > 0 {
+				bag = domain.AddBagItem(bag, dropItemId, "Monster Drop #" + dropItemId.ToString(), dropQty, 10)
+			}
+			qs = AdvanceActiveQuests(qs, 1)
+			ch.power = domain.CalculatePower(ch.level, bag)
+			try ctx.Save(bagCodec, rk, bag)
+			try ctx.Save(questCodec, rk, qs)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(.())
+		}
+	})
+
+	try reg.RegisterEvent(core.EventSpec{
+		name: protocol.EVT_PVE_BOSS_CLEAR
+		participants: (targetPlayerId, _payload) => { .Ok([try domain.CharacterKey(realmId, targetPlayerId), try domain.BagKey(realmId, targetPlayerId), try domain.QuestsKey(realmId, targetPlayerId)]) }
+		handle: (ctx, targetPlayerId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let exp = protocol.OptInt(obj, "exp", 0)
+			let gold = protocol.OptInt(obj, "gold", 0)
+			let rewardItemId = protocol.OptInt(obj, "rewardItemId", 0)
+			let rewardQty = protocol.OptInt(obj, "rewardQty", 0)
+			let rk = try domain.RealmPlayerKeyId(realmId, targetPlayerId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			var bag = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => domain.Bag{ items: [] }
+			}
+			var qs = match try ctx.Load(questCodec, rk) {
+				.Some(q) => q
+				.None => domain.QuestState{ quests: [] }
+			}
+			ch = domain.ApplyExp(ch, exp)
+			ch.gold += gold
+			if rewardItemId > 0 && rewardQty > 0 {
+				bag = domain.AddBagItem(bag, rewardItemId, "Boss Relic #" + rewardItemId.ToString(), rewardQty, 50)
+			}
+			qs = AdvanceActiveQuests(qs, 1)
+			ch.power = domain.CalculatePower(ch.level, bag)
+			try ctx.Save(bagCodec, rk, bag)
+			try ctx.Save(questCodec, rk, qs)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(.())
+		}
+	})
+
+	try reg.RegisterEvent(core.EventSpec{
+		name: protocol.EVT_PVP_MATCH_RESULT
+		participants: (targetPlayerId, _payload) => { .Ok([try domain.CharacterKey(realmId, targetPlayerId), try domain.BagKey(realmId, targetPlayerId)]) }
+		handle: (ctx, targetPlayerId, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let ratingDelta = protocol.OptInt(obj, "ratingDelta", 0)
+			let gold = protocol.OptInt(obj, "gold", 0)
+			let rk = try domain.RealmPlayerKeyId(realmId, targetPlayerId)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			let bag = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => domain.Bag{ items: [] }
+			}
+			ch.arenaRating += ratingDelta
+			if ch.arenaRating < 0 {
+				ch.arenaRating = 0
+			}
+			ch.gold += gold
+			ch.power = domain.CalculatePower(ch.level, bag)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(.())
+		}
+	})
+
+	.Ok(reg)
+}

@@ -1,0 +1,927 @@
+//! Seamless 2×2 4-Zone Open World engine (`NW=1001`, `NE=1002`, `SW=1003`, `SE=1004`
+//! on `[0, 2000) × [0, 2000)`, internal seams at `x = 1000` and `y = 1000`).
+//!
+//! Features:
+//! - 2D Ghost Mirroring (`GHOST_BAND = 100`) across edges AND 4-way corners (up to 3 neighbors)
+//! - 20-unit Hysteresis Margin (`HYSTERESIS_MARGIN = 20`) preventing boundary ping-pong
+//! - Cardinal (N/S/E/W) and Diagonal (`NW<->SE`, `NE<->SW`) seamless cross-host handoff
+//! - Clean Ghost -> Real promotion on `onJoin` (stale ghosts never overwrite real players)
+//! - Anti-speed-hack movement clamping (`ClampMoveStep`) + world boundary clamping
+//! - Full tick-driven Monster AI (`Idle -> Aggro/Chase -> Attack -> Leash -> Dead -> Respawn`)
+//! - Server-authoritative 4-skill ARPG combat + `bleedSourceRealm` attribution + `onZoneEnter` hook
+
+import line.core
+import std.strings
+
+pub const ZONE_NW_ROOM_ID: I64 = 1001
+pub const ZONE_NE_ROOM_ID: I64 = 1002
+pub const ZONE_SW_ROOM_ID: I64 = 1003
+pub const ZONE_SE_ROOM_ID: I64 = 1004
+
+// Backward-compatible aliases for 2-zone callers.
+pub const ZONE_A_ROOM_ID: I64 = 1001
+pub const ZONE_B_ROOM_ID: I64 = 1002
+
+pub const WORLD_MIN_X: I64 = 0
+pub const WORLD_MAX_X: I64 = 2000
+pub const WORLD_MIN_Y: I64 = 0
+pub const WORLD_MAX_Y: I64 = 2000
+pub const ZONE_BOUNDARY_X: I64 = 1000
+pub const ZONE_BOUNDARY_Y: I64 = 1000
+
+pub const HYSTERESIS_MARGIN: I64 = 20
+pub const GHOST_BAND: I64 = 100
+pub const WORLD_AOI_CELL_SIZE: I64 = 100
+
+pub const MONSTER_AGGRO_RADIUS: I64 = 110
+pub const MONSTER_MELEE_RANGE: I64 = 55
+pub const MONSTER_ATTACK_CD_MS: I64 = 900
+pub const MONSTER_LEASH_RADIUS: I64 = 260
+pub const MONSTER_MOVE_SPEED: I64 = 45
+
+const AI_IDLE: I64 = 0
+const AI_AGGRO: I64 = 1
+const AI_LEASH: I64 = 2
+const AI_DEAD: I64 = 3
+
+/// Static spawn template for an open-world monster.
+pub struct MonsterSpawn {
+	pub id: I64
+	pub x: I64
+	pub y: I64
+	pub maxHp: I64
+	pub atk: I64
+	pub defense: I64
+	pub exp: I64
+	pub gold: I64
+	pub dropItemId: I64
+	pub dropQty: I64
+	pub respawnMs: I64
+}
+
+/// Link to an adjacent zone (cardinal or diagonal) hosted on another or the same `SceneHost`.
+pub struct NeighborZoneLink {
+	pub roomId: I64
+	pub hostAddr: String
+	pub minX: I64
+	pub maxX: I64
+	pub minY: I64
+	pub maxY: I64
+	/// Pre-registers `(playerId, realmId, x, y, hp, stats)` on the neighbor zone before handoff.
+	pub prepareEntry: (I64, I64, I64, I64, I64, CombatStats) -> Unit
+	/// Mirrors a ghost player `(playerId, realmId, x, y, hp)` into the neighbor zone's AOI.
+	pub upsertGhost: (I64, I64, I64, I64, I64) -> Unit
+	/// Removes a mirrored ghost `playerId` from the neighbor zone's AOI.
+	pub removeGhost: (I64) -> Unit
+}
+
+/// Configuration for a single seamless open-world zone.
+pub struct OpenWorldZoneConfig {
+	pub roomId: I64
+	pub minX: I64
+	pub maxX: I64
+	pub minY: I64
+	pub maxY: I64
+	pub tickMs: I64
+	pub monsters: List[MonsterSpawn]
+	pub onMonsterKill: (MonsterKillEvent) -> Unit
+	/// Optional hook invoked asynchronously on `onJoin`: `(realmId, playerId, roomId)`.
+	pub onZoneEnter: ?((I64, I64, I64) -> Unit)
+	/// Issues a single-use scene ticket for `(nextRoomId, playerId, nextHostAddr)`.
+	pub issueHandoffTicket: (I64, I64, String) -> String ! core.Error
+	/// Broadcasts `(playerIds, kind, body)` inside this zone's `SceneHost`.
+	pub pushFn: (List[I64], String, String) -> Unit
+	/// Non-blocking handoff trigger `(playerId, nextHostAddr, nextRoomId, nextToken)`.
+	pub handoffFn: (I64, String, I64, String) -> Bool
+}
+
+struct PendingEntry {
+	realmId: I64
+	x: I64
+	y: I64
+	hp: I64
+	stats: CombatStats
+}
+
+struct ZonePlayer {
+	playerId: I64
+	realmId: I64
+	x: I64
+	y: I64
+	hp: I64
+	stats: CombatStats
+	effects: ^StatusEffects
+	mirroredTo: List[I64]
+}
+
+struct GhostEntity {
+	playerId: I64
+	realmId: I64
+	x: I64
+	y: I64
+	hp: I64
+}
+
+enum GhostOp {
+	Upsert(I64, I64, I64, I64, I64)
+	Remove(I64)
+}
+
+struct LiveMonster {
+	cfg: MonsterSpawn
+	x: I64
+	y: I64
+	hp: I64
+	aiState: I64
+	targetPlayerId: I64
+	nextAttackMs: I64
+	nextScanMs: I64
+	respawnAtMs: I64
+	threat: Map[I64, I64]
+	effects: ^StatusEffects
+}
+
+struct ZoneShared {
+	pending: Map[I64, PendingEntry]
+	neighbors: List[NeighborZoneLink]
+	ghostOps: List[GhostOp]
+}
+
+fun ListContainsI64(items: List[I64], v: I64) -> Bool {
+	for x in items {
+		if x == v { return true }
+	}
+	false
+}
+
+fun PointInNeighbor(nb: NeighborZoneLink, x: I64, y: I64) -> Bool {
+	x >= nb.minX && x < nb.maxX && y >= nb.minY && y < nb.maxY
+}
+
+fun PointInGhostBand(nb: NeighborZoneLink, x: I64, y: I64) -> Bool {
+	x >= nb.minX - GHOST_BAND && x < nb.maxX + GHOST_BAND && y >= nb.minY - GHOST_BAND && y < nb.maxY + GHOST_BAND
+}
+
+/// Handle managing an open-world zone's multi-neighbor topology, ghost inbox, and `RoomEngine` factory.
+pub struct OpenWorldZone {
+	pub cfg: OpenWorldZoneConfig
+	shared: Mutex[ZoneShared]
+}
+
+def OpenWorldZone {
+	pub fun New(cfg: OpenWorldZoneConfig) -> OpenWorldZone {
+		OpenWorldZone{
+			cfg: cfg
+			shared: Mutex[ZoneShared].New(ZoneShared{ pending: [:]; neighbors: []; ghostOps: [] })
+		}
+	}
+
+	/// Adds or replaces an adjacent zone link (supports up to 3 neighbors in a 2×2 grid:
+	/// 2 cardinal + 1 diagonal across the 4-way corner).
+	pub fun AddNeighbor(self, link: NeighborZoneLink) {
+		self.shared.With((s) => {
+			let next: List[NeighborZoneLink] = []
+			for nb in s.neighbors {
+				if nb.roomId != link.roomId {
+					next.Push(nb)
+				}
+			}
+			next.Push(link)
+			s.neighbors = next
+		})
+	}
+
+	/// Convenience alias for 2-zone topologies (replaces any existing neighbors with `link`).
+	pub fun SetNeighbor(self, link: NeighborZoneLink) {
+		self.shared.With((s) => {
+			s.neighbors = [link]
+		})
+	}
+
+	/// Enqueues a ghost player upsert into this zone's AOI (drained on `runRoomLoop`).
+	pub fun UpsertGhost(self, playerId: I64, realmId: I64, x: I64, y: I64, hp: I64) {
+		self.shared.With((s) => { s.ghostOps.Push(GhostOp.Upsert(playerId, realmId, x, y, hp)) })
+	}
+
+	/// Enqueues a ghost player removal from this zone's AOI (drained on `runRoomLoop`).
+	pub fun RemoveGhost(self, playerId: I64) {
+		self.shared.With((s) => { s.ghostOps.Push(GhostOp.Remove(playerId)) })
+	}
+
+	/// Pre-registers a player's realm and initial `(x, y)` with default `CombatStatsFromPower(1, 100)`.
+	pub fun PrepareEntry(self, playerId: I64, realmId: I64, x: I64, y: I64) {
+		let stats = CombatStatsFromPower(1, 100)
+		self.PrepareEntryWithStats(playerId, realmId, x, y, stats.maxHp, stats)
+	}
+
+	/// Pre-registers a player's realm, position `(x, y)`, current `hp`, and server-derived `CombatStats`.
+	pub fun PrepareEntryWithStats(self, playerId: I64, realmId: I64, x: I64, y: I64, hp: I64, stats: CombatStats) {
+		let clampedHp = if hp <= 0 {
+			stats.maxHp
+		} else if hp > stats.maxHp {
+			stats.maxHp
+		} else {
+			hp
+		}
+		self.shared.With((s) => { s.pending.Set(playerId, PendingEntry{
+			realmId: realmId
+			x: x
+			y: y
+			hp: clampedHp
+			stats: stats
+		}) })
+	}
+
+	/// Builds a `NeighborZoneLink` pointing to this zone at `hostAddr`.
+	pub fun AsNeighborLink(self, hostAddr: String) -> NeighborZoneLink {
+		NeighborZoneLink{
+			roomId: self.cfg.roomId
+			hostAddr: hostAddr
+			minX: self.cfg.minX
+			maxX: self.cfg.maxX
+			minY: self.cfg.minY
+			maxY: self.cfg.maxY
+			prepareEntry: (pid, rid, x, y, hp, stats) => { self.PrepareEntryWithStats(pid, rid, x, y, hp, stats) }
+			upsertGhost: (pid, rid, x, y, hp) => { self.UpsertGhost(pid, rid, x, y, hp) }
+			removeGhost: (pid) => { self.RemoveGhost(pid) }
+		}
+	}
+
+	/// Builds the persistent open-seat `core.RoomEngine` for this zone.
+	pub fun BuildRoomEngine(self) -> core.RoomEngine ! core.Error {
+		let aoi = box core.AoiGrid.New(WORLD_AOI_CELL_SIZE)
+		let players: Map[I64, ZonePlayer] = [:]
+		let ghosts: Map[I64, GhostEntity] = [:]
+		let monsters: Map[I64, LiveMonster] = [:]
+		for m in self.cfg.monsters {
+			let atk = if m.atk > 0 { m.atk } else { 22 }
+			let defVal = if m.defense >= 0 { m.defense } else { 5 }
+			var mCfg = m
+			mCfg.atk = atk
+			mCfg.defense = defVal
+			monsters.Set(m.id, LiveMonster{
+				cfg: mCfg
+				x: m.x
+				y: m.y
+				hp: m.maxHp
+				aiState: AI_IDLE
+				targetPlayerId: 0
+				nextAttackMs: 0
+				nextScanMs: 0
+				respawnAtMs: 0
+				threat: [:]
+				effects: box StatusEffects.New()
+			})
+		}
+		let nowMs = box 0
+		let rngSeed = box 1
+
+		let filterRealPlayers: (List[I64]) -> List[I64] = (ids) => {
+			let out: List[I64] = []
+			for id in ids {
+				if players.Has(id) {
+					out.Push(id)
+				}
+			}
+			out
+		}
+
+		let snapshotNeighbors: () -> List[NeighborZoneLink] = () => {
+			let out: List[NeighborZoneLink] = []
+			self.shared.With((s) => {
+				for nb in s.neighbors {
+					out.Push(nb)
+				}
+			})
+			out
+		}
+
+		let syncGhostMirrors: (ZonePlayer) -> List[I64] = (zp) => {
+			let nbs = snapshotNeighbors()
+			let nextMirrored: List[I64] = []
+			for nb in nbs {
+				let inBand = PointInGhostBand(nb, zp.x, zp.y)
+				let wasMirrored = ListContainsI64(zp.mirroredTo, nb.roomId)
+				if inBand {
+					nextMirrored.Push(nb.roomId)
+					nb.upsertGhost(zp.playerId, zp.realmId, zp.x, zp.y, zp.hp)
+				} else if wasMirrored {
+					nb.removeGhost(zp.playerId)
+				}
+			}
+			nextMirrored
+		}
+
+		let clearGhostMirrors = (pid: I64, mirrored: List[I64]) => {
+			if mirrored.Len() == 0 { return }
+			let nbs = snapshotNeighbors()
+			for nb in nbs {
+				if ListContainsI64(mirrored, nb.roomId) {
+					nb.removeGhost(pid)
+				}
+			}
+		}
+
+		let drainGhostOps = () => {
+			let ops: List[GhostOp] = []
+			self.shared.With((s) => {
+				if s.ghostOps.Len() == 0 { return }
+				for op in s.ghostOps {
+					ops.Push(op)
+				}
+				let empty: List[GhostOp] = []
+				s.ghostOps = empty
+			})
+			for op in ops {
+				match op {
+					.Upsert(gid, grealm, gx, gy, ghp) => {
+						// Never overwrite a real player in this zone with a stale ghost.
+						if players.Has(gid) { continue }
+						let isNew = !ghosts.Has(gid)
+						ghosts.Set(gid, GhostEntity{
+							playerId: gid
+							realmId: grealm
+							x: gx
+							y: gy
+							hp: ghp
+						})
+						let diff = if isNew { (*aoi).Enter(gid, gx, gy) } else { (*aoi).Move(gid, gx, gy) }
+						let realLeft = filterRealPlayers(diff.left)
+						if realLeft.Len() > 0 {
+							let leaveBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + gid.ToString() + ",\"ghost\":true}"
+							self.cfg.pushFn(realLeft, "aoi_leave", leaveBody)
+						}
+						let realEntered = filterRealPlayers(diff.entered)
+						if realEntered.Len() > 0 {
+							let enterBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + gid.ToString() + ",\"x\":" + gx.ToString() + ",\"y\":" + gy.ToString() + ",\"hp\":" + ghp.ToString() + ",\"ghost\":true}"
+							self.cfg.pushFn(realEntered, "aoi_enter", enterBody)
+						}
+						let realStay = filterRealPlayers(diff.stay)
+						if realStay.Len() > 0 {
+							let moveBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + gid.ToString() + ",\"x\":" + gx.ToString() + ",\"y\":" + gy.ToString() + ",\"ghost\":true}"
+							self.cfg.pushFn(realStay, "aoi_move", moveBody)
+						}
+					}
+					.Remove(gid) => {
+						if players.Has(gid) || !ghosts.Has(gid) { continue }
+						_ = ghosts.Delete(gid)
+						let oldNeighbors = filterRealPlayers((*aoi).Leave(gid))
+						if oldNeighbors.Len() > 0 {
+							let leaveBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + gid.ToString() + ",\"ghost\":true}"
+							self.cfg.pushFn(oldNeighbors, "aoi_leave", leaveBody)
+						}
+					}
+				}
+			}
+		}
+
+		let handleMonsterDeath = (m: LiveMonster, killerId: I64, killerRealmHint: I64, elapsed: I64) => {
+			var deadM = m
+			deadM.hp = 0
+			deadM.aiState = AI_DEAD
+			deadM.targetPlayerId = 0
+			deadM.respawnAtMs = elapsed + deadM.cfg.respawnMs
+			let emptyThreat: Map[I64, I64] = [:]
+			deadM.threat = emptyThreat
+			(*deadM.effects).ClearAll()
+			monsters.Set(deadM.cfg.id, deadM)
+
+			let nearby = filterRealPlayers((*aoi).QueryArea(deadM.x, deadM.y))
+			let deadBody = "{\"op\":\"monster_dead\",\"zone\":" + self.cfg.roomId.ToString() + ",\"monsterId\":" + deadM.cfg.id.ToString() + ",\"killerId\":" + killerId.ToString() + ",\"hp\":0}"
+			if nearby.Len() > 0 {
+				self.cfg.pushFn(nearby, "monster_dead", deadBody)
+			}
+			let killerRealm = if killerRealmHint > 0 {
+				killerRealmHint
+			} else {
+				match players.Get(killerId) {
+					.Some(kp) => kp.realmId
+					.None => 1
+				}
+			}
+			let killEv = MonsterKillEvent{
+				realmId: killerRealm
+				playerId: killerId
+				monsterId: deadM.cfg.id
+				exp: deadM.cfg.exp
+				gold: deadM.cfg.gold
+				dropItemId: deadM.cfg.dropItemId
+				dropQty: deadM.cfg.dropQty
+			}
+			let onKill = self.cfg.onMonsterKill
+			_ = spawn { onKill(killEv) }
+		}
+
+		let pickTopThreatTarget: (LiveMonster) -> I64 = (m) => {
+			var bestPid: I64 = 0
+			var bestThreat: I64 = -1
+			for tid in m.threat.Keys() {
+				if let .Some(p) = players.Get(tid) {
+					if p.hp > 0 {
+						let th = m.threat.Get(tid) ?? 0
+						if th > bestThreat {
+							bestThreat = th
+							bestPid = tid
+						}
+					}
+				}
+			}
+			bestPid
+		}
+
+		let hooks = core.RoomHooks{
+			onJoin: (pid, _) => {
+				drainGhostOps()
+				let entryOpt = box Option[PendingEntry].None
+				self.shared.With((s) => {
+					if let .Some(e) = s.pending.Get(pid) {
+						*entryOpt = .Some(e)
+						_ = s.pending.Delete(pid)
+					}
+				})
+				let defaultStats = CombatStatsFromPower(1, 100)
+				let entry = match *entryOpt {
+					.Some(e) => e
+					.None => PendingEntry{
+						realmId: 1
+						x: self.cfg.minX + 50
+						y: self.cfg.minY + 50
+						hp: defaultStats.maxHp
+						stats: defaultStats
+					}
+				}
+				if ghosts.Has(pid) {
+					_ = ghosts.Delete(pid)
+				}
+				var zp = ZonePlayer{
+					playerId: pid
+					realmId: entry.realmId
+					x: entry.x
+					y: entry.y
+					hp: entry.hp
+					stats: entry.stats
+					effects: box StatusEffects.New()
+					mirroredTo: []
+				}
+				zp.mirroredTo = syncGhostMirrors(zp)
+				players.Set(pid, zp)
+
+				let diff = (*aoi).Enter(pid, entry.x, entry.y)
+				let realEntered = filterRealPlayers(diff.entered)
+				if realEntered.Len() > 0 {
+					let enterBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + entry.x.ToString() + ",\"y\":" + entry.y.ToString() + ",\"hp\":" + entry.hp.ToString() + "}"
+					self.cfg.pushFn(realEntered, "aoi_enter", enterBody)
+				}
+				if let .Some(onEnter) = self.cfg.onZoneEnter {
+					let rid = entry.realmId
+					let zid = self.cfg.roomId
+					_ = spawn { onEnter(rid, pid, zid) }
+				}
+				let visibleNeighbors = (*aoi).Neighbors(pid)
+				let snap = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + entry.x.ToString() + ",\"y\":" + entry.y.ToString() + ",\"hp\":" + entry.hp.ToString() + ",\"maxHp\":" + entry.stats.maxHp.ToString() + ",\"atk\":" + entry.stats.atk.ToString() + ",\"neighbors\":" + EncodeIntListJson(visibleNeighbors) + "}"
+				.Ok(snap)
+			}
+			onInput: (pid, _, payload) => {
+				drainGhostOps()
+				let inp = try ParseSceneInput(payload)
+				let zp = match players.Get(pid) {
+					.Some(p) => p
+					.None => return .Err(core.Error.Rejected("not-in-zone", "player not in zone"))
+				}
+				let curNow = *nowMs
+
+				if inp.op == "respawn" {
+					if zp.hp > 0 {
+						return .Err(core.Error.Rejected("not-dead", "player is still alive"))
+					}
+					var revived = zp
+					revived.x = self.cfg.minX + 50
+					revived.y = self.cfg.minY + 50
+					revived.hp = revived.stats.maxHp
+					(*revived.effects).ClearAll()
+					revived.mirroredTo = syncGhostMirrors(revived)
+					players.Set(pid, revived)
+					for mid in monsters.Keys() {
+						if let .Some(lm) = monsters.Get(mid) {
+							var um = lm
+							_ = um.threat.Delete(pid)
+							if um.targetPlayerId == pid {
+								um.targetPlayerId = 0
+							}
+							monsters.Set(mid, um)
+						}
+					}
+					let diff = (*aoi).Move(pid, revived.x, revived.y)
+					let body = EncodePlayerRespawn(pid, revived.x, revived.y, revived.hp)
+					let realEntered = filterRealPlayers(diff.entered)
+					if realEntered.Len() > 0 {
+						self.cfg.pushFn(realEntered, "player_respawn", body)
+					}
+					let realStay = filterRealPlayers(diff.stay)
+					if realStay.Len() > 0 {
+						self.cfg.pushFn(realStay, "player_respawn", body)
+					}
+					return .Ok(.Some(body))
+				}
+
+				if zp.hp <= 0 {
+					return .Err(core.Error.Rejected("player-dead", "dead player must respawn first"))
+				}
+				if (*zp.effects).IsStunned(curNow) {
+					return .Err(core.Error.Rejected("stunned", "player is stunned"))
+				}
+
+				if inp.op == "move" {
+					let maxStep = if zp.stats.moveSpeed > 0 { zp.stats.moveSpeed * 2 } else { 160 }
+					let clamped = ClampMoveStep(zp.x, zp.y, inp.x, inp.y, maxStep)
+					var nx = clamped.x
+					var ny = clamped.y
+					if nx < WORLD_MIN_X {
+						nx = WORLD_MIN_X
+					}
+					if nx >= WORLD_MAX_X {
+						nx = WORLD_MAX_X - 1
+					}
+					if ny < WORLD_MIN_Y {
+						ny = WORLD_MIN_Y
+					}
+					if ny >= WORLD_MAX_Y {
+						ny = WORLD_MAX_Y - 1
+					}
+
+					let outHysteresis = nx < self.cfg.minX - HYSTERESIS_MARGIN || nx >= self.cfg.maxX + HYSTERESIS_MARGIN || ny < self.cfg.minY - HYSTERESIS_MARGIN || ny >= self.cfg.maxY + HYSTERESIS_MARGIN
+					if outHysteresis {
+						let nbs = snapshotNeighbors()
+						var targetNb = Option[NeighborZoneLink].None
+						for nb in nbs {
+							if PointInNeighbor(nb, nx, ny) {
+								targetNb = .Some(nb)
+								break
+							}
+						}
+						if let .Some(nb) = targetNb {
+							let targetX = nx
+							let targetY = ny
+							let targetRealm = zp.realmId
+							let carryHp = zp.hp
+							let carryStats = zp.stats
+							let issueFn = self.cfg.issueHandoffTicket
+							let handoffFn = self.cfg.handoffFn
+							_ = spawn {
+								match issueFn(nb.roomId, pid, nb.hostAddr) {
+									.Ok(nextTok) => {
+										nb.prepareEntry(pid, targetRealm, targetX, targetY, carryHp, carryStats)
+										_ = handoffFn(pid, nb.hostAddr, nb.roomId, nextTok)
+									}
+									.Err(_) => {}
+								}
+							}
+							return .Ok(.None)
+						}
+					}
+
+					var updated = zp
+					updated.x = nx
+					updated.y = ny
+					updated.mirroredTo = syncGhostMirrors(updated)
+					players.Set(pid, updated)
+
+					let diff = (*aoi).Move(pid, nx, ny)
+					let realLeft = filterRealPlayers(diff.left)
+					if realLeft.Len() > 0 {
+						let leaveBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + "}"
+						self.cfg.pushFn(realLeft, "aoi_leave", leaveBody)
+					}
+					let realEntered = filterRealPlayers(diff.entered)
+					if realEntered.Len() > 0 {
+						let enterBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + nx.ToString() + ",\"y\":" + ny.ToString() + ",\"hp\":" + updated.hp.ToString() + "}"
+						self.cfg.pushFn(realEntered, "aoi_enter", enterBody)
+					}
+					let realStay = filterRealPlayers(diff.stay)
+					if realStay.Len() > 0 {
+						let moveBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + nx.ToString() + ",\"y\":" + ny.ToString() + "}"
+						self.cfg.pushFn(realStay, "aoi_move", moveBody)
+					}
+					let rep = "{\"op\":\"move\",\"zone\":" + self.cfg.roomId.ToString() + ",\"x\":" + nx.ToString() + ",\"y\":" + ny.ToString() + ",\"entered\":" + EncodeIntListJson(diff.entered) + ",\"left\":" + EncodeIntListJson(diff.left) + "}"
+					return .Ok(.Some(rep))
+				}
+
+				let spec = match LookupSkill(inp.skillId) {
+					.Some(s) => s
+					.None => return .Err(core.Error.Invalid("unknown-skill", "unknown skillId"))
+				}
+				if !(*zp.effects).CooldownReady(spec.id, curNow) {
+					return .Err(core.Error.Rejected("on-cooldown", "skill is on cooldown"))
+				}
+
+				if spec.isSupport {
+					let targetPid = if inp.targetId == 0 || inp.targetId == pid { pid } else { inp.targetId }
+					var targetP = match players.Get(targetPid) {
+						.Some(tp) => tp
+						.None => return .Err(core.Error.Rejected("target-not-found", "ally not in zone"))
+					}
+					if targetP.hp <= 0 {
+						return .Err(core.Error.Rejected("target-dead", "cannot heal dead ally"))
+					}
+					if !InRange(zp.x, zp.y, targetP.x, targetP.y, spec.range) {
+						return .Err(core.Error.Rejected("out-of-range", "target out of range"))
+					}
+					let healAmt = targetP.stats.maxHp * spec.healMaxHpPct / 100
+					let shieldAmt = targetP.stats.maxHp * spec.shieldMaxHpPct / 100
+					let prevHp = targetP.hp
+					targetP.hp += healAmt
+					if targetP.hp > targetP.stats.maxHp {
+						targetP.hp = targetP.stats.maxHp
+					}
+					(*targetP.effects).ApplyShield(shieldAmt, curNow + spec.shieldDurationMs)
+					players.Set(targetPid, targetP)
+					(*zp.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+
+					let evBody = EncodeHealEvent(pid, targetPid, spec.id, targetP.hp - prevHp, (*targetP.effects).shieldHp, targetP.hp)
+					let neighbors = filterRealPlayers((*aoi).Neighbors(pid))
+					if neighbors.Len() > 0 {
+						self.cfg.pushFn(neighbors, "combat_event", evBody)
+					}
+					return .Ok(.Some(evBody))
+				}
+
+				if spec.isAoe {
+					(*zp.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+					let hitIds: List[I64] = []
+					var totalDmg: I64 = 0
+					for mid in monsters.Keys() {
+						if let .Some(lm) = monsters.Get(mid) {
+							if lm.aiState == AI_DEAD || lm.hp <= 0 { continue }
+							if !InRange(zp.x, zp.y, lm.x, lm.y, spec.range) { continue }
+							*rngSeed += 1
+							let calc = ComputeSkillDamage(zp.stats.atk, spec.atkPct, lm.cfg.defense, zp.stats.critRatePct, *rngSeed)
+							let out = ApplyDamage(lm.hp, lm.effects, calc.amount, calc.crit, curNow)
+							var um = lm
+							um.hp = out.remainingHp
+							let prevTh = um.threat.Get(pid) ?? 0
+							um.threat.Set(pid, prevTh + out.hpLost + 10)
+							if um.aiState == AI_IDLE {
+								um.aiState = AI_AGGRO
+								um.targetPlayerId = pid
+							}
+							hitIds.Push(um.cfg.id)
+							totalDmg += out.hpLost
+							let evBody = EncodeCombatEvent(pid, um.cfg.id, spec.id, out.hpLost, out.crit, out.absorbed, out.remainingHp)
+							let near = filterRealPlayers((*aoi).QueryArea(um.x, um.y))
+							if near.Len() > 0 {
+								self.cfg.pushFn(near, "combat_event", evBody)
+							}
+							if out.killed {
+								handleMonsterDeath(um, pid, zp.realmId, curNow)
+							} else {
+								monsters.Set(mid, um)
+							}
+						}
+					}
+					let rep = "{\"op\":\"combat_event\",\"actorId\":" + pid.ToString() + ",\"skillId\":" + spec.id.ToString() + ",\"hits\":" + EncodeIntListJson(hitIds) + ",\"totalDmg\":" + totalDmg.ToString() + "}"
+					return .Ok(.Some(rep))
+				}
+
+				let lm = match monsters.Get(inp.targetId) {
+					.Some(m) => m
+					.None => return .Err(core.Error.Rejected("monster-not-found", "monster not in zone"))
+				}
+				if lm.aiState == AI_DEAD || lm.hp <= 0 {
+					return .Err(core.Error.Rejected("monster-dead", "monster already defeated"))
+				}
+				if !InRange(zp.x, zp.y, lm.x, lm.y, spec.range) {
+					return .Err(core.Error.Rejected("out-of-range", "monster out of skill range"))
+				}
+				(*zp.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+				*rngSeed += 1
+				let calc = ComputeSkillDamage(zp.stats.atk, spec.atkPct, lm.cfg.defense, zp.stats.critRatePct, *rngSeed)
+				let out = ApplyDamage(lm.hp, lm.effects, calc.amount, calc.crit, curNow)
+
+				var um = lm
+				um.hp = out.remainingHp
+				if spec.stunMs > 0 {
+					(*um.effects).ApplyStun(curNow + spec.stunMs)
+				}
+				if spec.bleedTicks > 0 {
+					let bleedPerTick = zp.stats.atk * spec.bleedAtkPct / 100
+					(*um.effects).ApplyBleed(if bleedPerTick < 1 { 1 } else { bleedPerTick }, spec.bleedTicks, spec.bleedIntervalMs, curNow, pid, zp.realmId)
+				}
+				let prevTh = um.threat.Get(pid) ?? 0
+				um.threat.Set(pid, prevTh + out.hpLost + 10)
+				if um.aiState == AI_IDLE {
+					um.aiState = AI_AGGRO
+					um.targetPlayerId = pid
+				}
+
+				let evBody = EncodeCombatEvent(pid, um.cfg.id, spec.id, out.hpLost, out.crit, out.absorbed, out.remainingHp)
+				let near = filterRealPlayers((*aoi).QueryArea(um.x, um.y))
+				let others: List[I64] = []
+				for nid in near {
+					if nid != pid {
+						others.Push(nid)
+					}
+				}
+				if others.Len() > 0 {
+					self.cfg.pushFn(others, "combat_event", evBody)
+				}
+				if out.killed {
+					handleMonsterDeath(um, pid, zp.realmId, curNow)
+				} else {
+					monsters.Set(um.cfg.id, um)
+				}
+				.Ok(.Some(evBody))
+			}
+			onTick: (elapsedMs) => {
+				let prevNow = *nowMs
+				*nowMs = elapsedMs
+				let deltaMs = if elapsedMs > prevNow { elapsedMs - prevNow } else { self.cfg.tickMs }
+
+				drainGhostOps()
+
+				for pid in players.Keys() {
+					if let .Some(p) = players.Get(pid) {
+						if p.hp <= 0 { continue }
+						let te = TickEffects(p.hp, p.effects, elapsedMs)
+						if te.bleedTicked {
+							var up = p
+							up.hp = te.remainingHp
+							players.Set(pid, up)
+							if te.killed {
+								let deadBody = EncodePlayerDead(pid, te.bleedSourceId)
+								let near = filterRealPlayers((*aoi).QueryArea(up.x, up.y))
+								if near.Len() > 0 {
+									self.cfg.pushFn(near, "player_dead", deadBody)
+								}
+							}
+						}
+					}
+				}
+
+				let stepDist = MONSTER_MOVE_SPEED * deltaMs / 1000
+				let moveStep = if stepDist < 1 { 1 } else { stepDist }
+
+				for mid in monsters.Keys() {
+					if let .Some(lm) = monsters.Get(mid) {
+						var m = lm
+						if m.aiState == AI_DEAD {
+							if m.cfg.respawnMs > 0 && elapsedMs >= m.respawnAtMs {
+								m.aiState = AI_IDLE
+								m.x = m.cfg.x
+								m.y = m.cfg.y
+								m.hp = m.cfg.maxHp
+								m.targetPlayerId = 0
+								m.respawnAtMs = 0
+								(*m.effects).ClearAll()
+								monsters.Set(mid, m)
+							}
+							continue
+						}
+
+						let te = TickEffects(m.hp, m.effects, elapsedMs)
+						if te.bleedTicked {
+							m.hp = te.remainingHp
+							let bleedBody = EncodeCombatEvent(te.bleedSourceId, m.cfg.id, SKILL_HEAVY_STUN, te.hpLost, false, te.absorbed, te.remainingHp)
+							let near = filterRealPlayers((*aoi).QueryArea(m.x, m.y))
+							if near.Len() > 0 {
+								self.cfg.pushFn(near, "combat_event", bleedBody)
+							}
+							if te.killed {
+								handleMonsterDeath(m, te.bleedSourceId, te.killerRealmId, elapsedMs)
+								continue
+							}
+						}
+
+						if m.aiState == AI_LEASH {
+							m.x = m.cfg.x
+							m.y = m.cfg.y
+							m.hp = m.cfg.maxHp
+							m.targetPlayerId = 0
+							let emptyThreat: Map[I64, I64] = [:]
+							m.threat = emptyThreat
+							(*m.effects).ClearAll()
+							m.aiState = AI_IDLE
+							monsters.Set(mid, m)
+							let near = filterRealPlayers((*aoi).QueryArea(m.x, m.y))
+							if near.Len() > 0 {
+								self.cfg.pushFn(near, "monster_ai", EncodeMonsterAi(m.cfg.id, "leash", m.x, m.y, m.hp, 0))
+							}
+							continue
+						}
+
+						if m.aiState == AI_IDLE {
+							if elapsedMs < m.nextScanMs { continue }
+							m.nextScanMs = elapsedMs + 200
+							let near = filterRealPlayers((*aoi).QueryArea(m.x, m.y))
+							var closestPid: I64 = 0
+							var closestDistSq: I64 = MONSTER_AGGRO_RADIUS * MONSTER_AGGRO_RADIUS + 1
+							for pid in near {
+								if let .Some(p) = players.Get(pid) {
+									if p.hp <= 0 { continue }
+									let dsq = DistSq(m.x, m.y, p.x, p.y)
+									if dsq <= MONSTER_AGGRO_RADIUS * MONSTER_AGGRO_RADIUS && dsq < closestDistSq {
+										closestDistSq = dsq
+										closestPid = pid
+									}
+								}
+							}
+							if closestPid > 0 {
+								m.aiState = AI_AGGRO
+								m.targetPlayerId = closestPid
+								m.threat.Set(closestPid, 1)
+								monsters.Set(mid, m)
+								if near.Len() > 0 {
+									self.cfg.pushFn(near, "monster_ai", EncodeMonsterAi(m.cfg.id, "aggro", m.x, m.y, m.hp, closestPid))
+								}
+							} else {
+								monsters.Set(mid, m)
+							}
+							continue
+						}
+
+						if DistSq(m.x, m.y, m.cfg.x, m.cfg.y) > MONSTER_LEASH_RADIUS * MONSTER_LEASH_RADIUS {
+							m.aiState = AI_LEASH
+							monsters.Set(mid, m)
+							continue
+						}
+
+						let topTarget = pickTopThreatTarget(m)
+						if topTarget == 0 {
+							m.aiState = AI_LEASH
+							monsters.Set(mid, m)
+							continue
+						}
+						m.targetPlayerId = topTarget
+						let targetP = match players.Get(topTarget) {
+							.Some(tp) => tp
+							.None => {
+								m.aiState = AI_LEASH
+								monsters.Set(mid, m)
+								continue
+							}
+						}
+
+						if (*m.effects).IsStunned(elapsedMs) {
+							monsters.Set(mid, m)
+							continue
+						}
+
+						if InRange(m.x, m.y, targetP.x, targetP.y, MONSTER_MELEE_RANGE) {
+							if elapsedMs >= m.nextAttackMs {
+								m.nextAttackMs = elapsedMs + MONSTER_ATTACK_CD_MS
+								*rngSeed += 1
+								let calc = ComputeSkillDamage(m.cfg.atk, 100, targetP.stats.defense, 10, *rngSeed)
+								let out = ApplyDamage(targetP.hp, targetP.effects, calc.amount, calc.crit, elapsedMs)
+								var utp = targetP
+								utp.hp = out.remainingHp
+								players.Set(topTarget, utp)
+
+								let near = filterRealPlayers((*aoi).QueryArea(m.x, m.y))
+								let evBody = EncodeCombatEvent(m.cfg.id, topTarget, SKILL_BASIC, out.hpLost, out.crit, out.absorbed, out.remainingHp)
+								if near.Len() > 0 {
+									self.cfg.pushFn(near, "combat_event", evBody)
+								}
+								if out.killed {
+									_ = m.threat.Delete(topTarget)
+									if near.Len() > 0 {
+										self.cfg.pushFn(near, "player_dead", EncodePlayerDead(topTarget, m.cfg.id))
+									}
+								}
+							}
+						} else {
+							let nextPt = StepToward(m.x, m.y, targetP.x, targetP.y, moveStep)
+							m.x = nextPt.x
+							m.y = nextPt.y
+						}
+						monsters.Set(mid, m)
+					}
+				}
+				.None
+			}
+			onLeave: (pid) => {
+				if let .Some(zp) = players.Get(pid) {
+					clearGhostMirrors(pid, zp.mirroredTo)
+					_ = players.Delete(pid)
+				}
+				if (*aoi).Has(pid) && !ghosts.Has(pid) {
+					let oldNeighbors = filterRealPlayers((*aoi).Leave(pid))
+					for mid in monsters.Keys() {
+						if let .Some(lm) = monsters.Get(mid) {
+							var um = lm
+							_ = um.threat.Delete(pid)
+							if um.targetPlayerId == pid {
+								um.targetPlayerId = 0
+							}
+							monsters.Set(mid, um)
+						}
+					}
+					if oldNeighbors.Len() > 0 {
+						let leaveBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + "}"
+						self.cfg.pushFn(oldNeighbors, "aoi_leave", leaveBody)
+					}
+				}
+			}
+		}
+
+		core.RoomEngine.NewOpen(self.cfg.roomId, self.cfg.tickMs, 0, hooks)
+	}
+}

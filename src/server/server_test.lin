@@ -1,0 +1,1035 @@
+//! Dual-backend end-to-end tests for `line_mmo.server`:
+//! - `TestMmoM1MemoryBackend`: fast offline 2-realm TCP test (memory backend)
+//! - `TestMmoM1LiveMongoRedisBackend`: env-gated real MongoDB 8.0 + Redis 7.4 test
+
+@file:When(BuildTarget.IS_TEST)
+
+import line.adapters.mongo as mongo_adapter
+import line.adapters.redis as redis_adapter
+import line.core
+import line.transport
+import line_mmo.protocol
+import line_mmo.world
+import std.os
+import std.strings
+import std.testing
+import std.time
+
+fun LiveEnvPort(key: String) -> ?I64 {
+	match os.LookupEnv(key) {
+		.Some(v) => {
+			if v.Len() == 0 { return .None }
+			I64.Parse(v)
+		}
+		.None => .None
+	}
+}
+
+fun LiveEnvHost(key: String) -> String {
+	match os.LookupEnv(key) {
+		.Some(v) => if v.Len() > 0 { v } else { "127.0.0.1" }
+		.None => "127.0.0.1"
+	}
+}
+
+/// Sends a `cmd` or `query` frame and collects any async `push.*` frames until
+/// the matching reply for `reqId` arrives.
+fun SendAndRecv(t: ^testing.Test, conn: transport.Conn, kind: String, reqId: I64, name: String, payload: String, pushes: ^List[core.Frame]) -> ?core.Frame {
+	if let .Err(e) = conn.WriteFrame(core.Frame{ kind: kind; id: reqId; body: name + "\n" + payload }) {
+		t.Fail("WriteFrame(" + name + ") failed: " + e.ToString())
+		return .None
+	}
+	var guard = 0
+	for guard < 32 {
+		guard += 1
+		let f = match conn.ReadFrame() {
+			.Ok(frame) => frame
+			.Err(e) => {
+				t.Fail("ReadFrame(" + name + ") failed: " + e.ToString())
+				return .None
+			}
+		}
+		if f.kind.StartsWith("push.") {
+			pushes.Push(f)
+			continue
+		}
+		if f.id == reqId { return .Some(f) }
+		t.Fail("unexpected frame kind=" + f.kind + " id=" + f.id.ToString() + " while waiting for " + reqId.ToString())
+		return .None
+	}
+	t.Fail("exceeded push guard waiting for reply to " + name)
+	.None
+}
+
+fun LoginClient(t: ^testing.Test, cluster: MmoCluster, realmId: I64, playerId: I64, token: String) -> ?transport.Conn {
+	let node = match cluster.Realm(realmId) {
+		.Some(n) => n
+		.None => {
+			t.Fail("missing realm " + realmId.ToString())
+			return .None
+		}
+	}
+	t.Assert(cluster.GatewayAddr(realmId).Len() > 0, "GatewayAddr should be non-empty")
+	if let .Err(e) = cluster.IssueLoginTicket(playerId, realmId, token, 5000) {
+		t.Fail("IssueLoginTicket failed: " + e.ToString())
+		return .None
+	}
+	let conn = match transport.Conn.Dial("127.0.0.1", node.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Conn.Dial failed: " + e.ToString())
+			return .None
+		}
+	}
+	if let .Err(e) = conn.WriteFrame(core.Frame{ kind: "login"; id: playerId; body: token }) {
+		conn.Close()
+		t.Fail("write login failed: " + e.ToString())
+		return .None
+	}
+	let reply = match conn.ReadFrame() {
+		.Ok(f) => f
+		.Err(e) => {
+			conn.Close()
+			t.Fail("read login failed: " + e.ToString())
+			return .None
+		}
+	}
+	if reply.kind != "ok" {
+		conn.Close()
+		t.Fail("login rejected: " + reply.body)
+		return .None
+	}
+	.Some(conn)
+}
+
+fun RunMmoM1EndToEnd(t: ^testing.Test, cluster: MmoCluster, tag: String) {
+	let c1 = match LoginClient(t, cluster, 1, 1001, "tok-p1-" + tag) {
+		.Some(c) => c
+		.None => return
+	}
+	defer {
+		c1.Close()
+	}
+	let c2 = match LoginClient(t, cluster, 1, 1002, "tok-p2-" + tag) {
+		.Some(c) => c
+		.None => return
+	}
+	defer {
+		c2.Close()
+	}
+	let c3 = match LoginClient(t, cluster, 2, 2001, "tok-p3-" + tag) {
+		.Some(c) => c
+		.None => return
+	}
+	defer {
+		c3.Close()
+	}
+
+	let p1Pushes: ^List[core.Frame] = box []
+	let p2Pushes: ^List[core.Frame] = box []
+	let p3Pushes: ^List[core.Frame] = box []
+
+	// 1. Read-only query: get_realms (bypasses Scheduler).
+	if let .Some(f) = SendAndRecv(t, c1, "query", 1, protocol.QRY_GET_REALMS, "{}", p1Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("Realm-1") && f.body.Contains("Realm-2"), "get_realms mismatch: " + f.body)
+	} else {
+		return
+	}
+
+	// 2. Create & select characters and set zones on realm 1 (p1, p2) and realm 2 (p3).
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 2, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Aria", "warrior"), p1Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("Aria"), "p1 create failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 3, protocol.CMD_SELECT_CHARACTER, protocol.EncodeSelectCharacter(), p1Pushes) {
+		t.Assert(f.kind == "ok", "p1 select failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 4, protocol.CMD_SET_ZONE, protocol.EncodeSetZone(10), p1Pushes) {
+		t.Assert(f.kind == "ok", "p1 set_zone failed: " + f.body)
+	} else {
+		return
+	}
+
+	if let .Some(f) = SendAndRecv(t, c2, "cmd", 2, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Bram", "mage"), p2Pushes) {
+		t.Assert(f.kind == "ok", "p2 create failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c2, "cmd", 3, protocol.CMD_SELECT_CHARACTER, protocol.EncodeSelectCharacter(), p2Pushes) {
+		t.Assert(f.kind == "ok", "p2 select failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c2, "cmd", 4, protocol.CMD_SET_ZONE, protocol.EncodeSetZone(10), p2Pushes) {
+		t.Assert(f.kind == "ok", "p2 set_zone failed: " + f.body)
+	} else {
+		return
+	}
+
+	if let .Some(f) = SendAndRecv(t, c3, "cmd", 2, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Ciri", "ranger"), p3Pushes) {
+		t.Assert(f.kind == "ok", "p3 create failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c3, "cmd", 3, protocol.CMD_SELECT_CHARACTER, protocol.EncodeSelectCharacter(), p3Pushes) {
+		t.Assert(f.kind == "ok", "p3 select failed: " + f.body)
+	} else {
+		return
+	}
+
+	// 3. GM commands: grant item, personal/realm/global mail, complete quest, level up.
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 5, protocol.CMD_GM_GRANT_ITEM, protocol.EncodeGmGrantItem(1001, 5001, "Health Potion", 3, 0), p1Pushes) {
+		t.Assert(f.kind == "ok", "gm_grant_item failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 6, protocol.CMD_BAG_USE_ITEM, protocol.EncodeBagUseItem(5001, 1), p1Pushes) {
+		t.Assert(f.kind == "ok", "bag_use_item failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "query", 7, protocol.QRY_GET_BAG, "{}", p1Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("Health Potion"), "get_bag mismatch: " + f.body)
+	} else {
+		return
+	}
+
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 8, protocol.CMD_GM_SEND_PERSONAL_MAIL, protocol.EncodeGmSendPersonalMail(1001, "VIP Welcome", "personal gift", 100, 0, "", 0, 0), p1Pushes) {
+		t.Assert(f.kind == "ok", "gm_send_personal_mail failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 9, protocol.CMD_GM_SEND_REALM_MAIL, protocol.EncodeGmSendBroadcastMail("R1 Bonus", "realm1 only", 200, 0, "", 0, 0), p1Pushes) {
+		t.Assert(f.kind == "ok", "gm_send_realm_mail failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 10, protocol.CMD_GM_SEND_GLOBAL_MAIL, protocol.EncodeGmSendBroadcastMail("Global Gift", "all realms", 500, 0, "", 0, 0), p1Pushes) {
+		t.Assert(f.kind == "ok", "gm_send_global_mail failed: " + f.body)
+	} else {
+		return
+	}
+
+	// Lazy cursor sync & claim: p1 & p2 (realm 1) sync 2 broadcast mails; p3 (realm 2) syncs only 1 (global).
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 11, protocol.CMD_MAIL_SYNC, protocol.EncodeMailSync(), p1Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("\"pulled\":2"), "p1 should sync 2 mails, got: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 12, protocol.CMD_MAIL_CLAIM, protocol.EncodeMailClaim(1), p1Pushes) {
+		t.Assert(f.kind == "ok", "p1 mail_claim failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c2, "cmd", 5, protocol.CMD_MAIL_SYNC, protocol.EncodeMailSync(), p2Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("\"pulled\":2"), "p2 should sync 2 mails, got: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c3, "cmd", 4, protocol.CMD_MAIL_SYNC, protocol.EncodeMailSync(), p3Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("\"pulled\":1"), "p3 on realm 2 should sync only 1 mail (global), got: " + f.body)
+	} else {
+		return
+	}
+
+	// 4. Solo Quest lifecycle (p1) + GM complete quest (p2) + GM level up (p3).
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 13, protocol.CMD_QUEST_ACCEPT, protocol.EncodeQuestAccept(1), p1Pushes) {
+		t.Assert(f.kind == "ok", "quest_accept failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 14, protocol.CMD_QUEST_PROGRESS, protocol.EncodeQuestProgress(1, 5), p1Pushes) {
+		t.Assert(f.kind == "ok", "quest_progress failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 15, protocol.CMD_QUEST_TURN_IN, protocol.EncodeQuestTurnIn(1), p1Pushes) {
+		t.Assert(f.kind == "ok", "quest_turn_in failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c2, "cmd", 6, protocol.CMD_GM_COMPLETE_QUEST, protocol.EncodeGmCompleteQuest(1002, 1), p2Pushes) {
+		t.Assert(f.kind == "ok", "gm_complete_quest failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c3, "cmd", 5, protocol.CMD_GM_LEVEL_UP, protocol.EncodeGmLevelUp(2001, 5), p3Pushes) {
+		t.Assert(f.kind == "ok", "p3 gm_level_up failed: " + f.body)
+	} else {
+		return
+	}
+
+	// 5. Read-only leaderboard queries: realm-isolated vs cross-realm.
+	if let .Some(f) = SendAndRecv(t, c1, "query", 16, protocol.QRY_GET_REALM_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 5), p1Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("Aria") && f.body.Contains("Bram") && !f.body.Contains("Ciri"), "realm 1 leaderboard mismatch: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "query", 17, protocol.QRY_GET_GLOBAL_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 5), p1Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("Ciri") && f.body.Contains("Aria") && f.body.Contains("Bram"), "global leaderboard mismatch: " + f.body)
+	} else {
+		return
+	}
+
+	// 6. Real TCP Server Push: Private, Zone (zone 10), and World (realm 1 only) chat.
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 18, protocol.CMD_CHAT_PRIVATE, protocol.EncodeChatPrivate(1002, "secret hi"), p1Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("\"delivered\":true"), "chat_private failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 19, protocol.CMD_CHAT_ZONE, protocol.EncodeChatZone("hello zone 10"), p1Pushes) {
+		t.Assert(f.kind == "ok", "chat_zone failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 20, protocol.CMD_CHAT_WORLD, protocol.EncodeChatWorld("hello realm 1"), p1Pushes) {
+		t.Assert(f.kind == "ok", "chat_world failed: " + f.body)
+	} else {
+		return
+	}
+
+	var gotPrivate = false
+	var gotZone = false
+	var gotWorld = false
+	for p in *p2Pushes {
+		if p.kind == protocol.PUSH_CHAT_PRIVATE && p.body.Contains("secret hi") {
+			gotPrivate = true
+		}
+		if p.kind == protocol.PUSH_CHAT_ZONE && p.body.Contains("hello zone 10") {
+			gotZone = true
+		}
+		if p.kind == protocol.PUSH_CHAT_WORLD && p.body.Contains("hello realm 1") {
+			gotWorld = true
+		}
+	}
+	var readTries = 0
+	for (!gotPrivate || !gotZone || !gotWorld) && readTries < 8 {
+		readTries += 1
+		let f = match c2.ReadFrame() {
+			.Ok(frame) => frame
+			.Err(e) => {
+				t.Fail("p2 ReadFrame push failed: " + e.ToString())
+				return
+			}
+		}
+		if f.kind == protocol.PUSH_CHAT_PRIVATE && f.body.Contains("secret hi") {
+			gotPrivate = true
+		}
+		if f.kind == protocol.PUSH_CHAT_ZONE && f.body.Contains("hello zone 10") {
+			gotZone = true
+		}
+		if f.kind == protocol.PUSH_CHAT_WORLD && f.body.Contains("hello realm 1") {
+			gotWorld = true
+		}
+	}
+	t.Assert(gotPrivate && gotZone && gotWorld, "p2 did not receive all 3 chat pushes")
+
+	// Verify p3 on realm 2 did NOT receive realm 1's chat pushes.
+	if let .Some(f) = SendAndRecv(t, c3, "query", 6, protocol.QRY_GET_PROFILE, "{}", p3Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("Ciri"), "p3 profile query failed: " + f.body)
+	} else {
+		return
+	}
+	t.Assert(p3Pushes.Len() == 0, "realm 2 player must not receive realm 1 chat pushes")
+
+	// =========================================================================
+	// M2 Dual-Channel E2E: Seamless Open World, Party + Cross-Realm PVE, PVP 1v1
+	// =========================================================================
+	RunMmoM2EndToEnd(t, cluster, c1, c2, c3, p1Pushes, p2Pushes, p3Pushes)
+}
+
+fun ReadUntilSceneKind(t: ^testing.Test, conn: transport.Conn, wantKind: String, maxFrames: I64) -> ?core.Frame {
+	var i: I64 = 0
+	for i < maxFrames {
+		let f = match conn.ReadFrame() {
+			.Ok(frame) => frame
+			.Err(e) => {
+				t.Fail("scene ReadFrame(" + wantKind + ") failed: " + e.ToString())
+				return .None
+			}
+		}
+		if f.kind == wantKind { return .Some(f) }
+		i += 1
+	}
+	t.Fail("did not receive scene frame kind: " + wantKind)
+	.None
+}
+
+fun WaitForPushKind(t: ^testing.Test, conn: transport.Conn, existing: ^List[core.Frame], wantKind: String) -> ?core.Frame {
+	var i: I64 = 0
+	for i < existing.Len() {
+		let f = (*existing)[i]
+		if f.kind == wantKind {
+			// Clear consumed match push by replacing with empty kind so later checks don't reuse it.
+			(*existing)[i] = core.Frame{ kind: ""; id: 0; body: "" }
+			return .Some(f)
+		}
+		i += 1
+	}
+	var tries: I64 = 0
+	for tries < 16 {
+		tries += 1
+		let f = match conn.ReadFrame() {
+			.Ok(frame) => frame
+			.Err(e) => {
+				t.Fail("WaitForPushKind(" + wantKind + ") ReadFrame failed: " + e.ToString())
+				return .None
+			}
+		}
+		if f.kind == wantKind { return .Some(f) }
+		existing.Push(f)
+	}
+	t.Fail("timed out waiting for push kind: " + wantKind)
+	.None
+}
+
+fun PollProfileContains(t: ^testing.Test, conn: transport.Conn, reqIdBase: I64, needle: String, pushes: ^List[core.Frame]) -> Bool {
+	var attempt: I64 = 0
+	for attempt < 40 {
+		if let .Some(f) = SendAndRecv(t, conn, "query", reqIdBase + attempt, protocol.QRY_GET_PROFILE, "{}", pushes) {
+			if f.kind == "ok" && f.body.Contains(needle) { return true }
+		} else {
+			return false
+		}
+		time.SleepMillis(25)
+		attempt += 1
+	}
+	false
+}
+
+fun RunMmoM2EndToEnd(t: ^testing.Test, cluster: MmoCluster, c1: transport.Conn, c2: transport.Conn, c3: transport.Conn, p1Pushes: ^List[core.Frame], p2Pushes: ^List[core.Frame], p3Pushes: ^List[core.Frame]) {
+	// -------------------------------------------------------------------------
+	// 1. 4-Zone Seamless Open World: AOI + Monster Kill + 4-Way Corner Diagonal Handoff (NW -> SE)
+	// -------------------------------------------------------------------------
+	let ow1 = match cluster.EnterOpenWorld(1, 1001, 960, 960) {
+		.Ok(tk) => tk
+		.Err(e) => {
+			t.Fail("EnterOpenWorld p1 failed: " + e.ToString())
+			return
+		}
+	}
+	let ow3 = match cluster.EnterOpenWorld(2, 2001, 970, 960) {
+		.Ok(tk) => tk
+		.Err(e) => {
+			t.Fail("EnterOpenWorld p3 failed: " + e.ToString())
+			return
+		}
+	}
+
+	let sc1 = match transport.Conn.Dial("127.0.0.1", cluster.SceneGatewayPort()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Dial SceneGateway sc1 failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		sc1.Close()
+	}
+	let sc3 = match transport.Conn.Dial("127.0.0.1", cluster.SceneGatewayPort()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Dial SceneGateway sc3 failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		sc3.Close()
+	}
+
+	_ = sc1.WriteFrame(core.Frame{
+		kind: "enter"
+		id: ow1.roomId
+		body: ow1.hostAddr + "\n1001\n" + ow1.token
+	})
+	if let .Some(b1) = ReadUntilSceneKind(t, sc1, "bound", 4) {
+		t.Assert(b1.id == world.ZONE_A_ROOM_ID, "sc1 expected bound in Zone A")
+	} else {
+		return
+	}
+
+	_ = sc3.WriteFrame(core.Frame{
+		kind: "enter"
+		id: ow3.roomId
+		body: ow3.hostAddr + "\n2001\n" + ow3.token
+	})
+	if let .Some(b3) = ReadUntilSceneKind(t, sc3, "bound", 4) {
+		t.Assert(b3.id == world.ZONE_A_ROOM_ID, "sc3 expected bound in Zone A")
+	} else {
+		return
+	}
+	// p1 receives aoi_enter when p3 enters nearby in Zone A.
+	if let .Some(aoi) = ReadUntilSceneKind(t, sc1, "aoi_enter", 6) {
+		t.Assert(aoi.body.Contains("2001"), "sc1 expected aoi_enter for p3: " + aoi.body)
+	} else {
+		return
+	}
+
+	// p1 kills monster 5001 (90 HP) in Zone A using server-authoritative skills (no client damage!).
+	_ = sc1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 1
+		body: world.EncodeCastInput(world.SKILL_HEAVY_STUN, 5001)
+	})
+	_ = sc1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 2
+		body: world.EncodeCastInput(world.SKILL_WHIRLWIND, 0)
+	})
+	_ = sc1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 3
+		body: world.EncodeCastInput(world.SKILL_BASIC, 5001)
+	})
+	var killedA = false
+	var rdA: I64 = 0
+	for rdA < 20 && !killedA {
+		let f = match sc1.ReadFrame() {
+			.Ok(frame) => frame
+			.Err(e) => {
+				t.Fail("sc1 Zone A combat ReadFrame failed: " + e.ToString())
+				return
+			}
+		}
+		if f.body.Contains("\"killed\":true") || f.body.Contains("monster_dead") {
+			killedA = true
+			break
+		}
+		rdA += 1
+	}
+	t.Assert(killedA, "sc1 expected monster 5001 killed in Zone A")
+
+	// Verify settlement landed in p1's Bag (dropItemId 301).
+	var gotDrop = false
+	var dropPoll: I64 = 0
+	for dropPoll < 40 {
+		if let .Some(f) = SendAndRecv(t, c1, "query", 200 + dropPoll, protocol.QRY_GET_BAG, "{}", p1Pushes) {
+			if f.kind == "ok" && f.body.Contains("\"itemId\":301") {
+				gotDrop = true
+				break
+			}
+		}
+		time.SleepMillis(25)
+		dropPoll += 1
+	}
+	t.Assert(gotDrop, "EVT_WORLD_MONSTER_KILL drop item 301 did not settle into p1 Bag")
+
+	// Seamless 4-Way Corner Diagonal Handoff: p1 walks from NW (960, 960) to SE (1030, 1030)
+	// on Host B over the SAME unbroken TCP connection `sc1`!
+	_ = sc1.WriteFrame(core.Frame{ kind: "in"; id: 4; body: world.EncodeMoveInput(1030, 1030) })
+	if let .Some(bZoneSE) = ReadUntilSceneKind(t, sc1, "bound", 16) {
+		t.Assert(bZoneSE.id == world.ZONE_SE_ROOM_ID, "sc1 expected seamless diagonal handoff bound in Zone SE (1004), got roomId=" + bZoneSE.id.ToString())
+	} else {
+		return
+	}
+
+	// Verify onZoneEnter automatically synced p1's ChatHub zone to SE (1004) and removed from NW (1001).
+	var syncedSE = false
+	var zPoll: I64 = 0
+	for zPoll < 40 && !syncedSE {
+		let sePlayers = cluster.chatHub.ZonePlayers(1, world.ZONE_SE_ROOM_ID)
+		for pid in sePlayers {
+			if pid == 1001 {
+				syncedSE = true
+				break
+			}
+		}
+		if !syncedSE {
+			time.SleepMillis(20)
+		}
+		zPoll += 1
+	}
+	t.Assert(syncedSE, "onZoneEnter did not auto-sync p1 ChatHub zone to SE (1004)")
+	for pid in cluster.chatHub.ZonePlayers(1, world.ZONE_NW_ROOM_ID) {
+		t.Assert(pid != 1001, "p1 should no longer be in NW (1001) chat zone after handoff to SE")
+	}
+
+	// Kill monster 5004 (90 HP) at (1030, 1030) in Zone SE over the SAME unbroken connection `sc1`!
+	_ = sc1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 1
+		body: world.EncodeCastInput(world.SKILL_HEAVY_STUN, 5004)
+	})
+	_ = sc1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 2
+		body: world.EncodeCastInput(world.SKILL_WHIRLWIND, 0)
+	})
+	_ = sc1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 3
+		body: world.EncodeCastInput(world.SKILL_BASIC, 5004)
+	})
+	var killedB = false
+	var rdB: I64 = 0
+	for rdB < 20 && !killedB {
+		let f = match sc1.ReadFrame() {
+			.Ok(frame) => frame
+			.Err(e) => {
+				t.Fail("sc1 Zone SE combat ReadFrame failed: " + e.ToString())
+				return
+			}
+		}
+		if f.body.Contains("\"killed\":true") || f.body.Contains("monster_dead") {
+			killedB = true
+			break
+		}
+		rdB += 1
+	}
+	t.Assert(killedB, "sc1 expected monster 5004 killed in Zone SE")
+
+	var gotDropB = false
+	var dropPollB: I64 = 0
+	for dropPollB < 40 {
+		if let .Some(f) = SendAndRecv(t, c1, "query", 250 + dropPollB, protocol.QRY_GET_BAG, "{}", p1Pushes) {
+			if f.kind == "ok" && f.body.Contains("\"itemId\":302") {
+				gotDropB = true
+				break
+			}
+		}
+		time.SleepMillis(25)
+		dropPollB += 1
+	}
+	t.Assert(gotDropB, "Zone B EVT_WORLD_MONSTER_KILL drop item 302 did not settle into p1 Bag")
+
+	// -------------------------------------------------------------------------
+	// 2. Party (1-3) + Cross-Realm PVE Boss Dungeon -> Settlement on BOTH Realms
+	// -------------------------------------------------------------------------
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 300, protocol.CMD_PARTY_CREATE, "{}", p1Pushes) {
+		t.Assert(f.kind == "ok", "party_create failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 301, protocol.CMD_PARTY_INVITE, protocol.EncodePartyInvite(1002), p1Pushes) {
+		t.Assert(f.kind == "ok", "party_invite failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c2, "cmd", 300, protocol.CMD_PARTY_JOIN, protocol.EncodePartyJoin(1), p2Pushes) {
+		t.Assert(f.kind == "ok", "party_join failed: " + f.body)
+	} else {
+		return
+	}
+
+	// Party (p1+p2 on realm 1) + solo p3 (realm 2) enqueue cross-realm PVE (3 players total).
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 302, protocol.CMD_MATCH_PVE_ENQUEUE, protocol.EncodeMatchPveEnqueue(3), p1Pushes) {
+		t.Assert(f.kind == "ok", "p1 match_pve_enqueue failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c3, "cmd", 300, protocol.CMD_MATCH_PVE_ENQUEUE, protocol.EncodeMatchPveEnqueue(3), p3Pushes) {
+		t.Assert(f.kind == "ok", "p3 match_pve_enqueue failed: " + f.body)
+	} else {
+		return
+	}
+
+	let pvePush1 = match WaitForPushKind(t, c1, p1Pushes, protocol.PUSH_MATCH_FOUND) {
+		.Some(f) => f
+		.None => return
+	}
+	let pvePush3 = match WaitForPushKind(t, c3, p3Pushes, protocol.PUSH_MATCH_FOUND) {
+		.Some(f) => f
+		.None => return
+	}
+	let pveObj1 = match protocol.ParseObject(pvePush1.body) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pveObj3 = match protocol.ParseObject(pvePush3.body) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pveRoomId = match protocol.ReqInt(pveObj1, "roomId") {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pveHostAddr = match protocol.ReqStr(pveObj1, "hostAddr") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pveTok1 = match protocol.ReqStr(pveObj1, "token") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pveTok3 = match protocol.ReqStr(pveObj3, "token") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let d1 = match transport.Conn.Dial("127.0.0.1", cluster.SceneGatewayPort()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		d1.Close()
+	}
+	let d3 = match transport.Conn.Dial("127.0.0.1", cluster.SceneGatewayPort()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		d3.Close()
+	}
+
+	_ = d1.WriteFrame(core.Frame{
+		kind: "enter"
+		id: pveRoomId
+		body: pveHostAddr + "\n1001\n" + pveTok1
+	})
+	if let .None = ReadUntilSceneKind(t, d1, "bound", 4) {
+		return
+	}
+	_ = d3.WriteFrame(core.Frame{
+		kind: "enter"
+		id: pveRoomId
+		body: pveHostAddr + "\n2001\n" + pveTok3
+	})
+	if let .None = ReadUntilSceneKind(t, d3, "bound", 4) {
+		return
+	}
+
+	// Real server-authoritative Boss combat: p1 & p3 cast Heavy Stun, Whirlwind, Heal+Shield, and Basic strikes!
+	_ = d1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 1
+		body: world.EncodeCastInput(world.SKILL_HEAVY_STUN, 9001)
+	})
+	_ = d1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 2
+		body: world.EncodeCastInput(world.SKILL_WHIRLWIND, 0)
+	})
+	_ = d1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 3
+		body: world.EncodeCastInput(world.SKILL_HEAL_SHIELD, 2001)
+	})
+	_ = d3.WriteFrame(core.Frame{
+		kind: "in"
+		id: 1
+		body: world.EncodeCastInput(world.SKILL_HEAVY_STUN, 9001)
+	})
+	_ = d3.WriteFrame(core.Frame{
+		kind: "in"
+		id: 2
+		body: world.EncodeCastInput(world.SKILL_WHIRLWIND, 0)
+	})
+	_ = d3.WriteFrame(core.Frame{
+		kind: "in"
+		id: 3
+		body: world.EncodeCastInput(world.SKILL_BASIC, 9001)
+	})
+	if let .Some(sealed) = ReadUntilSceneKind(t, d3, "sealed", 32) {
+		t.Assert(sealed.body.Contains("dungeon_cleared"), "expected dungeon_cleared seal: " + sealed.body)
+	} else {
+		return
+	}
+
+	// Verify Boss Relic (itemId 401) settled into BOTH realm 1 (p1) AND realm 2 (p3) Bags!
+	var p1Relic = false
+	var p3Relic = false
+	var relicPoll: I64 = 0
+	for relicPoll < 40 && (!p1Relic || !p3Relic) {
+		if !p1Relic {
+			if let .Some(f) = SendAndRecv(t, c1, "query", 400 + relicPoll, protocol.QRY_GET_BAG, "{}", p1Pushes) {
+				if f.kind == "ok" && f.body.Contains("\"itemId\":401") {
+					p1Relic = true
+				}
+			}
+		}
+		if !p3Relic {
+			if let .Some(f) = SendAndRecv(t, c3, "query", 400 + relicPoll, protocol.QRY_GET_BAG, "{}", p3Pushes) {
+				if f.kind == "ok" && f.body.Contains("\"itemId\":401") {
+					p3Relic = true
+				}
+			}
+		}
+		if !p1Relic || !p3Relic {
+			time.SleepMillis(25)
+		}
+		relicPoll += 1
+	}
+	t.Assert(p1Relic && p3Relic, "EVT_PVE_BOSS_CLEAR relic 401 did not settle on both realms")
+
+	// -------------------------------------------------------------------------
+	// 3. Cross-Realm PVP 1v1 Arena (realm 1 p1 vs realm 2 p3) -> Rating & Leaderboard
+	// -------------------------------------------------------------------------
+	if let .Some(f) = SendAndRecv(t, c1, "cmd", 500, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("1v1"), p1Pushes) {
+		t.Assert(f.kind == "ok", "p1 match_pvp_enqueue failed: " + f.body)
+	} else {
+		return
+	}
+	if let .Some(f) = SendAndRecv(t, c3, "cmd", 500, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("1v1"), p3Pushes) {
+		t.Assert(f.kind == "ok", "p3 match_pvp_enqueue failed: " + f.body)
+	} else {
+		return
+	}
+
+	let pvpPush1 = match WaitForPushKind(t, c1, p1Pushes, protocol.PUSH_MATCH_FOUND) {
+		.Some(f) => f
+		.None => return
+	}
+	let pvpPush3 = match WaitForPushKind(t, c3, p3Pushes, protocol.PUSH_MATCH_FOUND) {
+		.Some(f) => f
+		.None => return
+	}
+	let pvpObj1 = match protocol.ParseObject(pvpPush1.body) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pvpObj3 = match protocol.ParseObject(pvpPush3.body) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pvpRoomId = match protocol.ReqInt(pvpObj1, "roomId") {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pvpHostAddr = match protocol.ReqStr(pvpObj1, "hostAddr") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pvpTok1 = match protocol.ReqStr(pvpObj1, "token") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pvpTok3 = match protocol.ReqStr(pvpObj3, "token") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let a1 = match transport.Conn.Dial("127.0.0.1", cluster.SceneGatewayPort()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		a1.Close()
+	}
+	let a3 = match transport.Conn.Dial("127.0.0.1", cluster.SceneGatewayPort()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		a3.Close()
+	}
+
+	_ = a1.WriteFrame(core.Frame{
+		kind: "enter"
+		id: pvpRoomId
+		body: pvpHostAddr + "\n1001\n" + pvpTok1
+	})
+	if let .None = ReadUntilSceneKind(t, a1, "bound", 4) {
+		return
+	}
+	_ = a3.WriteFrame(core.Frame{
+		kind: "enter"
+		id: pvpRoomId
+		body: pvpHostAddr + "\n2001\n" + pvpTok3
+	})
+	if let .None = ReadUntilSceneKind(t, a3, "bound", 4) {
+		return
+	}
+
+	// Real server-authoritative PVP 1v1: p1 and p3 close distance and p1 defeats p3 using skills + CDs!
+	_ = a1.WriteFrame(core.Frame{ kind: "in"; id: 1; body: world.EncodeMoveInput(170, 200) })
+	_ = a3.WriteFrame(core.Frame{ kind: "in"; id: 1; body: world.EncodeMoveInput(185, 200) })
+	time.SleepMillis(40)
+	_ = a1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 2
+		body: world.EncodeCastInput(world.SKILL_HEAVY_STUN, 2001)
+	})
+	_ = a1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 3
+		body: world.EncodeCastInput(world.SKILL_WHIRLWIND, 0)
+	})
+	_ = a1.WriteFrame(core.Frame{
+		kind: "in"
+		id: 4
+		body: world.EncodeCastInput(world.SKILL_BASIC, 2001)
+	})
+
+	// Drive p1 basic/heavy/whirlwind casts on cooldown in a helper goroutine until room seals.
+	let pvpDone = Channel[I64].New(1)
+	_ = spawn {
+		var seq: I64 = 5
+		var round: I64 = 0
+		for round < 20 {
+			if let .Ok(_) = pvpDone.TryRecv() {
+				return
+			}
+			time.SleepMillis(380)
+			if let .Ok(_) = pvpDone.TryRecv() {
+				return
+			}
+			if let .Err(_) = a1.WriteFrame(core.Frame{
+				kind: "in"
+				id: seq
+				body: world.EncodeCastInput(world.SKILL_BASIC, 2001)
+			}) {
+				return
+			}
+			seq += 1
+			if round % 5 == 4 {
+				if let .Err(_) = a1.WriteFrame(core.Frame{
+					kind: "in"
+					id: seq
+					body: world.EncodeCastInput(world.SKILL_HEAVY_STUN, 2001)
+				}) {
+					return
+				}
+				seq += 1
+				if let .Err(_) = a1.WriteFrame(core.Frame{
+					kind: "in"
+					id: seq
+					body: world.EncodeCastInput(world.SKILL_WHIRLWIND, 0)
+				}) {
+					return
+				}
+				seq += 1
+			}
+			round += 1
+		}
+	}
+	if let .Some(pvpSealed) = ReadUntilSceneKind(t, a1, "sealed", 64) {
+		_ = pvpDone.TrySend(1)
+		t.Assert(pvpSealed.body.Contains("pvp_finished"), "expected pvp_finished seal: " + pvpSealed.body)
+	} else {
+		_ = pvpDone.TrySend(1)
+		return
+	}
+
+	t.Assert(PollProfileContains(t, c1, 600, "\"arenaRating\":1025", p1Pushes), "winner p1 arenaRating 1025 did not settle")
+	t.Assert(PollProfileContains(t, c3, 600, "\"arenaRating\":985", p3Pushes), "loser p3 arenaRating 985 did not settle")
+
+	// Cross-realm global leaderboard still returns both Aria (realm 1) and Ciri (realm 2).
+	if let .Some(f) = SendAndRecv(t, c1, "query", 700, protocol.QRY_GET_GLOBAL_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 5), p1Pushes) {
+		t.Assert(f.kind == "ok" && f.body.Contains("Aria") && f.body.Contains("Ciri"), "post-M2 global leaderboard mismatch: " + f.body)
+	} else {
+		return
+	}
+
+	// -------------------------------------------------------------------------
+	// 4. Active-Session Disconnect Cleanup (`SetOnDisconnect` cancels Matchmaker queue)
+	// -------------------------------------------------------------------------
+	if let .Some(f) = SendAndRecv(t, c2, "cmd", 701, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("1v1"), p2Pushes) {
+		t.Assert(f.kind == "ok", "p2 pvp enqueue before disconnect failed: " + f.body)
+	} else {
+		return
+	}
+	t.Assert(cluster.matchmaker.GetStatus(1, 1002).queued, "p2 should be queued before disconnect")
+	c2.Close()
+	var cleanedUp = false
+	var dcPoll: I64 = 0
+	for dcPoll < 40 && !cleanedUp {
+		if !cluster.matchmaker.GetStatus(1, 1002).queued {
+			cleanedUp = true
+			break
+		}
+		time.SleepMillis(25)
+		dcPoll += 1
+	}
+	t.Assert(cleanedUp, "SetOnDisconnect did not cancel p2 matchmaker queue on TCP disconnect")
+}
+
+@Test
+fun TestMmoM1MemoryBackend(t: ^testing.Test) {
+	let cluster = match MmoCluster.StartMemory() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("MmoCluster.StartMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		cluster.Stop()
+	}
+
+	RunMmoM1EndToEnd(t, cluster, "mem")
+}
+
+@Test
+fun TestMmoM1LiveMongoRedisBackend(t: ^testing.Test) {
+	let mongoPort = match LiveEnvPort("LINE_MMO_LIVE_MONGO_PORT") {
+		.Some(p) => p
+		.None => return
+	}
+	let redisPort = match LiveEnvPort("LINE_MMO_LIVE_REDIS_PORT") {
+		.Some(p) => p
+		.None => return
+	}
+	let suffix = (time.NowNanos() % 100000000).ToString()
+	var mCfg = mongo_adapter.Config.Default()
+	mCfg.host = LiveEnvHost("LINE_MMO_LIVE_MONGO_HOST")
+	mCfg.port = mongoPort
+	mCfg.database = "line_mmo_live_" + suffix
+	var rCfg = redis_adapter.Config.Default()
+	rCfg.host = LiveEnvHost("LINE_MMO_LIVE_REDIS_HOST")
+	rCfg.port = redisPort
+	rCfg.keyPrefix = "line_mmo_live_" + suffix
+
+	let cluster = match MmoCluster.StartMongoRedis(mCfg, rCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("MmoCluster.StartMongoRedis failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		cluster.Stop()
+	}
+
+	RunMmoM1EndToEnd(t, cluster, "live-" + suffix)
+}

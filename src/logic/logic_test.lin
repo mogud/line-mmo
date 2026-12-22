@@ -1,0 +1,578 @@
+//! Unit & concurrency tests for MMOARPG M1 out-of-game logic.
+
+@file:When(BuildTarget.IS_TEST)
+
+import line.adapters.memory
+import line.core
+import line.runtime
+import line_mmo.domain
+import line_mmo.protocol
+import std.strings
+import std.testing
+
+struct RecordedPush {
+	realmId: I64
+	targetId: I64
+	frame: core.Frame
+}
+
+struct TestRealmNode {
+	realmId: I64
+	sched: runtime.Scheduler
+	worker: runtime.LogicWorker
+}
+
+fun StartTestRealm(realmId: I64, store: runtime.Store, coord: runtime.Coordinator, hub: ChatHub) -> TestRealmNode ! core.Error {
+	let reg = try BuildMmoRegistry(realmId, hub)
+	let worker = runtime.LogicWorker.New(reg, store)
+	var cfg = runtime.SchedulerConfig.Default()
+	cfg.shardId = realmId
+	cfg.nodeId = "mmo-test-realm-" + realmId.ToString()
+	cfg.leaseTtlMs = 4000
+	cfg.leaseRenewMs = 500
+	cfg.drainTimeoutMs = 2000
+	let sched = try runtime.Scheduler.New(cfg, coord, store, worker)
+	_ = try sched.Start()
+	.Ok(TestRealmNode{ realmId: realmId; sched: sched; worker: worker })
+}
+
+fun MustCmd(t: ^testing.Test, node: TestRealmNode, actorId: I64, reqId: I64, cmd: String, body: String) -> String {
+	match node.sched.SubmitCommand(actorId, reqId, cmd, body) {
+		.Ok(rec) => {
+			if !rec.ok {
+				t.Fail("cmd " + cmd + " rejected: " + rec.errorCode + " " + rec.reply)
+				return ""
+			}
+			rec.reply
+		}
+		.Err(e) => {
+			t.Fail("cmd " + cmd + " error: " + e.ToString())
+			""
+		}
+	}
+}
+
+fun MustQuery(t: ^testing.Test, node: TestRealmNode, actorId: I64, query: String, body: String) -> String {
+	match node.worker.ExecuteQuery(actorId, query, body) {
+		.Ok(reply) => reply
+		.Err(e) => {
+			t.Fail("query " + query + " error: " + e.ToString())
+			""
+		}
+	}
+}
+
+@Test
+fun TestMmoM1RealmIsolationCharacterBagQuestGmAndLeaderboards(t: ^testing.Test) {
+	let memStore = memory.MemoryStore.New()
+	let memCoord = memory.MemoryCoordinator.New()
+	let store = memStore.Store()
+	let coord = memCoord.Coordinator()
+	defer {
+		store.Close()
+		coord.Close()
+	}
+
+	let hub = ChatHub.New()
+	let r1 = match StartTestRealm(1, store, coord, hub) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("start realm 1: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		r1.sched.Drain("test-done")
+	}
+
+	let r2 = match StartTestRealm(2, store, coord, hub) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("start realm 2: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		r2.sched.Drain("test-done")
+	}
+
+	// 1. Realm list query & realm selection.
+	let realmsBefore = MustQuery(t, r1, 101, protocol.QRY_GET_REALMS, "{}")
+	t.Assert(realmsBefore.Contains("Realm-1-Aethelgard") && realmsBefore.Contains("Realm-2-Valhalla"), "expected 2 realms in catalog")
+
+	_ = MustCmd(t, r1, 101, 1, protocol.CMD_SELECT_REALM, protocol.EncodeSelectRealm(1))
+	let realmsAfter = MustQuery(t, r1, 101, protocol.QRY_GET_REALMS, "{}")
+	t.Assert(realmsAfter.Contains("\"selectedRealmId\":1"), "expected selectedRealmId=1")
+
+	// 2. Same playerId=101 creates isolated characters on Realm 1 AND Realm 2!
+	let c1 = MustCmd(t, r1, 101, 2, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Arthur", "warrior"))
+	t.Assert(c1.Contains("\"name\":\"Arthur\"") && c1.Contains("\"power\":100"), "r1 character mismatch: " + c1)
+
+	let c2 = MustCmd(t, r2, 101, 101, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Merlin", "mage"))
+	t.Assert(c2.Contains("\"name\":\"Merlin\"") && c2.Contains("\"realmId\":2"), "r2 character mismatch: " + c2)
+
+	// Verify profile isolation across realms.
+	let prof1 = MustQuery(t, r1, 101, protocol.QRY_GET_PROFILE, "{}")
+	let prof2 = MustQuery(t, r2, 101, protocol.QRY_GET_PROFILE, "{}")
+	t.Assert(prof1.Contains("\"name\":\"Arthur\"") && !prof1.Contains("Merlin"), "realm 1 profile leaked")
+	t.Assert(prof2.Contains("\"name\":\"Merlin\"") && !prof2.Contains("Arthur"), "realm 2 profile leaked")
+
+	// Select character on realm 1.
+	let sel1 = MustCmd(t, r1, 101, 3, protocol.CMD_SELECT_CHARACTER, protocol.EncodeSelectCharacter())
+	t.Assert(sel1.Contains("\"name\":\"Arthur\""), "select character failed")
+
+	// 3. Bag + GM Grant Item + Use / Remove Item.
+	let gmGrant = MustCmd(t, r1, 101, 4, protocol.CMD_GM_GRANT_ITEM, protocol.EncodeGmGrantItem(101, 3001, "Dragon Gem", 2, 40))
+	t.Assert(gmGrant.Contains("\"power\":180"), "expected power 100 + 2*40 = 180, got: " + gmGrant)
+
+	let bagAfterGrant = MustQuery(t, r1, 101, protocol.QRY_GET_BAG, "{}")
+	t.Assert(bagAfterGrant.Contains("Dragon Gem") && bagAfterGrant.Contains("Novice Potion"), "bag missing items")
+
+	// Use 1 Novice Potion (+25 exp, power remains 180).
+	let afterUse = MustCmd(t, r1, 101, 5, protocol.CMD_BAG_USE_ITEM, protocol.EncodeBagUseItem(1001, 1))
+	t.Assert(afterUse.Contains("\"exp\":25"), "expected exp=25 after potion use: " + afterUse)
+
+	// Remove 1 Novice Potion; removing 5 must be rejected.
+	_ = MustCmd(t, r1, 101, 6, protocol.CMD_BAG_REMOVE_ITEM, protocol.EncodeBagRemoveItem(1001, 1))
+	match r1.sched.SubmitCommand(101, 7, protocol.CMD_BAG_REMOVE_ITEM, protocol.EncodeBagRemoveItem(1001, 5)) {
+		.Ok(rec) => t.Assert(!rec.ok && rec.errorCode == "insufficient-item", "expected insufficient-item rejection")
+		.Err(e) => t.Fail("unexpected err: " + e.ToString())
+	}
+
+	// Remove 1 Dragon Gem (+40 power) and verify Character.power & leaderboard drop immediately (180 -> 140), then grant back.
+	let afterRemoveGem = MustCmd(t, r1, 101, 70, protocol.CMD_BAG_REMOVE_ITEM, protocol.EncodeBagRemoveItem(3001, 1))
+	t.Assert(afterRemoveGem.Contains("\"power\":140"), "removing power item must drop power to 140, got: " + afterRemoveGem)
+	let lbAfterRemove = MustQuery(t, r1, 101, protocol.QRY_GET_REALM_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 5))
+	t.Assert(lbAfterRemove.Contains("\"power\":140"), "leaderboard must reflect dropped power 140: " + lbAfterRemove)
+	_ = MustCmd(t, r1, 101, 71, protocol.CMD_GM_GRANT_ITEM, protocol.EncodeGmGrantItem(101, 3001, "Dragon Gem", 1, 40))
+
+	// 4. Solo Quest lifecycle: accept -> progress -> incomplete reject -> finish -> turn in.
+	_ = MustCmd(t, r1, 101, 8, protocol.CMD_QUEST_ACCEPT, protocol.EncodeQuestAccept(1))
+	_ = MustCmd(t, r1, 101, 9, protocol.CMD_QUEST_PROGRESS, protocol.EncodeQuestProgress(1, 3))
+	match r1.sched.SubmitCommand(101, 10, protocol.CMD_QUEST_TURN_IN, protocol.EncodeQuestTurnIn(1)) {
+		.Ok(rec) => t.Assert(!rec.ok && rec.errorCode == "quest-incomplete", "expected quest-incomplete rejection")
+		.Err(e) => t.Fail("unexpected err: " + e.ToString())
+	}
+	let qProg = MustCmd(t, r1, 101, 11, protocol.CMD_QUEST_PROGRESS, protocol.EncodeQuestProgress(1, 2))
+	t.Assert(qProg.Contains("\"completed\":true"), "expected quest completed")
+
+	// Turn in quest 1: +120 exp (25+120=145 -> level 2, exp 45), +150 gold (250), +Iron Sword (+35 power -> 100+50+80+35=265).
+	let afterTurnIn = MustCmd(t, r1, 101, 12, protocol.CMD_QUEST_TURN_IN, protocol.EncodeQuestTurnIn(1))
+	t.Assert(afterTurnIn.Contains("\"level\":2") && afterTurnIn.Contains("\"gold\":250") && afterTurnIn.Contains("\"power\":265"), "turn-in mismatch: " + afterTurnIn)
+
+	// 5. GM Complete Quest (quest 2) & GM Level Up (+3 levels on Realm 2 character to overtake global leaderboard).
+	let afterGmQ2 = MustCmd(t, r1, 101, 13, protocol.CMD_GM_COMPLETE_QUEST, protocol.EncodeGmCompleteQuest(101, 2))
+	t.Assert(afterGmQ2.Contains("\"level\":3") && afterGmQ2.Contains("\"gold\":550"), "gm_complete_quest mismatch: " + afterGmQ2)
+
+	let questsJson = MustQuery(t, r1, 101, protocol.QRY_GET_QUESTS, "{}")
+	t.Assert(questsJson.Contains("Slay Forest Slimes") && questsJson.Contains("Collect Ancient Relics"), "quests query mismatch")
+
+	// Level up Realm 2 character (Merlin) by +5 -> level 6, power = 100 + 5*50 = 350.
+	let r2Lvl = MustCmd(t, r2, 101, 102, protocol.CMD_GM_LEVEL_UP, protocol.EncodeGmLevelUp(101, 5))
+	t.Assert(r2Lvl.Contains("\"level\":6") && r2Lvl.Contains("\"power\":350"), "r2 gm_level_up mismatch: " + r2Lvl)
+
+	// 6. Per-Realm vs Cross-Realm Leaderboards (read-only queries).
+	let r1Lb = MustQuery(t, r1, 101, protocol.QRY_GET_REALM_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 10))
+	t.Assert(r1Lb.Contains("Arthur") && !r1Lb.Contains("Merlin"), "realm 1 leaderboard must be isolated")
+
+	let r2Lb = MustQuery(t, r2, 101, protocol.QRY_GET_REALM_LEADERBOARD, protocol.EncodeLeaderboardQuery("level", 10))
+	t.Assert(r2Lb.Contains("Merlin") && !r2Lb.Contains("Arthur"), "realm 2 leaderboard must be isolated")
+
+	let globalByPower = MustQuery(t, r1, 101, protocol.QRY_GET_GLOBAL_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 10))
+	t.Assert(globalByPower.Contains("Arthur") && globalByPower.Contains("Merlin") && globalByPower.Contains("\"count\":2"), "global leaderboard missing players: " + globalByPower)
+
+	let globalByLevel = MustQuery(t, r1, 101, protocol.QRY_GET_GLOBAL_LEADERBOARD, protocol.EncodeLeaderboardQuery("level", 1))
+	t.Assert(globalByLevel.Contains("Merlin") && !globalByLevel.Contains("Arthur"), "top-1 by level should be Merlin (lv6): " + globalByLevel)
+}
+
+@Test
+fun TestMmoM1ThreeTierMailAntiWriteAmplificationAndChatRouting(t: ^testing.Test) {
+	let memStore = memory.MemoryStore.New()
+	let memCoord = memory.MemoryCoordinator.New()
+	let store = memStore.Store()
+	let coord = memCoord.Coordinator()
+	defer {
+		store.Close()
+		coord.Close()
+	}
+
+	let hub = ChatHub.New()
+	let pushesMu = box Mutex[List[RecordedPush]].New([])
+
+	let attachPusher = (rid: I64) => { hub.RegisterRealmPusher(rid, (pid, frame) => {
+		pushesMu.With((arr) => { arr.Push(RecordedPush{ realmId: rid; targetId: pid; frame: frame }) })
+		true
+	}, (pids, frame) => {
+		let count = box 0
+		pushesMu.With((arr) => {
+			for pid in pids {
+				arr.Push(RecordedPush{ realmId: rid; targetId: pid; frame: frame })
+				*count += 1
+			}
+		})
+		*count
+	}) }
+	attachPusher(1)
+	attachPusher(2)
+
+	let r1 = match StartTestRealm(1, store, coord, hub) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("start realm 1: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		r1.sched.Drain("test-done")
+	}
+
+	let r2 = match StartTestRealm(2, store, coord, hub) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("start realm 2: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		r2.sched.Drain("test-done")
+	}
+
+	// Create 3 players on Realm 1 (101 & 102 in zone 1, 103 in zone 2) + 1 player on Realm 2 (201 in zone 1).
+	_ = MustCmd(t, r1, 101, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Alice", "warrior"))
+	_ = MustCmd(t, r1, 102, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Bob", "ranger"))
+	_ = MustCmd(t, r1, 103, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Carol", "assassin"))
+	_ = MustCmd(t, r1, 103, 2, protocol.CMD_SET_ZONE, protocol.EncodeSetZone(2))
+	_ = MustCmd(t, r2, 201, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Dave", "mage"))
+
+	// =========================================================================
+	// Part A: 3-Tier Mail (Personal + Realm Feed + Global Feed, Zero Fan-out)
+	// =========================================================================
+
+	// 1. Personal mail to player 101 on Realm 1.
+	_ = MustCmd(t, r1, 101, 2, protocol.CMD_GM_SEND_PERSONAL_MAIL, protocol.EncodeGmSendPersonalMail(101, "Personal Gift", "Hi Alice", 50, 0, "", 0, 0))
+
+	// 2. Realm mail on Realm 1 (single write to realm_mail_feed:1; NO fan-out to player mailboxes!).
+	_ = MustCmd(t, r1, 101, 3, protocol.CMD_GM_SEND_REALM_MAIL, protocol.EncodeGmSendBroadcastMail("Realm 1 Bonus", "Realm 1 maintenance gift", 200, 4001, "Realm Crest", 1, 25))
+
+	// 3. Global mail (single write to global_mail_feed:1; NO fan-out!).
+	_ = MustCmd(t, r1, 101, 4, protocol.CMD_GM_SEND_GLOBAL_MAIL, protocol.EncodeGmSendBroadcastMail("Global Launch", "Welcome all realms!", 500, 0, "", 0, 0))
+
+	// Before sync, player 102's mailbox is completely untouched (0 mails -> proves zero write amplification!).
+	let p102BeforeSync = MustQuery(t, r1, 102, protocol.QRY_GET_MAILS, "{}")
+	t.Assert(p102BeforeSync.Contains("\"mails\":[]"), "broadcast mail must NOT fan-out write into player mailboxes")
+
+	// Player 101 syncs -> pulls realm + global (2 pulled, total 3 including personal).
+	let sync101 = MustCmd(t, r1, 101, 5, protocol.CMD_MAIL_SYNC, protocol.EncodeMailSync())
+	t.Assert(sync101.Contains("\"pulled\":2") && sync101.Contains("\"totalMails\":3"), "p101 sync mismatch: " + sync101)
+
+	// Re-syncing is a 0-pull idempotent no-op via cursors.
+	let sync101Again = MustCmd(t, r1, 101, 6, protocol.CMD_MAIL_SYNC, protocol.EncodeMailSync())
+	t.Assert(sync101Again.Contains("\"pulled\":0"), "cursor must prevent duplicate pulls: " + sync101Again)
+
+	// Realm 2 player 201 syncs -> pulls ONLY global mail (1 pulled), NOT Realm 1's mail!
+	let sync201 = MustCmd(t, r2, 201, 2, protocol.CMD_MAIL_SYNC, protocol.EncodeMailSync())
+	t.Assert(sync201.Contains("\"pulled\":1") && sync201.Contains("\"totalMails\":1"), "r2 player must only pull global mail: " + sync201)
+
+	// Claim Realm 1 mail (#2 in Alice's mailbox): +200 gold (100->300), +Realm Crest (+25 power -> 125).
+	let claimed = MustCmd(t, r1, 101, 7, protocol.CMD_MAIL_CLAIM, protocol.EncodeMailClaim(2))
+	t.Assert(claimed.Contains("\"gold\":300") && claimed.Contains("\"power\":125"), "mail claim mismatch: " + claimed)
+
+	// Double-claim rejected.
+	match r1.sched.SubmitCommand(101, 8, protocol.CMD_MAIL_CLAIM, protocol.EncodeMailClaim(2)) {
+		.Ok(rec) => t.Assert(!rec.ok && rec.errorCode == "mail-already-claimed", "expected mail-already-claimed")
+		.Err(e) => t.Fail("unexpected err: " + e.ToString())
+	}
+
+	// =========================================================================
+	// Part B: 3-Tier Chat Routing (Private, Zone, Realm World)
+	// =========================================================================
+
+	// 1. Private whisper: Alice (101) -> Bob (102) on Realm 1.
+	let privReply = MustCmd(t, r1, 101, 9, protocol.CMD_CHAT_PRIVATE, protocol.EncodeChatPrivate(102, "meet at town"))
+	t.Assert(privReply.Contains("\"delivered\":true"), "private chat failed")
+
+	// 2. Zone chat: Alice (101, zone 1) -> hits Alice(101) & Bob(102), NOT Carol(103, zone 2) or Dave(201, realm 2).
+	let zoneReply = MustCmd(t, r1, 101, 10, protocol.CMD_CHAT_ZONE, protocol.EncodeChatZone("boss spawned in zone 1"))
+	t.Assert(zoneReply.Contains("\"delivered\":2") && zoneReply.Contains("\"zoneId\":1"), "zone chat mismatch: " + zoneReply)
+
+	// 3. World chat: Alice (101, realm 1) -> hits Alice(101), Bob(102), Carol(103), NOT Dave(201, realm 2).
+	let worldReply = MustCmd(t, r1, 101, 11, protocol.CMD_CHAT_WORLD, protocol.EncodeChatWorld("LFG raid!"))
+	t.Assert(worldReply.Contains("\"delivered\":3") && worldReply.Contains("\"realmId\":1"), "world chat mismatch: " + worldReply)
+
+	// Verify exact recorded push targets & frame kinds.
+	let privCount = box 0
+	let zoneCount = box 0
+	let worldCount = box 0
+	let leakedToRealm2 = box false
+	let leakedZoneToCarol = box false
+	pushesMu.With((arr) => {
+		for p in *arr {
+			if p.realmId == 2 || p.targetId == 201 {
+				*leakedToRealm2 = true
+			}
+			if p.frame.kind == protocol.PUSH_CHAT_PRIVATE {
+				*privCount += 1
+				if p.targetId != 102 {
+					*leakedToRealm2 = true
+				}
+			} else if p.frame.kind == protocol.PUSH_CHAT_ZONE {
+				*zoneCount += 1
+				if p.targetId == 103 {
+					*leakedZoneToCarol = true
+				}
+			} else if p.frame.kind == protocol.PUSH_CHAT_WORLD {
+				*worldCount += 1
+			}
+		}
+	})
+	t.Assert(*privCount == 1, "expected 1 private push")
+	t.Assert(*zoneCount == 2, "expected 2 zone pushes")
+	t.Assert(*worldCount == 3, "expected 3 world pushes")
+	t.Assert(!(*leakedToRealm2), "realm 1 chat must never leak to realm 2 or wrong private target")
+	t.Assert(!(*leakedZoneToCarol), "zone 1 chat must never leak to zone 2 player Carol")
+}
+
+fun StartTestRealmWithMm(realmId: I64, store: runtime.Store, coord: runtime.Coordinator, hub: ChatHub, mm: Matchmaker) -> TestRealmNode ! core.Error {
+	let reg = try BuildMmoRegistryWithMatchmaker(realmId, hub, mm)
+	let worker = runtime.LogicWorker.New(reg, store)
+	var cfg = runtime.SchedulerConfig.Default()
+	cfg.shardId = realmId
+	cfg.nodeId = "mmo-m2-realm-" + realmId.ToString()
+	cfg.leaseTtlMs = 4000
+	cfg.leaseRenewMs = 500
+	cfg.drainTimeoutMs = 2000
+	let sched = try runtime.Scheduler.New(cfg, coord, store, worker)
+	_ = try sched.Start()
+	.Ok(TestRealmNode{ realmId: realmId; sched: sched; worker: worker })
+}
+
+@Test
+fun TestMmoM2PartyLifecycleAndPushNotifications(t: ^testing.Test) {
+	let memStore = memory.MemoryStore.New()
+	let memCoord = memory.MemoryCoordinator.New()
+	let store = memStore.Store()
+	let coord = memCoord.Coordinator()
+	defer {
+		store.Close()
+		coord.Close()
+	}
+
+	let hub = ChatHub.New()
+	let pushesMu = box Mutex[List[RecordedPush]].New([])
+	hub.RegisterRealmPusher(1, (pid, frame) => {
+		pushesMu.With((arr) => { arr.Push(RecordedPush{ realmId: 1; targetId: pid; frame: frame }) })
+		true
+	}, (pids, frame) => {
+		let count = box 0
+		pushesMu.With((arr) => {
+			for pid in pids {
+				arr.Push(RecordedPush{ realmId: 1; targetId: pid; frame: frame })
+				*count += 1
+			}
+		})
+		*count
+	})
+
+	let r1 = match StartTestRealm(1, store, coord, hub) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("start r1: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		r1.sched.Drain("test-done")
+	}
+
+	_ = MustCmd(t, r1, 101, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("P1", "warrior"))
+	_ = MustCmd(t, r1, 102, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("P2", "mage"))
+	_ = MustCmd(t, r1, 103, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("P3", "ranger"))
+	_ = MustCmd(t, r1, 104, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("P4", "assassin"))
+
+	// Create party, invite & join up to max 3.
+	let created = MustCmd(t, r1, 101, 2, protocol.CMD_PARTY_CREATE, protocol.EncodePartyCreate())
+	t.Assert(created.Contains("\"partyId\":1") && created.Contains("\"leaderId\":101"), "party create mismatch: " + created)
+
+	_ = MustCmd(t, r1, 101, 3, protocol.CMD_PARTY_INVITE, protocol.EncodePartyInvite(102))
+	_ = MustCmd(t, r1, 102, 2, protocol.CMD_PARTY_JOIN, protocol.EncodePartyJoin(1))
+	_ = MustCmd(t, r1, 103, 2, protocol.CMD_PARTY_JOIN, protocol.EncodePartyJoin(1))
+
+	// 4th player must be rejected (max 3).
+	match r1.sched.SubmitCommand(104, 2, protocol.CMD_PARTY_JOIN, protocol.EncodePartyJoin(1)) {
+		.Ok(rec) => t.Assert(!rec.ok && rec.errorCode == "party-full", "expected party-full rejection")
+		.Err(e) => t.Fail("unexpected err: " + e.ToString())
+	}
+
+	// Query party via read-only query.
+	let qParty = MustQuery(t, r1, 102, protocol.QRY_GET_PARTY, "{}")
+	t.Assert(qParty.Contains("P1") && qParty.Contains("P2") && qParty.Contains("P3"), "get_party mismatch: " + qParty)
+
+	// Transfer leader 101 -> 102, then 102 leaves -> automatic handoff to 101!
+	let xfer = MustCmd(t, r1, 101, 4, protocol.CMD_PARTY_TRANSFER_LEADER, protocol.EncodePartyTransferLeader(102))
+	t.Assert(xfer.Contains("\"leaderId\":102"), "transfer leader failed: " + xfer)
+
+	let afterLeave = MustCmd(t, r1, 102, 3, protocol.CMD_PARTY_LEAVE, protocol.EncodePartyLeave())
+	t.Assert(afterLeave.Contains("\"leaderId\":101") && !afterLeave.Contains("P2"), "leader handoff on leave failed: " + afterLeave)
+
+	// Verify PUSH_PARTY_UPDATE pushes were delivered.
+	let partyPushCount = box 0
+	pushesMu.With((arr) => {
+		for p in *arr {
+			if p.frame.kind == protocol.PUSH_PARTY_UPDATE {
+				*partyPushCount += 1
+			}
+		}
+	})
+	t.Assert(*partyPushCount >= 8, "expected party update pushes to members")
+}
+
+@Test
+fun TestMmoM2CrossRealmMatchmakerPveAndPvp(t: ^testing.Test) {
+	let memStore = memory.MemoryStore.New()
+	let memCoord = memory.MemoryCoordinator.New()
+	let store = memStore.Store()
+	let coord = memCoord.Coordinator()
+	defer {
+		store.Close()
+		coord.Close()
+	}
+
+	let hub = ChatHub.New()
+	let formedMu = box Mutex[List[MatchFormed]].New([])
+	let mm = Matchmaker.New((mf) => { formedMu.With((arr) => { arr.Push(mf) }) })
+
+	let r1 = match StartTestRealmWithMm(1, store, coord, hub, mm) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("start r1: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		r1.sched.Drain("test-done")
+	}
+
+	let r2 = match StartTestRealmWithMm(2, store, coord, hub, mm) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("start r2: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		r2.sched.Drain("test-done")
+	}
+
+	// Create 4 players on Realm 1 (101..104) and 4 players on Realm 2 (201..204).
+	_ = MustCmd(t, r1, 101, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("R1A", "warrior"))
+	_ = MustCmd(t, r1, 102, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("R1B", "mage"))
+	_ = MustCmd(t, r1, 103, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("R1C", "ranger"))
+	_ = MustCmd(t, r1, 104, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("R1D", "assassin"))
+	_ = MustCmd(t, r2, 201, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("R2A", "warrior"))
+	_ = MustCmd(t, r2, 202, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("R2B", "mage"))
+	_ = MustCmd(t, r2, 203, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("R2C", "ranger"))
+	_ = MustCmd(t, r2, 204, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("R2D", "assassin"))
+
+	// 1. Cross-realm PVE: 2-player party on Realm 1 + 1 solo player on Realm 2 -> 3-player PVE match!
+	_ = MustCmd(t, r1, 101, 2, protocol.CMD_PARTY_CREATE, protocol.EncodePartyCreate())
+	_ = MustCmd(t, r1, 102, 2, protocol.CMD_PARTY_JOIN, protocol.EncodePartyJoin(1))
+	let pve1 = MustCmd(t, r1, 101, 3, protocol.CMD_MATCH_PVE_ENQUEUE, protocol.EncodeMatchPveEnqueue(3))
+	t.Assert(pve1.Contains("\"matched\":false"), "2-player party waiting for 3rd should be queued")
+	let st101 = MustQuery(t, r1, 101, protocol.QRY_GET_MATCH_STATUS, "{}")
+	t.Assert(st101.Contains("\"queued\":true") && st101.Contains("\"mode\":\"pve\""), "match status mismatch: " + st101)
+
+	let pve2 = MustCmd(t, r2, 201, 2, protocol.CMD_MATCH_PVE_ENQUEUE, protocol.EncodeMatchPveEnqueue(3))
+	t.Assert(pve2.Contains("\"matched\":true") && pve2.Contains("\"playerCount\":3"), "3rd cross-realm player should form PVE match: " + pve2)
+
+	// Cancel test on PVE queue.
+	_ = MustCmd(t, r1, 103, 2, protocol.CMD_MATCH_PVE_ENQUEUE, protocol.EncodeMatchPveEnqueue(3))
+	let canc = MustCmd(t, r1, 103, 3, protocol.CMD_MATCH_PVE_CANCEL, "{}")
+	t.Assert(canc.Contains("\"cancelled\":true"), "pve cancel should succeed")
+
+	// 2. Cross-realm PVP 1v1 (2 players), 2v2 (4 players), 3v3 (6 players).
+	_ = MustCmd(t, r1, 101, 4, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("1v1"))
+	let pvp1v1 = MustCmd(t, r2, 201, 3, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("1v1"))
+	t.Assert(pvp1v1.Contains("\"matched\":true") && pvp1v1.Contains("\"mode\":\"1v1\""), "1v1 should form")
+
+	_ = MustCmd(t, r1, 101, 5, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("2v2"))
+	_ = MustCmd(t, r1, 102, 3, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("2v2"))
+	_ = MustCmd(t, r2, 201, 4, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("2v2"))
+	let pvp2v2 = MustCmd(t, r2, 202, 2, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("2v2"))
+	t.Assert(pvp2v2.Contains("\"matched\":true") && pvp2v2.Contains("\"mode\":\"2v2\""), "2v2 should form")
+
+	_ = MustCmd(t, r1, 101, 6, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("3v3"))
+	_ = MustCmd(t, r1, 102, 4, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("3v3"))
+	_ = MustCmd(t, r1, 103, 4, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("3v3"))
+	_ = MustCmd(t, r2, 201, 5, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("3v3"))
+	_ = MustCmd(t, r2, 202, 3, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("3v3"))
+	let pvp3v3 = MustCmd(t, r2, 203, 2, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue("3v3"))
+	t.Assert(pvp3v3.Contains("\"matched\":true") && pvp3v3.Contains("\"mode\":\"3v3\""), "3v3 should form")
+
+	// Verify 4 formed matches via callback (pve, 1v1, 2v2, 3v3) with balanced teams.
+	let okFormed = box false
+	formedMu.With((arr) => {
+		let xs = *arr
+		if xs.Len() == 4 && xs[0].mode == "pve" && xs[1].teamA.Len() == 1 && xs[1].teamB.Len() == 1 && xs[2].teamA.Len() == 2 && xs[2].teamB.Len() == 2 && xs[3].teamA.Len() == 3 && xs[3].teamB.Len() == 3 {
+			*okFormed = true
+		}
+	})
+	t.Assert(*okFormed, "expected 4 balanced cross-realm matches via onMatchFormed callback")
+}
+
+@Test
+fun TestMmoM2SettlementPlayerEvents(t: ^testing.Test) {
+	let memStore = memory.MemoryStore.New()
+	let memCoord = memory.MemoryCoordinator.New()
+	let store = memStore.Store()
+	let coord = memCoord.Coordinator()
+	defer {
+		store.Close()
+		coord.Close()
+	}
+
+	let hub = ChatHub.New()
+	let r1 = match StartTestRealm(1, store, coord, hub) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("start r1: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		r1.sched.Drain("test-done")
+	}
+
+	_ = MustCmd(t, r1, 101, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Hero", "warrior"))
+	_ = MustCmd(t, r1, 101, 2, protocol.CMD_QUEST_ACCEPT, protocol.EncodeQuestAccept(1))
+
+	// 1. Open-world monster kill event -> exp, gold, drop item (+10 power), auto-advances quest 1!
+	let killPayload = protocol.EncodeWorldMonsterKillEvent(9001, 110, 50, 5001, 1)
+	match r1.sched.SubmitEvent(101, 800001, protocol.EVT_WORLD_MONSTER_KILL, killPayload) {
+		.Ok(rec) => t.Assert(rec.ok, "evt_world_monster_kill failed")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Duplicate replay with same requestId must be idempotent (no double rewards!).
+	match r1.sched.SubmitEvent(101, 800001, protocol.EVT_WORLD_MONSTER_KILL, killPayload) {
+		.Ok(rec) => t.Assert(rec.ok, "idempotent replay failed")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 2. PVE boss clear event -> exp, gold, relic (+50 power), advances quest 1 again!
+	match r1.sched.SubmitEvent(101, 800002, protocol.EVT_PVE_BOSS_CLEAR, protocol.EncodePveBossClearEvent(301, 7001, 200, 300, 6001, 1)) {
+		.Ok(rec) => t.Assert(rec.ok, "evt_pve_boss_clear failed")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 3. PVP match result event -> arenaRating (+25 -> 1025) & gold (+100).
+	match r1.sched.SubmitEvent(101, 800003, protocol.EVT_PVP_MATCH_RESULT, protocol.EncodePvpMatchResultEvent("1v1", true, 25, 100)) {
+		.Ok(rec) => t.Assert(rec.ok, "evt_pvp_match_result failed")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let prof = MustQuery(t, r1, 101, protocol.QRY_GET_PROFILE, "{}")
+	// Gold: 100 + 50 + 300 + 100 = 550; Exp: 110 + 200 = 310 -> lv1(100) + lv2(200) -> lv3, exp 10; Power: 100 + 2*50 + 10 + 50 = 260; Rating: 1025.
+	t.Assert(prof.Contains("\"gold\":550") && prof.Contains("\"level\":3") && prof.Contains("\"power\":260") && prof.Contains("\"arenaRating\":1025"), "settlement profile mismatch: " + prof)
+
+	let quests = MustQuery(t, r1, 101, protocol.QRY_GET_QUESTS, "{}")
+	t.Assert(quests.Contains("\"progress\":2"), "active quest should auto-advance by 2 from monster+boss kills: " + quests)
+}

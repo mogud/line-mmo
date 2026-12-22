@@ -1,0 +1,19 @@
+//! Root entry module for `line_mmo`.
+
+import line_mmo.domain
+import line_mmo.logic
+import line_mmo.protocol
+
+pub const VERSION: String = "0.1.0"
+
+pub fun DefaultRealms() -> List[domain.RealmInfo] {
+	domain.DefaultRealms()
+}
+
+pub fun ProtocolVersion() -> String {
+	protocol.PROTOCOL_VERSION
+}
+
+pub fun NewChatHub() -> logic.ChatHub {
+	logic.ChatHub.New()
+}

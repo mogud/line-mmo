@@ -1,0 +1,290 @@
+//! MMO M1 JSON protocol definitions and codecs for commands, queries, and server pushes.
+
+import line.core
+import std.json
+
+pub const PROTOCOL_VERSION: String = "mmo-m1-v1"
+
+// --- Out-of-Game Commands ---
+pub const CMD_SELECT_REALM: String = "select_realm"
+pub const CMD_CREATE_CHARACTER: String = "create_character"
+pub const CMD_SELECT_CHARACTER: String = "select_character"
+pub const CMD_SET_ZONE: String = "set_zone"
+
+pub const CMD_GM_GRANT_ITEM: String = "gm_grant_item"
+pub const CMD_GM_SEND_PERSONAL_MAIL: String = "gm_send_personal_mail"
+pub const CMD_GM_SEND_REALM_MAIL: String = "gm_send_realm_mail"
+pub const CMD_GM_SEND_GLOBAL_MAIL: String = "gm_send_global_mail"
+pub const CMD_GM_COMPLETE_QUEST: String = "gm_complete_quest"
+pub const CMD_GM_LEVEL_UP: String = "gm_level_up"
+
+pub const CMD_BAG_USE_ITEM: String = "bag_use_item"
+pub const CMD_BAG_REMOVE_ITEM: String = "bag_remove_item"
+
+pub const CMD_QUEST_ACCEPT: String = "quest_accept"
+pub const CMD_QUEST_PROGRESS: String = "quest_progress"
+pub const CMD_QUEST_TURN_IN: String = "quest_turn_in"
+
+pub const CMD_MAIL_SYNC: String = "mail_sync"
+pub const CMD_MAIL_CLAIM: String = "mail_claim"
+
+pub const CMD_CHAT_PRIVATE: String = "chat_private"
+pub const CMD_CHAT_ZONE: String = "chat_zone"
+pub const CMD_CHAT_WORLD: String = "chat_world"
+
+// --- M2 Party & Matchmaking Commands ---
+pub const CMD_PARTY_CREATE: String = "party_create"
+pub const CMD_PARTY_INVITE: String = "party_invite"
+pub const CMD_PARTY_JOIN: String = "party_join"
+pub const CMD_PARTY_LEAVE: String = "party_leave"
+pub const CMD_PARTY_TRANSFER_LEADER: String = "party_transfer_leader"
+
+pub const CMD_MATCH_PVE_ENQUEUE: String = "match_pve_enqueue"
+pub const CMD_MATCH_PVE_CANCEL: String = "match_pve_cancel"
+pub const CMD_MATCH_PVP_ENQUEUE: String = "match_pvp_enqueue"
+pub const CMD_MATCH_PVP_CANCEL: String = "match_pvp_cancel"
+
+// --- M2 Settlement PlayerEvents ---
+pub const EVT_WORLD_MONSTER_KILL: String = "evt_world_monster_kill"
+pub const EVT_PVE_BOSS_CLEAR: String = "evt_pve_boss_clear"
+pub const EVT_PVP_MATCH_RESULT: String = "evt_pvp_match_result"
+
+// --- Read-Only Queries (bypass Scheduler) ---
+pub const QRY_GET_REALMS: String = "get_realms"
+pub const QRY_GET_PROFILE: String = "get_profile"
+pub const QRY_GET_BAG: String = "get_bag"
+pub const QRY_GET_QUESTS: String = "get_quests"
+pub const QRY_GET_MAILS: String = "get_mails"
+pub const QRY_GET_REALM_LEADERBOARD: String = "get_realm_leaderboard"
+pub const QRY_GET_GLOBAL_LEADERBOARD: String = "get_global_leaderboard"
+pub const QRY_GET_PARTY: String = "get_party"
+pub const QRY_GET_MATCH_STATUS: String = "get_match_status"
+
+// --- Server Push Frame Kinds ---
+pub const PUSH_CHAT_PRIVATE: String = "push.chat.private"
+pub const PUSH_CHAT_ZONE: String = "push.chat.zone"
+pub const PUSH_CHAT_WORLD: String = "push.chat.world"
+pub const PUSH_PARTY_UPDATE: String = "push.party.update"
+pub const PUSH_MATCH_FOUND: String = "push.match.found"
+
+// --- Strict JSON Helpers ---
+
+pub fun ParseObject(raw: String) -> json.JsonValue ! core.Error {
+	if raw.Len() == 0 {
+		return .Err(core.Error.Invalid("json-empty", "expected JSON object"))
+	}
+	let v = *json.JsonValue.Parse(raw)
+	match v {
+		.Obj(_) => .Ok(v)
+		_ => .Err(core.Error.Invalid("json-object", "expected JSON object"))
+	}
+}
+
+pub fun ReqInt(obj: json.JsonValue, key: String) -> I64 ! core.Error {
+	match *obj.Get(key) {
+		.Int(n) => .Ok(n)
+		_ => .Err(core.Error.Invalid("json-field", "missing or invalid int field: " + key))
+	}
+}
+
+pub fun OptInt(obj: json.JsonValue, key: String, fallback: I64) -> I64 {
+	match *obj.Get(key) {
+		.Int(n) => n
+		_ => fallback
+	}
+}
+
+pub fun ReqStr(obj: json.JsonValue, key: String) -> String ! core.Error {
+	match *obj.Get(key) {
+		.Str(s) => .Ok(s)
+		_ => .Err(core.Error.Invalid("json-field", "missing or invalid string field: " + key))
+	}
+}
+
+pub fun OptStr(obj: json.JsonValue, key: String, fallback: String) -> String {
+	match *obj.Get(key) {
+		.Str(s) => s
+		_ => fallback
+	}
+}
+
+pub fun ReqBool(obj: json.JsonValue, key: String) -> Bool ! core.Error {
+	match *obj.Get(key) {
+		.Bool(b) => .Ok(b)
+		_ => .Err(core.Error.Invalid("json-field", "missing or invalid bool field: " + key))
+	}
+}
+
+pub fun ReqIntList(obj: json.JsonValue, key: String) -> List[I64] ! core.Error {
+	match *obj.Get(key) {
+		.Arr(items) => {
+			let out: List[I64] = []
+			for item in items {
+				match *item {
+					.Int(n) => out.Push(n)
+					_ => return .Err(core.Error.Invalid("json-field", "non-int element in array: " + key))
+				}
+			}
+			.Ok(out)
+		}
+		_ => .Err(core.Error.Invalid("json-field", "missing or invalid int array: " + key))
+	}
+}
+
+pub fun IntListJson(items: List[I64]) -> ^json.JsonValue {
+	let arr: List[^json.JsonValue] = []
+	for v in items {
+		arr.Push(box json.JsonValue.Int(v))
+	}
+	box json.JsonValue.Arr(arr)
+}
+
+pub fun JInt(k: String, v: I64) -> json.JsonEntry {
+	json.JsonEntry{ key: k; val: box json.JsonValue.Int(v) }
+}
+
+pub fun JStr(k: String, v: String) -> json.JsonEntry {
+	json.JsonEntry{ key: k; val: box json.JsonValue.Str(v) }
+}
+
+pub fun JBool(k: String, v: Bool) -> json.JsonEntry {
+	json.JsonEntry{ key: k; val: box json.JsonValue.Bool(v) }
+}
+
+pub fun JVal(k: String, v: ^json.JsonValue) -> json.JsonEntry {
+	json.JsonEntry{ key: k; val: v }
+}
+
+// --- Request Payload Encoders ---
+
+pub fun EncodeSelectRealm(realmId: I64) -> String {
+	json.JsonValue.Obj([JInt("realmId", realmId)]).Stringify()
+}
+
+pub fun EncodeCreateCharacter(name: String, job: String) -> String {
+	json.JsonValue.Obj([JStr("name", name), JStr("job", job)]).Stringify()
+}
+
+pub fun EncodeSelectCharacter() -> String {
+	"{}"
+}
+
+pub fun EncodeSetZone(zoneId: I64) -> String {
+	json.JsonValue.Obj([JInt("zoneId", zoneId)]).Stringify()
+}
+
+pub fun EncodeGmGrantItem(targetPlayerId: I64, itemId: I64, itemName: String, count: I64, powerBonus: I64) -> String {
+	json.JsonValue.Obj([JInt("targetPlayerId", targetPlayerId), JInt("itemId", itemId), JStr("itemName", itemName), JInt("count", count), JInt("powerBonus", powerBonus)]).Stringify()
+}
+
+pub fun EncodeGmSendPersonalMail(targetPlayerId: I64, title: String, content: String, gold: I64, itemId: I64, itemName: String, itemCount: I64, itemPowerBonus: I64) -> String {
+	json.JsonValue.Obj([JInt("targetPlayerId", targetPlayerId), JStr("title", title), JStr("content", content), JInt("gold", gold), JInt("itemId", itemId), JStr("itemName", itemName), JInt("itemCount", itemCount), JInt("itemPowerBonus", itemPowerBonus)]).Stringify()
+}
+
+pub fun EncodeGmSendBroadcastMail(title: String, content: String, gold: I64, itemId: I64, itemName: String, itemCount: I64, itemPowerBonus: I64) -> String {
+	json.JsonValue.Obj([JStr("title", title), JStr("content", content), JInt("gold", gold), JInt("itemId", itemId), JStr("itemName", itemName), JInt("itemCount", itemCount), JInt("itemPowerBonus", itemPowerBonus)]).Stringify()
+}
+
+pub fun EncodeGmCompleteQuest(targetPlayerId: I64, questId: I64) -> String {
+	json.JsonValue.Obj([JInt("targetPlayerId", targetPlayerId), JInt("questId", questId)]).Stringify()
+}
+
+pub fun EncodeGmLevelUp(targetPlayerId: I64, levels: I64) -> String {
+	json.JsonValue.Obj([JInt("targetPlayerId", targetPlayerId), JInt("levels", levels)]).Stringify()
+}
+
+pub fun EncodeBagUseItem(itemId: I64, count: I64) -> String {
+	json.JsonValue.Obj([JInt("itemId", itemId), JInt("count", count)]).Stringify()
+}
+
+pub fun EncodeBagRemoveItem(itemId: I64, count: I64) -> String {
+	json.JsonValue.Obj([JInt("itemId", itemId), JInt("count", count)]).Stringify()
+}
+
+pub fun EncodeQuestAccept(questId: I64) -> String {
+	json.JsonValue.Obj([JInt("questId", questId)]).Stringify()
+}
+
+pub fun EncodeQuestProgress(questId: I64, delta: I64) -> String {
+	json.JsonValue.Obj([JInt("questId", questId), JInt("delta", delta)]).Stringify()
+}
+
+pub fun EncodeQuestTurnIn(questId: I64) -> String {
+	json.JsonValue.Obj([JInt("questId", questId)]).Stringify()
+}
+
+pub fun EncodeMailSync() -> String {
+	"{}"
+}
+
+pub fun EncodeMailClaim(mailId: I64) -> String {
+	json.JsonValue.Obj([JInt("mailId", mailId)]).Stringify()
+}
+
+pub fun EncodeChatPrivate(targetPlayerId: I64, message: String) -> String {
+	json.JsonValue.Obj([JInt("targetPlayerId", targetPlayerId), JStr("message", message)]).Stringify()
+}
+
+pub fun EncodeChatZone(message: String) -> String {
+	json.JsonValue.Obj([JStr("message", message)]).Stringify()
+}
+
+pub fun EncodeChatWorld(message: String) -> String {
+	json.JsonValue.Obj([JStr("message", message)]).Stringify()
+}
+
+pub fun EncodeLeaderboardQuery(sortBy: String, limit: I64) -> String {
+	json.JsonValue.Obj([JStr("sortBy", sortBy), JInt("limit", limit)]).Stringify()
+}
+
+// --- Server Push Frame Encoder ---
+
+pub fun EncodeChatPushPayload(channel: String, realmId: I64, zoneId: I64, fromPlayerId: I64, fromName: String, toPlayerId: I64, message: String) -> String {
+	json.JsonValue.Obj([JStr("channel", channel), JInt("realmId", realmId), JInt("zoneId", zoneId), JInt("fromPlayerId", fromPlayerId), JStr("fromName", fromName), JInt("toPlayerId", toPlayerId), JStr("message", message)]).Stringify()
+}
+
+// --- M2 Party, Matchmaker & Settlement Event Encoders ---
+
+pub fun EncodePartyCreate() -> String {
+	"{}"
+}
+
+pub fun EncodePartyInvite(targetPlayerId: I64) -> String {
+	json.JsonValue.Obj([JInt("targetPlayerId", targetPlayerId)]).Stringify()
+}
+
+pub fun EncodePartyJoin(partyId: I64) -> String {
+	json.JsonValue.Obj([JInt("partyId", partyId)]).Stringify()
+}
+
+pub fun EncodePartyLeave() -> String {
+	"{}"
+}
+
+pub fun EncodePartyTransferLeader(newLeaderId: I64) -> String {
+	json.JsonValue.Obj([JInt("newLeaderId", newLeaderId)]).Stringify()
+}
+
+pub fun EncodeMatchPveEnqueue(minPlayers: I64) -> String {
+	json.JsonValue.Obj([JInt("minPlayers", minPlayers)]).Stringify()
+}
+
+pub fun EncodeMatchPvpEnqueue(mode: String) -> String {
+	json.JsonValue.Obj([JStr("mode", mode)]).Stringify()
+}
+
+pub fun EncodeMatchFoundPush(matchId: I64, mode: String, roomId: I64, hostAddr: String, gatewayAddr: String, token: String, team: I64) -> String {
+	json.JsonValue.Obj([JInt("matchId", matchId), JStr("mode", mode), JInt("roomId", roomId), JStr("hostAddr", hostAddr), JStr("gatewayAddr", gatewayAddr), JStr("token", token), JInt("team", team)]).Stringify()
+}
+
+pub fun EncodeWorldMonsterKillEvent(monsterId: I64, exp: I64, gold: I64, dropItemId: I64, dropQty: I64) -> String {
+	json.JsonValue.Obj([JInt("monsterId", monsterId), JInt("exp", exp), JInt("gold", gold), JInt("dropItemId", dropItemId), JInt("dropQty", dropQty)]).Stringify()
+}
+
+pub fun EncodePveBossClearEvent(dungeonId: I64, bossId: I64, exp: I64, gold: I64, rewardItemId: I64, rewardQty: I64) -> String {
+	json.JsonValue.Obj([JInt("dungeonId", dungeonId), JInt("bossId", bossId), JInt("exp", exp), JInt("gold", gold), JInt("rewardItemId", rewardItemId), JInt("rewardQty", rewardQty)]).Stringify()
+}
+
+pub fun EncodePvpMatchResultEvent(mode: String, won: Bool, ratingDelta: I64, gold: I64) -> String {
+	json.JsonValue.Obj([JStr("mode", mode), JBool("won", won), JInt("ratingDelta", ratingDelta), JInt("gold", gold)]).Stringify()
+}

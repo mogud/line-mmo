@@ -1,0 +1,1158 @@
+//! 204-bot concurrent mixed-activity MMOARPG stress driver (`RunBotSwarm`).
+//!
+//! Runs all 204 real dual-channel TCP bots simultaneously across 2 logical realms
+//! (`realm 1`: 102 bots, `realm 2`: 102 bots) exercising:
+//! - Stage 1: Concurrent login, realm query/select, character create/select,
+//!   3-tier mail (global + realm) zero-write-amplification lazy sync/claim,
+//!   quest accept, GM item grant, and bag item use.
+//! - Stage 2: Concurrent mixed cohorts:
+//!   - Cohort A (96 bots): 4-zone seamless Open World, 4-way corner ghost
+//!     mirroring, cardinal & diagonal unbroken-TCP cross-host handoffs, monster
+//!     combat, and 3-tier Server Push chat.
+//!   - Cohort B (48 bots = 16 cross-realm 3-player PVE Boss Dungeons): Party
+//!     formation, cross-realm matchmaking, `PUSH_MATCH_FOUND`, boss combat.
+//!   - Cohort C (60 bots = 6x 1v1 + 6x 2v2 + 4x 3v3 cross-realm PVP Arenas):
+//!     Cross-realm matchmaking, `PUSH_MATCH_FOUND`, real-time arena combat.
+//! - Stage 3: Per-realm & cross-realm leaderboard queries + clean disconnect
+//!   exercising `Scheduler.SetOnDisconnect`.
+
+import core.atomic
+import line.core
+import line_mmo.protocol
+import line_mmo.server
+import line_mmo.world
+import std.strings
+import std.sync
+import std.time
+
+pub struct SwarmConfig {
+	pub connectConcurrency: I64
+	pub openWorldCombatRounds: I64
+	pub matchTimeoutMs: I64
+	pub sceneTimeoutMs: I64
+}
+
+def SwarmConfig {
+	pub fun Default() -> SwarmConfig {
+		SwarmConfig{
+			connectConcurrency: 32
+			openWorldCombatRounds: 3
+			matchTimeoutMs: 25000
+			sceneTimeoutMs: 30000
+		}
+	}
+}
+
+pub fun FormatUs(us: I64) -> String {
+	let whole = us / 1000
+	let tenths = us % 1000 / 100
+	whole.ToString() + "." + tenths.ToString() + "ms"
+}
+
+pub struct SwarmReport {
+	pub botCount: I64
+	pub elapsedMs: I64
+	pub totalLogicCmds: I64
+	pub totalActions: I64
+	pub totalQueries: I64
+	pub totalPushesReceived: I64
+	pub totalSceneInputs: I64
+	pub totalErrors: I64
+	pub handoffsCompleted: I64
+	pub openWorldKills: I64
+	pub pveDungeonsCleared: I64
+	pub pvp1v1Finished: I64
+	pub pvp2v2Finished: I64
+	pub pvp3v3Finished: I64
+	pub cmdP50Us: I64
+	pub cmdP95Us: I64
+	pub cmdP99Us: I64
+	pub cmdMaxUs: I64
+	pub actP50Us: I64
+	pub actP95Us: I64
+	pub actP99Us: I64
+	pub qryP50Us: I64
+	pub qryP95Us: I64
+	pub qryP99Us: I64
+	pub throughputOpsPerSec: I64
+	pub firstErrors: List[String]
+}
+
+def SwarmReport {
+	pub fun FormatSummary(self) -> String {
+		let sb = StringBuilder.New()
+		sb.Append("=== M3.5 204-Bot Mixed-Activity Swarm Report ===\n")
+		sb.Append("Bots: " + self.botCount.ToString() + " | Elapsed: " + self.elapsedMs.ToString() + " ms | Throughput: " + self.throughputOpsPerSec.ToString() + " ops/s\n")
+		sb.Append("Logic Cmds: " + self.totalLogicCmds.ToString() + " (P50=" + FormatUs(self.cmdP50Us) + " P95=" + FormatUs(self.cmdP95Us) + " P99=" + FormatUs(self.cmdP99Us) + " Max=" + FormatUs(self.cmdMaxUs) + ")\n")
+		sb.Append("Actions:    " + self.totalActions.ToString() + " (P50=" + FormatUs(self.actP50Us) + " P95=" + FormatUs(self.actP95Us) + " P99=" + FormatUs(self.actP99Us) + ")\n")
+		sb.Append("Queries:    " + self.totalQueries.ToString() + " (P50=" + FormatUs(self.qryP50Us) + " P95=" + FormatUs(self.qryP95Us) + " P99=" + FormatUs(self.qryP99Us) + ")\n")
+		sb.Append("Pushes Rx:  " + self.totalPushesReceived.ToString() + " | Scene Inputs: " + self.totalSceneInputs.ToString() + " | Errors: " + self.totalErrors.ToString() + "\n")
+		sb.Append("Handoffs:   " + self.handoffsCompleted.ToString() + " | OpenWorld Combat Bots: " + self.openWorldKills.ToString() + "\n")
+		sb.Append("PVE Cleared: " + self.pveDungeonsCleared.ToString() + " | PVP 1v1: " + self.pvp1v1Finished.ToString() + " | PVP 2v2: " + self.pvp2v2Finished.ToString() + " | PVP 3v3: " + self.pvp3v3Finished.ToString() + "\n")
+		if self.firstErrors.Len() > 0 {
+			sb.Append("Sample Errors:\n")
+			for err in self.firstErrors {
+				sb.Append("  - " + err + "\n")
+			}
+		}
+		sb.Build()
+	}
+}
+
+struct MetricsState {
+	cmdLatUs: List[I64]
+	actLatUs: List[I64]
+	qryLatUs: List[I64]
+	pveRooms: Set[I64]
+	pvp1v1Rooms: Set[I64]
+	pvp2v2Rooms: Set[I64]
+	pvp3v3Rooms: Set[I64]
+	roomBinds: Map[I64, I64]
+	sampleErrors: List[String]
+}
+
+struct Metrics {
+	mu: ^Mutex[MetricsState]
+	totalCmds: ^atomic.I64
+	totalActs: ^atomic.I64
+	totalQrys: ^atomic.I64
+	totalSceneInputs: ^atomic.I64
+	totalErrors: ^atomic.I64
+	handoffs: ^atomic.I64
+	owCombat: ^atomic.I64
+}
+
+def Metrics {
+	fun New() -> Metrics {
+		Metrics{
+			mu: box Mutex[MetricsState].New(MetricsState{
+				cmdLatUs: []
+				actLatUs: []
+				qryLatUs: []
+				pveRooms: Set.New()
+				pvp1v1Rooms: Set.New()
+				pvp2v2Rooms: Set.New()
+				pvp3v3Rooms: Set.New()
+				roomBinds: [:]
+				sampleErrors: []
+			})
+			totalCmds: box atomic.I64.New(0)
+			totalActs: box atomic.I64.New(0)
+			totalQrys: box atomic.I64.New(0)
+			totalSceneInputs: box atomic.I64.New(0)
+			totalErrors: box atomic.I64.New(0)
+			handoffs: box atomic.I64.New(0)
+			owCombat: box atomic.I64.New(0)
+		}
+	}
+
+	fun RecordCmd(self, latUs: I64) {
+		_ = (*self.totalCmds).FetchAdd(1)
+		self.mu.With((st) => { st.cmdLatUs.Push(latUs) })
+	}
+
+	fun RecordAct(self, latUs: I64) {
+		_ = (*self.totalActs).FetchAdd(1)
+		self.mu.With((st) => { st.actLatUs.Push(latUs) })
+	}
+
+	fun RecordQry(self, latUs: I64) {
+		_ = (*self.totalQrys).FetchAdd(1)
+		self.mu.With((st) => { st.qryLatUs.Push(latUs) })
+	}
+
+	fun RecordErr(self, msg: String) {
+		_ = (*self.totalErrors).FetchAdd(1)
+		self.mu.With((st) => {
+			if st.sampleErrors.Len() < 12 {
+				st.sampleErrors.Push(msg)
+			}
+		})
+	}
+
+	fun RecordPveSealed(self, roomId: I64) {
+		self.mu.With((st) => { st.pveRooms.Add(roomId) })
+	}
+
+	fun RecordPvpSealed(self, mode: String, roomId: I64) {
+		self.mu.With((st) => {
+			if mode == "1v1" {
+				st.pvp1v1Rooms.Add(roomId)
+			} else if mode == "2v2" {
+				st.pvp2v2Rooms.Add(roomId)
+			} else if mode == "3v3" {
+				st.pvp3v3Rooms.Add(roomId)
+			}
+		})
+	}
+
+	fun MarkRoomBoundAndWait(self, roomId: I64, expected: I64, timeoutMs: I64) {
+		self.mu.With((st) => {
+			let cur = st.roomBinds.Get(roomId) ?? 0
+			st.roomBinds.Set(roomId, cur + 1)
+		})
+		var waited: I64 = 0
+		for waited < timeoutMs {
+			let cnt = box 0
+			self.mu.With((st) => {
+				*cnt = st.roomBinds.Get(roomId) ?? 0
+			})
+			if *cnt >= expected { return }
+			time.SleepMillis(15)
+			waited += 15
+		}
+	}
+}
+
+fun SortI64(src: List[I64]) -> List[I64] {
+	let arr: List[I64] = []
+	for v in src {
+		arr.Push(v)
+	}
+	// Shell sort (O(N log^2 N), fast and non-recursive for ~5000 samples).
+	let n = arr.Len()
+	var gap = n / 2
+	for gap > 0 {
+		var i = gap
+		for i < n {
+			let temp = arr[i]
+			var j = i
+			for j >= gap && arr[j - gap] > temp {
+				arr[j] = arr[j - gap]
+				j -= gap
+			}
+			arr[j] = temp
+			i += 1
+		}
+		gap = gap / 2
+	}
+	arr
+}
+
+fun Percentile(sorted: List[I64], pct: I64) -> I64 {
+	let n = sorted.Len()
+	if n == 0 { return 0 }
+	var idx = (n - 1) * pct / 100
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= n {
+		idx = n - 1
+	}
+	sorted[idx]
+}
+
+fun BotCmd(bot: HeadlessBotClient, m: Metrics, cmd: String, payload: String) -> ?String {
+	match bot.SendCmd(cmd, payload) {
+		.Ok(out) => {
+			m.RecordCmd(out.latencyUs)
+			if out.frame.kind != "ok" {
+				m.RecordErr("bot " + bot.playerId.ToString() + " cmd " + cmd + " rejected: " + out.frame.body)
+				return .None
+			}
+			.Some(out.frame.body)
+		}
+		.Err(e) => {
+			m.RecordErr("bot " + bot.playerId.ToString() + " cmd " + cmd + " err: " + e.ToString())
+			.None
+		}
+	}
+}
+
+fun BotAct(bot: HeadlessBotClient, m: Metrics, act: String, payload: String) -> ?String {
+	match bot.SendAction(act, payload) {
+		.Ok(out) => {
+			m.RecordAct(out.latencyUs)
+			if out.frame.kind != "ok" {
+				m.RecordErr("bot " + bot.playerId.ToString() + " act " + act + " rejected: " + out.frame.body)
+				return .None
+			}
+			.Some(out.frame.body)
+		}
+		.Err(e) => {
+			m.RecordErr("bot " + bot.playerId.ToString() + " act " + act + " err: " + e.ToString())
+			.None
+		}
+	}
+}
+
+fun BotQry(bot: HeadlessBotClient, m: Metrics, qry: String, payload: String) -> ?String {
+	match bot.SendQuery(qry, payload) {
+		.Ok(out) => {
+			m.RecordQry(out.latencyUs)
+			if out.frame.kind != "ok" {
+				m.RecordErr("bot " + bot.playerId.ToString() + " qry " + qry + " rejected: " + out.frame.body)
+				return .None
+			}
+			.Some(out.frame.body)
+		}
+		.Err(e) => {
+			m.RecordErr("bot " + bot.playerId.ToString() + " qry " + qry + " err: " + e.ToString())
+			.None
+		}
+	}
+}
+
+fun BotSceneIn(bot: HeadlessBotClient, m: Metrics, body: String) -> Bool {
+	match bot.SendSceneInput(body) {
+		.Ok(_) => {
+			_ = (*m.totalSceneInputs).FetchAdd(1)
+			true
+		}
+		.Err(_) => false
+	}
+}
+
+fun ParsePartyId(reply: String) -> I64 {
+	match protocol.ParseObject(reply) {
+		.Ok(obj) => protocol.OptInt(obj, "partyId", 0)
+		.Err(_) => 0
+	}
+}
+
+struct MatchFoundInfo {
+	roomId: I64
+	hostAddr: String
+	token: String
+	team: I64
+}
+
+fun ParseMatchFound(body: String) -> ?MatchFoundInfo {
+	let obj = match protocol.ParseObject(body) {
+		.Ok(o) => o
+		.Err(_) => return .None
+	}
+	let roomId = protocol.OptInt(obj, "roomId", 0)
+	let hostAddr = protocol.OptStr(obj, "hostAddr", "")
+	let token = protocol.OptStr(obj, "token", "")
+	let team = protocol.OptInt(obj, "team", 0)
+	if roomId <= 0 || hostAddr.Len() == 0 || token.Len() == 0 { return .None }
+	.Some(MatchFoundInfo{
+		roomId: roomId
+		hostAddr: hostAddr
+		token: token
+		team: team
+	})
+}
+
+fun ConnectSceneGated(dialSem: Channel[I64], bot: HeadlessBotClient, sceneGwPort: I64, roomId: I64, hostAddr: String, token: String) -> Unit ! core.Error {
+	_ = <-dialSem
+	let res = bot.ConnectScene(sceneGwPort, roomId, hostAddr, token)
+	_ = dialSem.TrySend(1)
+	res
+}
+
+fun RunOpenWorldBot(cluster: server.MmoCluster, dialSem: Channel[I64], bot: HeadlessBotClient, peerId: I64, idx: I64, cfg: SwarmConfig, m: Metrics) {
+	// Spread 96 bots across 4-zone boundaries:
+	// - lane 0 (idx % 4 == 0): 4-way corner NW (960, 960) -> diagonal handoff to SE (1030, 1030)
+	// - lane 1 (idx % 4 == 1): NE (1040, y) -> cardinal handoff to NW (960, y)
+	// - lane 2 (idx % 4 == 2): NW (960, y) -> cardinal handoff to NE (1040, y)
+	// - lane 3 (idx % 4 == 3): SW (960, 1000+y) -> cardinal handoff to SE (1040, 1000+y)
+	let lane = idx % 4
+	let yBand: I64 = 150 + idx / 4 * 65
+	var startX: I64 = 960
+	var startY: I64 = 960
+	var midX: I64 = 985
+	var midY: I64 = 985
+	var endX: I64 = 1030
+	var endY: I64 = 1030
+	var targetRoom: I64 = world.ZONE_SE_ROOM_ID
+	var targetMonster: I64 = 5004
+
+	if lane == 1 {
+		startX = 1040
+		startY = yBand
+		midX = 1015
+		midY = yBand
+		endX = 960
+		endY = yBand
+		targetRoom = world.ZONE_NW_ROOM_ID
+		targetMonster = 5001
+	} else if lane == 2 {
+		startX = 960
+		startY = yBand
+		midX = 985
+		midY = yBand
+		endX = 1040
+		endY = yBand
+		targetRoom = world.ZONE_NE_ROOM_ID
+		targetMonster = 5002
+	} else if lane == 3 {
+		startX = 960
+		startY = 1000 + yBand
+		midX = 985
+		midY = 1000 + yBand
+		endX = 1040
+		endY = 1000 + yBand
+		targetRoom = world.ZONE_SE_ROOM_ID
+		targetMonster = 5004
+	}
+
+	let ticket = match cluster.EnterOpenWorld(bot.realmId, bot.playerId, startX, startY) {
+		.Ok(tk) => tk
+		.Err(e) => {
+			m.RecordErr("bot " + bot.playerId.ToString() + " EnterOpenWorld: " + e.ToString())
+			return
+		}
+	}
+	if let .Err(e) = ConnectSceneGated(dialSem, bot, cluster.SceneGatewayPort(), ticket.roomId, ticket.hostAddr, ticket.token) {
+		m.RecordErr("bot " + bot.playerId.ToString() + " ConnectScene OW: " + e.ToString())
+		return
+	}
+	defer {
+		bot.CloseScene()
+	}
+
+	// Roam near boundary (triggering Ghost mirroring), then cross into neighbor zone over unbroken TCP.
+	_ = BotSceneIn(bot, m, world.EncodeMoveInput(midX, midY))
+	time.SleepMillis(25)
+	var handedOff = false
+	var tryH: I64 = 0
+	for tryH < 3 && !handedOff {
+		_ = BotSceneIn(bot, m, world.EncodeMoveInput(endX, endY))
+		if bot.WaitForBoundRoom(targetRoom, 4000) {
+			handedOff = true
+			break
+		}
+		tryH += 1
+	}
+	if handedOff {
+		_ = (*m.handoffs).FetchAdd(1)
+		var r: I64 = 0
+		for r < cfg.openWorldCombatRounds {
+			_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_HEAVY_STUN, targetMonster))
+			_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_WHIRLWIND, 0))
+			_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_BASIC, targetMonster))
+			if r == 1 {
+				_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_HEAL_SHIELD, bot.playerId))
+			}
+			time.SleepMillis(50)
+			r += 1
+		}
+		_ = (*m.owCombat).FetchAdd(1)
+	} else {
+		m.RecordErr("bot " + bot.playerId.ToString() + " handoff timeout -> room " + targetRoom.ToString())
+	}
+
+	// Send 3-tier chat on Logic channel concurrently while in Open World.
+	if idx % 6 == 0 {
+		_ = BotAct(bot, m, protocol.CMD_CHAT_ZONE, protocol.EncodeChatZone("boundary fight!"))
+		_ = BotAct(bot, m, protocol.CMD_CHAT_WORLD, protocol.EncodeChatWorld("world hello from " + bot.playerId.ToString()))
+		_ = BotAct(bot, m, protocol.CMD_CHAT_PRIVATE, protocol.EncodeChatPrivate(peerId, "whisper hi"))
+	}
+}
+
+fun RunPveDungeonBot(cluster: server.MmoCluster, dialSem: Channel[I64], bot: HeadlessBotClient, cfg: SwarmConfig, m: Metrics) {
+	let pushFrame = match bot.WaitForPush(protocol.PUSH_MATCH_FOUND, cfg.matchTimeoutMs) {
+		.Some(f) => f
+		.None => {
+			m.RecordErr("bot " + bot.playerId.ToString() + " PVE PUSH_MATCH_FOUND timeout")
+			return
+		}
+	}
+	let info = match ParseMatchFound(pushFrame.body) {
+		.Some(v) => v
+		.None => {
+			m.RecordErr("bot " + bot.playerId.ToString() + " invalid PVE match payload")
+			return
+		}
+	}
+	if let .Err(e) = ConnectSceneGated(dialSem, bot, cluster.SceneGatewayPort(), info.roomId, info.hostAddr, info.token) {
+		m.RecordErr("bot " + bot.playerId.ToString() + " ConnectScene PVE: " + e.ToString())
+		return
+	}
+	defer {
+		bot.CloseScene()
+	}
+	// Wait for all 3 matched dungeon teammates in this roomId to bind before pulling the boss.
+	m.MarkRoomBoundAndWait(info.roomId, 3, 5000)
+
+	var lastAoe = bot.AoeWarnsCount()
+	var dodged = false
+	var round: I64 = 0
+	for round < 40 && !bot.IsSealed() {
+		let curAoe = bot.AoeWarnsCount()
+		if curAoe > lastAoe {
+			lastAoe = curAoe
+			// Dodge boss AoE telegraph, then re-engage next round.
+			_ = BotSceneIn(bot, m, world.EncodeMoveInput(40, 40))
+			dodged = true
+			time.SleepMillis(200)
+			round += 1
+			continue
+		}
+		if dodged {
+			_ = BotSceneIn(bot, m, world.EncodeMoveInput(160, 200))
+			dodged = false
+		}
+		if round == 0 {
+			_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_HEAVY_STUN, 9001))
+			_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_WHIRLWIND, 0))
+			_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_HEAL_SHIELD, bot.playerId))
+		} else {
+			_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_BASIC, 9001))
+			if round % 5 == 0 {
+				_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_HEAVY_STUN, 9001))
+				_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_WHIRLWIND, 0))
+			}
+		}
+		if bot.IsSealed() { break }
+		time.SleepMillis(200)
+		round += 1
+	}
+
+	match bot.WaitForSealed(cfg.sceneTimeoutMs) {
+		.Some(body) => {
+			if body.Contains("dungeon_cleared") {
+				m.RecordPveSealed(info.roomId)
+			} else {
+				m.RecordErr("bot " + bot.playerId.ToString() + " PVE unexpected seal: " + body)
+			}
+		}
+		.None => m.RecordErr("bot " + bot.playerId.ToString() + " PVE seal timeout room " + info.roomId.ToString())
+	}
+}
+
+fun RunPvpArenaBot(cluster: server.MmoCluster, dialSem: Channel[I64], bot: HeadlessBotClient, mode: String, cfg: SwarmConfig, m: Metrics) {
+	if let .None = BotAct(bot, m, protocol.CMD_MATCH_PVP_ENQUEUE, protocol.EncodeMatchPvpEnqueue(mode)) {
+		return
+	}
+	let pushFrame = match bot.WaitForPush(protocol.PUSH_MATCH_FOUND, cfg.matchTimeoutMs) {
+		.Some(f) => f
+		.None => {
+			m.RecordErr("bot " + bot.playerId.ToString() + " PVP(" + mode + ") PUSH_MATCH_FOUND timeout")
+			return
+		}
+	}
+	let info = match ParseMatchFound(pushFrame.body) {
+		.Some(v) => v
+		.None => {
+			m.RecordErr("bot " + bot.playerId.ToString() + " invalid PVP match payload")
+			return
+		}
+	}
+	if let .Err(e) = ConnectSceneGated(dialSem, bot, cluster.SceneGatewayPort(), info.roomId, info.hostAddr, info.token) {
+		m.RecordErr("bot " + bot.playerId.ToString() + " ConnectScene PVP: " + e.ToString())
+		return
+	}
+	defer {
+		bot.CloseScene()
+	}
+
+	// Move into center engagement range (<= 95 AoE radius for Whirlwind).
+	_ = BotSceneIn(bot, m, world.EncodeMoveInput(160, 220))
+	time.SleepMillis(40)
+
+	var round: I64 = 0
+	for round < 90 && !bot.IsSealed() {
+		// Whirlwind hits all alive opponents in 95 range; Team 1 also heals/shields to prevent stalemate draws.
+		_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_WHIRLWIND, 0))
+		if info.team == 1 && round % 6 == 0 {
+			_ = BotSceneIn(bot, m, world.EncodeCastInput(world.SKILL_HEAL_SHIELD, bot.playerId))
+		}
+		if bot.IsSealed() { break }
+		time.SleepMillis(200)
+		round += 1
+	}
+
+	match bot.WaitForSealed(cfg.sceneTimeoutMs) {
+		.Some(body) => {
+			if body.Contains("pvp_finished") {
+				m.RecordPvpSealed(mode, info.roomId)
+			} else {
+				m.RecordErr("bot " + bot.playerId.ToString() + " PVP(" + mode + ") unexpected seal: " + body)
+			}
+		}
+		.None => m.RecordErr("bot " + bot.playerId.ToString() + " PVP(" + mode + ") seal timeout room " + info.roomId.ToString())
+	}
+}
+
+/// Executes the full 204-bot concurrent mixed-activity M3 workload against `cluster`.
+pub fun RunBotSwarm(cluster: server.MmoCluster, cfg: SwarmConfig) -> SwarmReport ! core.Error {
+	let startNs = time.NowNanos()
+	let metrics = Metrics.New()
+
+	let perRealm: I64 = 102
+	let totalBots: I64 = perRealm * 2
+	let connLimit = if cfg.connectConcurrency < 1 { 32 } else { cfg.connectConcurrency }
+	let dialSem = Channel[I64].New(connLimit)
+	var s: I64 = 0
+	for s < connLimit {
+		_ = dialSem.TrySend(1)
+		s += 1
+	}
+
+	// =========================================================================
+	// Stage 1A: Connect all 204 bots concurrently (all 204 remain connected!)
+	// =========================================================================
+	let botsMu = box Mutex[Map[I64, HeadlessBotClient]].New([:])
+	let connectWg = sync.WaitGroup.New()
+
+	var i: I64 = 0
+	for i < totalBots {
+		let idx = i
+		let realmId: I64 = if idx < perRealm { 1 } else { 2 }
+		let playerId: I64 = 10001 + idx
+		let job = if idx % 4 == 0 {
+			"warrior"
+		} else if idx % 4 == 1 {
+			"mage"
+		} else if idx % 4 == 2 {
+			"ranger"
+		} else {
+			"assassin"
+		}
+		connectWg.Add(1)
+		_ = spawn {
+			defer {
+				connectWg.Done()
+			}
+			_ = <-dialSem
+			let tok = "m3-tok-" + playerId.ToString()
+			let res = HeadlessBotClient.Connect(cluster, realmId, playerId, tok)
+			_ = dialSem.TrySend(1)
+			let bot = match res {
+				.Ok(b) => b
+				.Err(e) => {
+					metrics.RecordErr("connect " + playerId.ToString() + ": " + e.ToString())
+					return
+				}
+			}
+			botsMu.With((mp) => { mp.Set(playerId, bot) })
+			_ = BotQry(bot, metrics, protocol.QRY_GET_REALMS, "{}")
+			_ = BotCmd(bot, metrics, protocol.CMD_SELECT_REALM, protocol.EncodeSelectRealm(realmId))
+			_ = BotCmd(bot, metrics, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Bot" + playerId.ToString(), job))
+			_ = BotCmd(bot, metrics, protocol.CMD_SELECT_CHARACTER, protocol.EncodeSelectCharacter())
+		}
+		i += 1
+	}
+	connectWg.Wait()
+
+	// Collect ordered realm bot slices.
+	let r1Bots: List[HeadlessBotClient] = []
+	let r2Bots: List[HeadlessBotClient] = []
+	botsMu.With((mp) => {
+		var k: I64 = 0
+		for k < perRealm {
+			if let .Some(b) = mp.Get(10001 + k) {
+				r1Bots.Push(b)
+			}
+			if let .Some(b) = mp.Get(10001 + perRealm + k) {
+				r2Bots.Push(b)
+			}
+			k += 1
+		}
+	})
+	if r1Bots.Len() != perRealm || r2Bots.Len() != perRealm {
+		for b in r1Bots {
+			b.Close()
+		}
+		for b in r2Bots {
+			b.Close()
+		}
+		return .Err(core.Error.Internal("swarm-connect", "connected only " + (r1Bots.Len() + r2Bots.Len()).ToString() + " of 204 bots"))
+	}
+
+	// =========================================================================
+	// Stage 1B: 3-tier Mail (zero fan-out), Quest Accept, GM Grant, Bag Use
+	// =========================================================================
+	_ = BotCmd(r1Bots[0], metrics, protocol.CMD_GM_SEND_GLOBAL_MAIL, protocol.EncodeGmSendBroadcastMail("M3 Global Gift", "204-bot launch!", 100, 0, "", 0, 0))
+	_ = BotCmd(r1Bots[0], metrics, protocol.CMD_GM_SEND_REALM_MAIL, protocol.EncodeGmSendBroadcastMail("Realm 1 Gift", "Aethelgard bonus", 50, 0, "", 0, 0))
+	_ = BotCmd(r2Bots[0], metrics, protocol.CMD_GM_SEND_REALM_MAIL, protocol.EncodeGmSendBroadcastMail("Realm 2 Gift", "Valhalla bonus", 50, 0, "", 0, 0))
+
+	let prepWg = sync.WaitGroup.New()
+	let runPrep = (bot: HeadlessBotClient) => {
+		prepWg.Add(1)
+		_ = spawn {
+			defer {
+				prepWg.Done()
+			}
+			_ = BotCmd(bot, metrics, protocol.CMD_MAIL_SYNC, protocol.EncodeMailSync())
+			_ = BotCmd(bot, metrics, protocol.CMD_MAIL_CLAIM, protocol.EncodeMailClaim(1))
+			_ = BotCmd(bot, metrics, protocol.CMD_QUEST_ACCEPT, protocol.EncodeQuestAccept(1))
+			// Grant +60 power blade so open-world, PVE boss, and PVP matches resolve briskly.
+			_ = BotCmd(bot, metrics, protocol.CMD_GM_GRANT_ITEM, protocol.EncodeGmGrantItem(bot.playerId, 7001, "Swarm Blade", 1, 60))
+			_ = BotCmd(bot, metrics, protocol.CMD_BAG_USE_ITEM, protocol.EncodeBagUseItem(1001, 1))
+		}
+	}
+	for b in r1Bots {
+		runPrep(b)
+	}
+	for b in r2Bots {
+		runPrep(b)
+	}
+	prepWg.Wait()
+
+	// =========================================================================
+	// Stage 2: Launch ALL 204 Bots Across 3 Concurrent Mixed Cohorts!
+	// =========================================================================
+	let stage2Wg = sync.WaitGroup.New()
+
+	// Cohort A: 96 Open World bots (48 Realm 1 + 48 Realm 2).
+	var ow: I64 = 0
+	for ow < 48 {
+		let idx = ow
+		let b1 = r1Bots[idx]
+		let peer1 = r1Bots[(idx + 1) % 48].playerId
+		stage2Wg.Add(1)
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			RunOpenWorldBot(cluster, dialSem, b1, peer1, idx, cfg, metrics)
+		}
+		let b2 = r2Bots[idx]
+		let peer2 = r2Bots[(idx + 1) % 48].playerId
+		stage2Wg.Add(1)
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			RunOpenWorldBot(cluster, dialSem, b2, peer2, idx, cfg, metrics)
+		}
+		ow += 1
+	}
+
+	// Cohort B: 48 PVE Dungeon bots (16 cross-realm 3-player dungeons).
+	// Groups 0..7: 2 Realm-1 party + 1 Realm-2 solo; Groups 8..15: 2 Realm-2 party + 1 Realm-1 solo.
+	// Enqueue all 16 2-player parties before the 16 solos so Matchmaker pairs every (2+1)=3 cleanly
+	// instead of solos consuming each other (1+1+1) and stranding 2-player parties.
+	let partiesEnqueuedWg = sync.WaitGroup.New()
+	partiesEnqueuedWg.Add(16)
+	let partiesReadyCh = Channel[I64].New(1)
+	_ = spawn {
+		partiesEnqueuedWg.Wait()
+		var ch = partiesReadyCh
+		ch.Close()
+	}
+	var g: I64 = 0
+	for g < 8 {
+		let l1 = r1Bots[48 + g * 2]
+		let m1 = r1Bots[49 + g * 2]
+		let s2 = r2Bots[48 + g]
+		stage2Wg.Add(3)
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			if let .Some(rep) = BotAct(l1, metrics, protocol.CMD_PARTY_CREATE, protocol.EncodePartyCreate()) {
+				let pid = ParsePartyId(rep)
+				_ = BotAct(l1, metrics, protocol.CMD_PARTY_INVITE, protocol.EncodePartyInvite(m1.playerId))
+				_ = BotAct(m1, metrics, protocol.CMD_PARTY_JOIN, protocol.EncodePartyJoin(pid))
+				_ = BotAct(l1, metrics, protocol.CMD_MATCH_PVE_ENQUEUE, protocol.EncodeMatchPveEnqueue(3))
+			}
+			partiesEnqueuedWg.Done()
+			RunPveDungeonBot(cluster, dialSem, l1, cfg, metrics)
+		}
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			RunPveDungeonBot(cluster, dialSem, m1, cfg, metrics)
+		}
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			_ = <-partiesReadyCh
+			_ = BotAct(s2, metrics, protocol.CMD_MATCH_PVE_ENQUEUE, protocol.EncodeMatchPveEnqueue(3))
+			RunPveDungeonBot(cluster, dialSem, s2, cfg, metrics)
+		}
+
+		let l2 = r2Bots[56 + g * 2]
+		let m2 = r2Bots[57 + g * 2]
+		let s1 = r1Bots[64 + g]
+		stage2Wg.Add(3)
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			if let .Some(rep) = BotAct(l2, metrics, protocol.CMD_PARTY_CREATE, protocol.EncodePartyCreate()) {
+				let pid = ParsePartyId(rep)
+				_ = BotAct(l2, metrics, protocol.CMD_PARTY_INVITE, protocol.EncodePartyInvite(m2.playerId))
+				_ = BotAct(m2, metrics, protocol.CMD_PARTY_JOIN, protocol.EncodePartyJoin(pid))
+				_ = BotAct(l2, metrics, protocol.CMD_MATCH_PVE_ENQUEUE, protocol.EncodeMatchPveEnqueue(3))
+			}
+			partiesEnqueuedWg.Done()
+			RunPveDungeonBot(cluster, dialSem, l2, cfg, metrics)
+		}
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			RunPveDungeonBot(cluster, dialSem, m2, cfg, metrics)
+		}
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			_ = <-partiesReadyCh
+			_ = BotAct(s1, metrics, protocol.CMD_MATCH_PVE_ENQUEUE, protocol.EncodeMatchPveEnqueue(3))
+			RunPveDungeonBot(cluster, dialSem, s1, cfg, metrics)
+		}
+		g += 1
+	}
+
+	// Cohort C: 60 PVP Arena bots (6x 1v1 = 12, 6x 2v2 = 24, 4x 3v3 = 24).
+	var p1: I64 = 72
+	for p1 < 78 {
+		let b1 = r1Bots[p1]
+		let b2 = r2Bots[p1]
+		stage2Wg.Add(2)
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			RunPvpArenaBot(cluster, dialSem, b1, "1v1", cfg, metrics)
+		}
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			RunPvpArenaBot(cluster, dialSem, b2, "1v1", cfg, metrics)
+		}
+		p1 += 1
+	}
+	var p2: I64 = 78
+	for p2 < 90 {
+		let b1 = r1Bots[p2]
+		let b2 = r2Bots[p2]
+		stage2Wg.Add(2)
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			RunPvpArenaBot(cluster, dialSem, b1, "2v2", cfg, metrics)
+		}
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			RunPvpArenaBot(cluster, dialSem, b2, "2v2", cfg, metrics)
+		}
+		p2 += 1
+	}
+	var p3: I64 = 90
+	for p3 < 102 {
+		let b1 = r1Bots[p3]
+		let b2 = r2Bots[p3]
+		stage2Wg.Add(2)
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			RunPvpArenaBot(cluster, dialSem, b1, "3v3", cfg, metrics)
+		}
+		_ = spawn {
+			defer {
+				stage2Wg.Done()
+			}
+			RunPvpArenaBot(cluster, dialSem, b2, "3v3", cfg, metrics)
+		}
+		p3 += 1
+	}
+
+	stage2Wg.Wait()
+
+	// =========================================================================
+	// Stage 3: Leaderboards, Profile Queries & Clean Disconnect
+	// =========================================================================
+	_ = BotQry(r1Bots[0], metrics, protocol.QRY_GET_REALM_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 10))
+	_ = BotQry(r2Bots[0], metrics, protocol.QRY_GET_REALM_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 10))
+	_ = BotQry(r1Bots[0], metrics, protocol.QRY_GET_GLOBAL_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 10))
+	_ = BotQry(r1Bots[0], metrics, protocol.QRY_GET_PROFILE, "{}")
+	_ = BotQry(r2Bots[0], metrics, protocol.QRY_GET_PROFILE, "{}")
+
+	var totalPushes: I64 = 0
+	for b in r1Bots {
+		totalPushes += b.PushesReceived()
+	}
+	for b in r2Bots {
+		totalPushes += b.PushesReceived()
+	}
+
+	// Cleanly disconnect all 204 bots concurrently (exercises Scheduler.SetOnDisconnect).
+	let closeWg = sync.WaitGroup.New()
+	for b in r1Bots {
+		let bot = b
+		closeWg.Add(1)
+		_ = spawn {
+			defer {
+				closeWg.Done()
+			}
+			bot.Close()
+		}
+	}
+	for b in r2Bots {
+		let bot = b
+		closeWg.Add(1)
+		_ = spawn {
+			defer {
+				closeWg.Done()
+			}
+			bot.Close()
+		}
+	}
+	closeWg.Wait()
+
+	let elapsedMs = (time.NowNanos() - startNs) / 1000000
+	let safeElapsed = if elapsedMs < 1 { 1 } else { elapsedMs }
+
+	let cmdLats: List[I64] = []
+	let actLats: List[I64] = []
+	let qryLats: List[I64] = []
+	let pveCnt = box 0
+	let pvp1Cnt = box 0
+	let pvp2Cnt = box 0
+	let pvp3Cnt = box 0
+	let sampleErrs: List[String] = []
+	metrics.mu.With((st) => {
+		for v in st.cmdLatUs {
+			cmdLats.Push(v)
+		}
+		for v in st.actLatUs {
+			actLats.Push(v)
+		}
+		for v in st.qryLatUs {
+			qryLats.Push(v)
+		}
+		*pveCnt = st.pveRooms.Len()
+		*pvp1Cnt = st.pvp1v1Rooms.Len()
+		*pvp2Cnt = st.pvp2v2Rooms.Len()
+		*pvp3Cnt = st.pvp3v3Rooms.Len()
+		for e in st.sampleErrors {
+			sampleErrs.Push(e)
+		}
+	})
+
+	let sortedCmd = SortI64(cmdLats)
+	let sortedAct = SortI64(actLats)
+	let sortedQry = SortI64(qryLats)
+	let totalCmds = (*metrics.totalCmds).Load()
+	let totalActs = (*metrics.totalActs).Load()
+	let totalQrys = (*metrics.totalQrys).Load()
+	let totalScene = (*metrics.totalSceneInputs).Load()
+	let totalOps = totalCmds + totalActs + totalQrys + totalScene
+
+	.Ok(SwarmReport{
+		botCount: totalBots
+		elapsedMs: elapsedMs
+		totalLogicCmds: totalCmds
+		totalActions: totalActs
+		totalQueries: totalQrys
+		totalPushesReceived: totalPushes
+		totalSceneInputs: totalScene
+		totalErrors: (*metrics.totalErrors).Load()
+		handoffsCompleted: (*metrics.handoffs).Load()
+		openWorldKills: (*metrics.owCombat).Load()
+		pveDungeonsCleared: *pveCnt
+		pvp1v1Finished: *pvp1Cnt
+		pvp2v2Finished: *pvp2Cnt
+		pvp3v3Finished: *pvp3Cnt
+		cmdP50Us: Percentile(sortedCmd, 50)
+		cmdP95Us: Percentile(sortedCmd, 95)
+		cmdP99Us: Percentile(sortedCmd, 99)
+		cmdMaxUs: Percentile(sortedCmd, 100)
+		actP50Us: Percentile(sortedAct, 50)
+		actP95Us: Percentile(sortedAct, 95)
+		actP99Us: Percentile(sortedAct, 99)
+		qryP50Us: Percentile(sortedQry, 50)
+		qryP95Us: Percentile(sortedQry, 95)
+		qryP99Us: Percentile(sortedQry, 99)
+		throughputOpsPerSec: totalOps * 1000 / safeElapsed
+		firstErrors: sampleErrs
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Raw Zero-Sleep Throughput Benchmark (204 bots x 30 mixed RPCs = 6,120 RPCs)
+// ---------------------------------------------------------------------------
+
+pub struct RawBenchReport {
+	pub botCount: I64
+	pub opsPerBot: I64
+	pub totalRpcs: I64
+	pub elapsedMs: I64
+	pub rawQps: I64
+	pub totalCmds: I64
+	pub totalActs: I64
+	pub totalQrys: I64
+	pub totalErrors: I64
+	pub cmdP50Us: I64
+	pub cmdP95Us: I64
+	pub cmdP99Us: I64
+	pub actP50Us: I64
+	pub actP95Us: I64
+	pub actP99Us: I64
+	pub qryP50Us: I64
+	pub qryP95Us: I64
+	pub qryP99Us: I64
+	pub firstErrors: List[String]
+}
+
+def RawBenchReport {
+	pub fun FormatSummary(self) -> String {
+		let sb = StringBuilder.New()
+		sb.Append("=== M3.5 Raw Zero-Sleep Throughput Bench ===\n")
+		sb.Append("Bots: " + self.botCount.ToString() + " | Total RPCs: " + self.totalRpcs.ToString() + " | Elapsed: " + self.elapsedMs.ToString() + " ms | Raw QPS: " + self.rawQps.ToString() + " ops/s | Errors: " + self.totalErrors.ToString() + "\n")
+		sb.Append("  Cmd (20%): " + self.totalCmds.ToString() + " (P50=" + FormatUs(self.cmdP50Us) + " P95=" + FormatUs(self.cmdP95Us) + " P99=" + FormatUs(self.cmdP99Us) + ")\n")
+		sb.Append("  Act (50%): " + self.totalActs.ToString() + " (P50=" + FormatUs(self.actP50Us) + " P95=" + FormatUs(self.actP95Us) + " P99=" + FormatUs(self.actP99Us) + ")\n")
+		sb.Append("  Qry (30%): " + self.totalQrys.ToString() + " (P50=" + FormatUs(self.qryP50Us) + " P95=" + FormatUs(self.qryP95Us) + " P99=" + FormatUs(self.qryP99Us) + ")\n")
+		if self.firstErrors.Len() > 0 {
+			sb.Append("Sample Errors:\n")
+			for err in self.firstErrors {
+				sb.Append("  - " + err + "\n")
+			}
+		}
+		sb.Build()
+	}
+}
+
+/// Runs `botCount` concurrent bots firing `opsPerBot` back-to-back mixed RPCs
+/// (50% ephemeral `act`, 30% in-memory `query`, 20% durable ACID `cmd`) with
+/// ZERO artificial sleeps to measure true framework & DB QPS.
+pub fun RunRawThroughputBench(cluster: server.MmoCluster, botCount: I64, opsPerBot: I64) -> RawBenchReport ! core.Error {
+	let half = botCount / 2
+	let bots: List[HeadlessBotClient] = []
+	let connectSem = Channel[I64].New(32)
+	var s: I64 = 0
+	for s < 32 {
+		_ = connectSem.TrySend(1)
+		s += 1
+	}
+
+	let botsMu = Mutex[List[HeadlessBotClient]].New([])
+	let bootMetrics = Metrics.New()
+	let bootWg = sync.WaitGroup.New()
+	bootWg.Add(botCount)
+	var i: I64 = 0
+	for i < botCount {
+		let idx = i
+		let realmId: I64 = if idx < half { 1 } else { 2 }
+		let pid: I64 = 30001 + idx
+		_ = spawn {
+			defer {
+				bootWg.Done()
+			}
+			_ = <-connectSem
+			let botRes = HeadlessBotClient.Connect(cluster, realmId, pid, "raw-tok-" + pid.ToString())
+			_ = connectSem.TrySend(1)
+			match botRes {
+				.Ok(bot) => {
+					_ = BotCmd(bot, bootMetrics, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Bench-" + pid.ToString(), "warrior"))
+					_ = BotCmd(bot, bootMetrics, protocol.CMD_SELECT_CHARACTER, protocol.EncodeSelectCharacter())
+					_ = BotCmd(bot, bootMetrics, protocol.CMD_GM_GRANT_ITEM, protocol.EncodeGmGrantItem(pid, 7001, "Elixir", opsPerBot + 5, 0))
+					botsMu.With((list) => { list.Push(bot) })
+				}
+				.Err(e) => {
+					bootMetrics.RecordErr("connect " + pid.ToString() + ": " + e.ToString())
+				}
+			}
+		}
+		i += 1
+	}
+	bootWg.Wait()
+	botsMu.With((list) => {
+		for b in *list {
+			bots.Push(b)
+		}
+	})
+	defer {
+		for b in bots {
+			b.Close()
+		}
+	}
+
+	let m = Metrics.New()
+	let startNs = time.NowNanos()
+	let runWg = sync.WaitGroup.New()
+	runWg.Add(bots.Len())
+	var bi: I64 = 0
+	for bi < bots.Len() {
+		let bot = bots[bi]
+		let bIdx = bi
+		_ = spawn {
+			defer {
+				runWg.Done()
+			}
+			var op: I64 = 0
+			for op < opsPerBot {
+				let mod10 = op % 10
+				if mod10 < 5 {
+					// 50% ephemeral actions (zero DB / zero Scheduler)
+					if mod10 % 2 == 0 {
+						_ = BotAct(bot, m, protocol.CMD_MATCH_PVE_CANCEL, "{}")
+					} else {
+						_ = BotAct(bot, m, protocol.CMD_CHAT_PRIVATE, protocol.EncodeChatPrivate(bot.playerId, "ping-" + bIdx.ToString()))
+					}
+				} else if mod10 < 8 {
+					// 30% read-only zero-key in-memory queries
+					if mod10 == 5 {
+						_ = BotQry(bot, m, protocol.QRY_GET_REALMS, "{}")
+					} else if mod10 == 6 {
+						_ = BotQry(bot, m, protocol.QRY_GET_REALM_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 10))
+					} else {
+						_ = BotQry(bot, m, protocol.QRY_GET_GLOBAL_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 10))
+					}
+				} else {
+					// 20% durable ACID commands
+					_ = BotCmd(bot, m, protocol.CMD_BAG_USE_ITEM, protocol.EncodeBagUseItem(7001, 1))
+				}
+				op += 1
+			}
+		}
+		bi += 1
+	}
+	runWg.Wait()
+
+	let elapsedMs = (time.NowNanos() - startNs) / 1000000
+	let safeElapsed = if elapsedMs < 1 { 1 } else { elapsedMs }
+
+	let cmdLats: List[I64] = []
+	let actLats: List[I64] = []
+	let qryLats: List[I64] = []
+	let sampleErrs: List[String] = []
+	m.mu.With((st) => {
+		for v in st.cmdLatUs {
+			cmdLats.Push(v)
+		}
+		for v in st.actLatUs {
+			actLats.Push(v)
+		}
+		for v in st.qryLatUs {
+			qryLats.Push(v)
+		}
+		for e in st.sampleErrors {
+			sampleErrs.Push(e)
+		}
+	})
+	let sortedCmd = SortI64(cmdLats)
+	let sortedAct = SortI64(actLats)
+	let sortedQry = SortI64(qryLats)
+	let totalCmds = (*m.totalCmds).Load()
+	let totalActs = (*m.totalActs).Load()
+	let totalQrys = (*m.totalQrys).Load()
+	let totalRpcs = totalCmds + totalActs + totalQrys
+
+	.Ok(RawBenchReport{
+		botCount: bots.Len()
+		opsPerBot: opsPerBot
+		totalRpcs: totalRpcs
+		elapsedMs: elapsedMs
+		rawQps: totalRpcs * 1000 / safeElapsed
+		totalCmds: totalCmds
+		totalActs: totalActs
+		totalQrys: totalQrys
+		totalErrors: (*m.totalErrors).Load()
+		cmdP50Us: Percentile(sortedCmd, 50)
+		cmdP95Us: Percentile(sortedCmd, 95)
+		cmdP99Us: Percentile(sortedCmd, 99)
+		actP50Us: Percentile(sortedAct, 50)
+		actP95Us: Percentile(sortedAct, 95)
+		actP99Us: Percentile(sortedAct, 99)
+		qryP50Us: Percentile(sortedQry, 50)
+		qryP95Us: Percentile(sortedQry, 95)
+		qryP99Us: Percentile(sortedQry, 99)
+		firstErrors: sampleErrs
+	})
+}

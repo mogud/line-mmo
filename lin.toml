@@ -1,0 +1,8 @@
+[package]
+name = "line_mmo"
+version = "0.1.0"
+entry = "src"
+description = "Headless MMOARPG validation suite built purely on the Line dual-channel game server framework."
+
+[dependencies]
+line = { path = "../line" }

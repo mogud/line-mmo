@@ -1,0 +1,336 @@
+//! Concurrency-safe Cross-Realm Matchmaking Service for PVE Dungeons (1-3)
+//! and PVP Arenas (1v1 / 2v2 / 3v3).
+//!
+//! All `onMatchFormed` callbacks are invoked strictly OUTSIDE the internal mutex
+//! so scene allocation and push notifications never stall matchmaking queues.
+
+import line.core
+import std.strings
+
+pub struct MatchParticipant {
+	pub realmId: I64
+	pub playerId: I64
+	pub team: I64 // 0 for PVE; 1 = Team A, 2 = Team B for PVP
+}
+
+pub struct MatchFormed {
+	pub matchId: I64
+	pub mode: String // "pve" | "1v1" | "2v2" | "3v3"
+	pub players: List[MatchParticipant]
+	pub teamA: List[MatchParticipant]
+	pub teamB: List[MatchParticipant]
+}
+
+pub struct MatchStatus {
+	pub queued: Bool
+	pub mode: String
+	pub queueSize: I64
+}
+
+pub type MatchFormedCallback = (MatchFormed) -> Unit
+
+struct PveTicket {
+	members: List[MatchParticipant]
+}
+
+struct MatchmakerState {
+	nextMatchId: I64
+	pveQueue: List[PveTicket]
+	pvpQueues: Map[String, List[MatchParticipant]]
+	playerQueue: Map[String, String] // "<realmId>:<playerId>" -> mode
+	onMatchFormed: MatchFormedCallback
+}
+
+pub struct Matchmaker {
+	mu: ^Mutex[MatchmakerState]
+}
+
+fun PlayerKey(realmId: I64, playerId: I64) -> String {
+	realmId.ToString() + ":" + playerId.ToString()
+}
+
+fun RequiredPlayersForPvp(mode: String) -> I64 {
+	if mode == "1v1" { return 2 }
+	if mode == "2v2" { return 4 }
+	if mode == "3v3" { return 6 }
+	0
+}
+
+def Matchmaker {
+	pub fun New(onMatchFormed: MatchFormedCallback) -> Matchmaker {
+		Matchmaker{
+			mu: box Mutex[MatchmakerState].New(MatchmakerState{
+				nextMatchId: 0
+				pveQueue: []
+				pvpQueues: [:]
+				playerQueue: [:]
+				onMatchFormed: onMatchFormed
+			})
+		}
+	}
+
+	pub fun SetOnMatchFormed(self, cb: MatchFormedCallback) {
+		self.mu.With((st) => {
+			st.onMatchFormed = cb
+		})
+	}
+
+	/// Enqueues 1-3 players (solo or party) into the cross-realm PVE dungeon queue.
+	/// If `members.Len() >= minPlayers` (clamped 1..3, default 3), forms immediately;
+	/// otherwise matches as soon as queued groups combine to >= 3 players.
+	pub fun EnqueuePve(self, members: List[MatchParticipant], minPlayers: I64) -> ?MatchFormed ! core.Error {
+		if members.Len() < 1 || members.Len() > 3 {
+			return .Err(core.Error.Invalid("pve-party-size", "PVE requires 1..3 players"))
+		}
+		let targetMin = if minPlayers <= 0 {
+			3
+		} else if minPlayers > 3 {
+			3
+		} else {
+			minPlayers
+		}
+
+		let err = box Option[core.Error].None
+		let formed = box Option[MatchFormed].None
+		let cbBox = box Option[MatchFormedCallback].None
+
+		self.mu.With((st) => {
+			for m in members {
+				let pk = PlayerKey(m.realmId, m.playerId)
+				if let .Some(_) = st.playerQueue.Get(pk) {
+					*err = .Some(core.Error.Rejected("already-queued", "player already in a match queue"))
+					return
+				}
+			}
+
+			// Fast path: party/solo meets requested minPlayers immediately.
+			if members.Len() >= targetMin {
+				st.nextMatchId += 1
+				let ps: List[MatchParticipant] = []
+				for m in members {
+					ps.Push(MatchParticipant{ realmId: m.realmId; playerId: m.playerId; team: 0 })
+				}
+				*formed = .Some(MatchFormed{
+					matchId: st.nextMatchId
+					mode: "pve"
+					players: ps
+					teamA: ps
+					teamB: []
+				})
+				*cbBox = .Some(st.onMatchFormed)
+				return
+			}
+
+			// Otherwise enqueue and try to assemble a 3-player cross-realm PVE group.
+			let copy: List[MatchParticipant] = []
+			for m in members {
+				let pk = PlayerKey(m.realmId, m.playerId)
+				st.playerQueue.Set(pk, "pve")
+				copy.Push(MatchParticipant{ realmId: m.realmId; playerId: m.playerId; team: 0 })
+			}
+			st.pveQueue.Push(PveTicket{ members: copy })
+
+			// Greedily pick non-splitting tickets summing to 3.
+			let pickedIndices: Set[I64] = Set.New()
+			let picked: List[MatchParticipant] = []
+			var idx: I64 = 0
+			for idx < st.pveQueue.Len() {
+				let tk = st.pveQueue[idx]
+				if picked.Len() + tk.members.Len() <= 3 {
+					pickedIndices.Add(idx)
+					for m in tk.members {
+						picked.Push(m)
+					}
+					if picked.Len() == 3 { break }
+				}
+				idx += 1
+			}
+
+			if picked.Len() == 3 {
+				let remaining: List[PveTicket] = []
+				var j: I64 = 0
+				for j < st.pveQueue.Len() {
+					if !pickedIndices.Has(j) {
+						remaining.Push(st.pveQueue[j])
+					}
+					j += 1
+				}
+				st.pveQueue = remaining
+				for m in picked {
+					_ = st.playerQueue.Delete(PlayerKey(m.realmId, m.playerId))
+				}
+				st.nextMatchId += 1
+				*formed = .Some(MatchFormed{
+					matchId: st.nextMatchId
+					mode: "pve"
+					players: picked
+					teamA: picked
+					teamB: []
+				})
+				*cbBox = .Some(st.onMatchFormed)
+			}
+		})
+
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		if let .Some(mf) = *formed {
+			if let .Some(cb) = *cbBox {
+				cb(mf)
+			}
+			return .Ok(.Some(mf))
+		}
+		.Ok(.None)
+	}
+
+	pub fun CancelPve(self, realmId: I64, playerId: I64) -> Bool {
+		let pk = PlayerKey(realmId, playerId)
+		let removed = box false
+		self.mu.With((st) => {
+			if let .Some(mode) = st.playerQueue.Get(pk) {
+				if mode != "pve" { return }
+			} else {
+				return
+			}
+			let remaining: List[PveTicket] = []
+			for tk in st.pveQueue {
+				var contains = false
+				for m in tk.members {
+					if m.realmId == realmId && m.playerId == playerId {
+						contains = true
+						break
+					}
+				}
+				if contains {
+					*removed = true
+					for m in tk.members {
+						_ = st.playerQueue.Delete(PlayerKey(m.realmId, m.playerId))
+					}
+				} else {
+					remaining.Push(tk)
+				}
+			}
+			st.pveQueue = remaining
+		})
+		*removed
+	}
+
+	/// Enqueues a player into the cross-realm PVP queue (`"1v1"`, `"2v2"`, or `"3v3"`).
+	pub fun EnqueuePvp(self, mode: String, realmId: I64, playerId: I64) -> ?MatchFormed ! core.Error {
+		let req = RequiredPlayersForPvp(mode)
+		if req == 0 {
+			return .Err(core.Error.Invalid("pvp-mode", "mode must be 1v1, 2v2, or 3v3"))
+		}
+		let pk = PlayerKey(realmId, playerId)
+		let err = box Option[core.Error].None
+		let formed = box Option[MatchFormed].None
+		let cbBox = box Option[MatchFormedCallback].None
+
+		self.mu.With((st) => {
+			if let .Some(_) = st.playerQueue.Get(pk) {
+				*err = .Some(core.Error.Rejected("already-queued", "player already in a match queue"))
+				return
+			}
+			let q: List[MatchParticipant] = match st.pvpQueues.Get(mode) {
+				.Some(existing) => existing
+				.None => []
+			}
+			q.Push(MatchParticipant{ realmId: realmId; playerId: playerId; team: 0 })
+			st.playerQueue.Set(pk, mode)
+
+			if q.Len() >= req {
+				let teamA: List[MatchParticipant] = []
+				let teamB: List[MatchParticipant] = []
+				let all: List[MatchParticipant] = []
+				var i: I64 = 0
+				for i < req {
+					let m = q[i]
+					let team: I64 = if i % 2 == 0 { 1 } else { 2 }
+					let assigned = MatchParticipant{ realmId: m.realmId; playerId: m.playerId; team: team }
+					all.Push(assigned)
+					if team == 1 {
+						teamA.Push(assigned)
+					} else {
+						teamB.Push(assigned)
+					}
+					_ = st.playerQueue.Delete(PlayerKey(m.realmId, m.playerId))
+					i += 1
+				}
+				let rem: List[MatchParticipant] = []
+				for i < q.Len() {
+					rem.Push(q[i])
+					i += 1
+				}
+				st.pvpQueues.Set(mode, rem)
+				st.nextMatchId += 1
+				*formed = .Some(MatchFormed{
+					matchId: st.nextMatchId
+					mode: mode
+					players: all
+					teamA: teamA
+					teamB: teamB
+				})
+				*cbBox = .Some(st.onMatchFormed)
+			} else {
+				st.pvpQueues.Set(mode, q)
+			}
+		})
+
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		if let .Some(mf) = *formed {
+			if let .Some(cb) = *cbBox {
+				cb(mf)
+			}
+			return .Ok(.Some(mf))
+		}
+		.Ok(.None)
+	}
+
+	pub fun CancelPvp(self, realmId: I64, playerId: I64) -> Bool {
+		let pk = PlayerKey(realmId, playerId)
+		let removed = box false
+		self.mu.With((st) => {
+			let mode = match st.playerQueue.Get(pk) {
+				.Some(m) => m
+				.None => return
+			}
+			if RequiredPlayersForPvp(mode) == 0 { return }
+			_ = st.playerQueue.Delete(pk)
+			if let .Some(q) = st.pvpQueues.Get(mode) {
+				let rem: List[MatchParticipant] = []
+				for m in q {
+					if m.realmId == realmId && m.playerId == playerId {
+						*removed = true
+					} else {
+						rem.Push(m)
+					}
+				}
+				st.pvpQueues.Set(mode, rem)
+			}
+		})
+		*removed
+	}
+
+	pub fun GetStatus(self, realmId: I64, playerId: I64) -> MatchStatus {
+		let pk = PlayerKey(realmId, playerId)
+		let out = box MatchStatus{ queued: false; mode: ""; queueSize: 0 }
+		self.mu.With((st) => {
+			if let .Some(mode) = st.playerQueue.Get(pk) {
+				var qSize: I64 = 0
+				if mode == "pve" {
+					for tk in st.pveQueue {
+						qSize += tk.members.Len()
+					}
+				} else {
+					if let .Some(q) = st.pvpQueues.Get(mode) {
+						qSize = q.Len()
+					}
+				}
+				*out = MatchStatus{ queued: true; mode: mode; queueSize: qSize }
+			}
+		})
+		*out
+	}
+}

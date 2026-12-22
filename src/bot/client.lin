@@ -1,0 +1,468 @@
+//! Pure-Lin dual-channel headless MMO bot client (`HeadlessBotClient`).
+//!
+//! Manages:
+//! - Persistent Logic TCP connection with background reader demultiplexing
+//!   `ok`/`err` replies from async `push.*` Server Push frames.
+//! - Persistent Scene TCP connection to `SceneGateway` with background reader
+//!   tracking seamless cross-host handoff (`bound` room changes), AOI/combat
+//!   events, `boss_aoe_warn`, and `sealed` outcomes.
+
+import core.atomic
+import line.core
+import line.transport
+import line_mmo.server
+import std.strings
+import std.time
+
+pub struct CallOutcome {
+	pub frame: core.Frame
+	pub latencyMs: I64
+	pub latencyUs: I64
+}
+
+struct LogicClientState {
+	pending: Map[I64, Channel[core.Frame]]
+	pushes: List[core.Frame]
+	closed: Bool
+}
+
+struct SceneConnState {
+	conn: ?transport.Conn
+	doneCh: ?Channel[I64]
+	notifyCh: ?Channel[I64]
+	seq: I64
+	currentRoomId: I64
+	sealed: Bool
+	sealedBody: String
+}
+
+/// Dual-channel headless MMO bot client with zero-polling event-driven wakeups
+/// and zero-leak lifecycle teardown.
+pub struct HeadlessBotClient {
+	pub realmId: I64
+	pub playerId: I64
+	logicConn: transport.Conn
+	logicState: ^Mutex[LogicClientState]
+	logicDone: Channel[I64]
+	pushNotifyCh: Channel[I64]
+	nextReqId: ^atomic.I64
+	pushesReceived: ^atomic.I64
+
+	sceneState: ^Mutex[SceneConnState]
+	sceneBoundRoom: ^atomic.I64
+	sceneHandoffs: ^atomic.I64
+	sceneAoeWarns: ^atomic.I64
+	sceneAoiEvents: ^atomic.I64
+	sceneCombatEvents: ^atomic.I64
+}
+
+def HeadlessBotClient {
+	/// Issues a login ticket on `cluster`, dials the realm's `LogicGateway`,
+	/// authenticates, and starts the background logic reader coroutine.
+	pub fun Connect(cluster: server.MmoCluster, realmId: I64, playerId: I64, token: String) -> HeadlessBotClient ! core.Error {
+		let node = match cluster.Realm(realmId) {
+			.Some(n) => n
+			.None => return .Err(core.Error.Invalid("realm-missing", "unknown realm " + realmId.ToString()))
+		}
+		try cluster.IssueLoginTicket(playerId, realmId, token, 30000)
+
+		var opts = transport.ConnOptions.Default()
+		opts.readTimeoutMs = 15000
+		opts.writeTimeoutMs = 10000
+		let conn = try transport.Conn.DialWithOptions("127.0.0.1", node.Port(), opts)
+		if let .Err(e) = conn.WriteFrame(core.Frame{ kind: "login"; id: playerId; body: token }) {
+			conn.Close()
+			return .Err(e)
+		}
+		let loginReply = match conn.ReadFrame() {
+			.Ok(f) => f
+			.Err(e) => {
+				conn.Close()
+				return .Err(e)
+			}
+		}
+		if loginReply.kind != "ok" {
+			conn.Close()
+			return .Err(core.Error.Rejected("login-failed", "login rejected: " + loginReply.body))
+		}
+
+		// Increase read timeout for long-lived idle push listening; Close() interrupts immediately.
+		conn.SetReadTimeoutMs(60000)
+
+		let client = HeadlessBotClient{
+			realmId: realmId
+			playerId: playerId
+			logicConn: conn
+			logicState: box Mutex[LogicClientState].New(LogicClientState{ pending: [:]; pushes: []; closed: false })
+			logicDone: Channel[I64].New(1)
+			pushNotifyCh: Channel[I64].New(1)
+			nextReqId: box atomic.I64.New(0)
+			pushesReceived: box atomic.I64.New(0)
+			sceneState: box Mutex[SceneConnState].New(SceneConnState{
+				conn: .None
+				doneCh: .None
+				notifyCh: .None
+				seq: 0
+				currentRoomId: 0
+				sealed: false
+				sealedBody: ""
+			})
+			sceneBoundRoom: box atomic.I64.New(0)
+			sceneHandoffs: box atomic.I64.New(0)
+			sceneAoeWarns: box atomic.I64.New(0)
+			sceneAoiEvents: box atomic.I64.New(0)
+			sceneCombatEvents: box atomic.I64.New(0)
+		}
+
+		let c = client
+		_ = spawn { c.logicReadLoop() }
+		.Ok(client)
+	}
+
+	fun logicReadLoop(self) {
+		defer {
+			let toClose: List[Channel[core.Frame]] = []
+			self.logicState.With((st) => {
+				st.closed = true
+				for ch in st.pending.Values() {
+					toClose.Push(ch)
+				}
+				st.pending = [:]
+			})
+			for ch in toClose {
+				var c = ch
+				c.Close()
+			}
+			var pNotify = self.pushNotifyCh
+			pNotify.Close()
+			var done = self.logicDone
+			done.Close()
+		}
+		for true {
+			let frame = match self.logicConn.ReadFrame() {
+				.Ok(f) => f
+				.Err(_) => return
+			}
+			if frame.kind.StartsWith("push.") {
+				_ = (*self.pushesReceived).FetchAdd(1)
+				self.logicState.With((st) => { st.pushes.Push(frame) })
+				_ = self.pushNotifyCh.TrySend(1)
+				continue
+			}
+			let targetCh = box Option[Channel[core.Frame]].None
+			self.logicState.With((st) => {
+				if let .Some(ch) = st.pending.Get(frame.id) {
+					*targetCh = .Some(ch)
+					_ = st.pending.Delete(frame.id)
+				}
+			})
+			if let .Some(ch) = *targetCh {
+				_ = ch.TrySend(frame)
+			}
+		}
+	}
+
+	fun sendLogic(self, frameKind: String, name: String, payload: String, timeoutMs: I64) -> CallOutcome ! core.Error {
+		_ = timeoutMs
+		let reqId = (*self.nextReqId).FetchAdd(1) + 1
+		let replyCh = Channel[core.Frame].New(1)
+		let alreadyClosed = box false
+		self.logicState.With((st) => {
+			if st.closed {
+				*alreadyClosed = true
+				return
+			}
+			st.pending.Set(reqId, replyCh)
+		})
+		if *alreadyClosed {
+			return .Err(core.Error.Retryable("client-closed", "logic connection closed"))
+		}
+
+		let startNs = time.NowNanos()
+		if let .Err(e) = self.logicConn.WriteFrame(core.Frame{ kind: frameKind; id: reqId; body: name + "\n" + payload }) {
+			self.logicState.With((st) => {
+				_ = st.pending.Delete(reqId)
+			})
+			return .Err(e)
+		}
+
+		// Event-driven blocking receive: wakes in microseconds on reply or disconnect.
+		match <-replyCh {
+			.Some(f) => {
+				let latUs = (time.NowNanos() - startNs) / 1000
+				.Ok(CallOutcome{ frame: f; latencyMs: latUs / 1000; latencyUs: latUs })
+			}
+			.None => .Err(core.Error.Retryable("conn-closed", "logic reader closed while awaiting " + name))
+		}
+	}
+
+	pub fun SendCmd(self, cmd: String, payload: String) -> CallOutcome ! core.Error {
+		self.sendLogic("cmd", cmd, payload, 15000)
+	}
+
+	pub fun SendQuery(self, qry: String, payload: String) -> CallOutcome ! core.Error {
+		self.sendLogic("query", qry, payload, 15000)
+	}
+
+	pub fun SendAction(self, act: String, payload: String) -> CallOutcome ! core.Error {
+		self.sendLogic("act", act, payload, 15000)
+	}
+
+	/// Event-driven wait for and pop of the first received Server Push frame matching `kind`.
+	pub fun WaitForPush(self, kind: String, timeoutMs: I64) -> ?core.Frame {
+		let startNs = time.NowNanos()
+		let limitNs = timeoutMs * 1000000
+		for true {
+			let found = box Option[core.Frame].None
+			let isClosed = box false
+			self.logicState.With((st) => {
+				*isClosed = st.closed
+				var idx: I64 = 0
+				for idx < st.pushes.Len() {
+					if st.pushes[idx].kind == kind {
+						*found = .Some(st.pushes[idx])
+						let rem: List[core.Frame] = []
+						var j: I64 = 0
+						for j < st.pushes.Len() {
+							if j != idx {
+								rem.Push(st.pushes[j])
+							}
+							j += 1
+						}
+						st.pushes = rem
+						return
+					}
+					idx += 1
+				}
+			})
+			if let .Some(f) = *found {
+				return .Some(f)
+			}
+			if *isClosed { return .None }
+			if timeoutMs > 0 && time.ElapsedNanos(startNs) >= limitNs { return .None }
+			match <-self.pushNotifyCh {
+				.Some(_) => {}
+				.None => return .None
+			}
+		}
+		.None
+	}
+
+	pub fun PushesReceived(self) -> I64 {
+		(*self.pushesReceived).Load()
+	}
+
+	// --- Scene TCP Channel ---
+
+	pub fun ConnectScene(self, sceneGwPort: I64, roomId: I64, hostAddr: String, token: String) -> Unit ! core.Error {
+		self.CloseScene()
+
+		var opts = transport.ConnOptions.Default()
+		opts.readTimeoutMs = 60000
+		opts.writeTimeoutMs = 10000
+		var connOpt = Option[transport.Conn].None
+		var lastErr = core.Error.Retryable("connect", "dial failed")
+		var attempt: I64 = 0
+		for attempt < 5 {
+			match transport.Conn.DialWithOptions("127.0.0.1", sceneGwPort, opts) {
+				.Ok(c) => {
+					connOpt = .Some(c)
+					break
+				}
+				.Err(e) => {
+					lastErr = e
+					attempt += 1
+					time.SleepMillis(20 * attempt)
+				}
+			}
+		}
+		let conn = match connOpt {
+			.Some(c) => c
+			.None => return .Err(lastErr)
+		}
+		let doneCh = Channel[I64].New(1)
+		let notifyCh = Channel[I64].New(1)
+
+		(*self.sceneBoundRoom).Store(0)
+		self.sceneState.With((st) => {
+			st.conn = .Some(conn)
+			st.doneCh = .Some(doneCh)
+			st.notifyCh = .Some(notifyCh)
+			st.seq = 0
+			st.currentRoomId = 0
+			st.sealed = false
+			st.sealedBody = ""
+		})
+
+		let c = self
+		_ = spawn { c.sceneReadLoop(conn, doneCh, notifyCh) }
+
+		let enterBody = hostAddr + "\n" + self.playerId.ToString() + "\n" + token
+		if let .Err(e) = conn.WriteFrame(core.Frame{ kind: "enter"; id: roomId; body: enterBody }) {
+			self.CloseScene()
+			return .Err(e)
+		}
+		if !self.WaitForBoundRoom(roomId, 10000) {
+			self.CloseScene()
+			return .Err(core.Error.Retryable("scene-bind-timeout", "timed out binding room " + roomId.ToString()))
+		}
+		.Ok(.())
+	}
+
+	fun sceneReadLoop(self, conn: transport.Conn, doneCh: Channel[I64], notifyCh: Channel[I64]) {
+		defer {
+			var n = notifyCh
+			n.Close()
+			var d = doneCh
+			d.Close()
+		}
+		for true {
+			let frame = match conn.ReadFrame() {
+				.Ok(f) => f
+				.Err(_) => return
+			}
+			if frame.kind == "bound" {
+				let prev = (*self.sceneBoundRoom).Load()
+				if prev != 0 && prev != frame.id {
+					_ = (*self.sceneHandoffs).FetchAdd(1)
+				}
+				(*self.sceneBoundRoom).Store(frame.id)
+				self.sceneState.With((st) => {
+					st.currentRoomId = frame.id
+					st.seq = 0
+				})
+				_ = notifyCh.TrySend(1)
+			} else if frame.kind == "sealed" {
+				self.sceneState.With((st) => {
+					st.sealed = true
+					st.sealedBody = frame.body
+				})
+				_ = notifyCh.TrySend(1)
+				return
+			} else if frame.kind == "boss_aoe_warn" {
+				_ = (*self.sceneAoeWarns).FetchAdd(1)
+			} else if frame.kind == "aoi_enter" || frame.kind == "aoi_move" || frame.kind == "aoi_leave" {
+				_ = (*self.sceneAoiEvents).FetchAdd(1)
+			} else if frame.kind == "combat_event" {
+				_ = (*self.sceneCombatEvents).FetchAdd(1)
+			}
+		}
+	}
+
+	pub fun SendSceneInput(self, body: String) -> Unit ! core.Error {
+		let connOpt = box Option[transport.Conn].None
+		let seq = box 0
+		self.sceneState.With((st) => {
+			if st.sealed { return }
+			*connOpt = st.conn
+			st.seq += 1
+			*seq = st.seq
+		})
+		match *connOpt {
+			.Some(c) => c.WriteFrame(core.Frame{ kind: "in"; id: *seq; body: body })
+			.None => .Err(core.Error.Retryable("no-scene-conn", "scene connection not open"))
+		}
+	}
+
+	pub fun CurrentRoomId(self) -> I64 {
+		(*self.sceneBoundRoom).Load()
+	}
+
+	pub fun HandoffsCount(self) -> I64 {
+		(*self.sceneHandoffs).Load()
+	}
+
+	pub fun AoeWarnsCount(self) -> I64 {
+		(*self.sceneAoeWarns).Load()
+	}
+
+	pub fun IsSealed(self) -> Bool {
+		let s = box false
+		self.sceneState.With((st) => {
+			*s = st.sealed
+		})
+		*s
+	}
+
+	pub fun WaitForBoundRoom(self, expectedRoomId: I64, timeoutMs: I64) -> Bool {
+		let startNs = time.NowNanos()
+		let limitNs = timeoutMs * 1000000
+		for true {
+			if (*self.sceneBoundRoom).Load() == expectedRoomId { return true }
+			if timeoutMs > 0 && time.ElapsedNanos(startNs) >= limitNs { return false }
+			let nOpt = box Option[Channel[I64]].None
+			self.sceneState.With((st) => {
+				*nOpt = st.notifyCh
+			})
+			match *nOpt {
+				.Some(ch) => match <-ch {
+					.Some(_) => {}
+					.None => return (*self.sceneBoundRoom).Load() == expectedRoomId
+				}
+				.None => return (*self.sceneBoundRoom).Load() == expectedRoomId
+			}
+		}
+		false
+	}
+
+	pub fun WaitForSealed(self, timeoutMs: I64) -> ?String {
+		let startNs = time.NowNanos()
+		let limitNs = timeoutMs * 1000000
+		for true {
+			let res = box Option[String].None
+			let nOpt = box Option[Channel[I64]].None
+			self.sceneState.With((st) => {
+				if st.sealed {
+					*res = .Some(st.sealedBody)
+					return
+				}
+				*nOpt = st.notifyCh
+			})
+			if let .Some(b) = *res {
+				return .Some(b)
+			}
+			if timeoutMs > 0 && time.ElapsedNanos(startNs) >= limitNs { return .None }
+			match *nOpt {
+				.Some(ch) => match <-ch {
+					.Some(_) => {}
+					.None => {
+						let finalRes = box Option[String].None
+						self.sceneState.With((st) => {
+							if st.sealed {
+								*finalRes = .Some(st.sealedBody)
+							}
+						})
+						return *finalRes
+					}
+				}
+				.None => return .None
+			}
+		}
+		.None
+	}
+
+	pub fun CloseScene(self) {
+		let connOpt = box Option[transport.Conn].None
+		let doneOpt = box Option[Channel[I64]].None
+		self.sceneState.With((st) => {
+			*connOpt = st.conn
+			*doneOpt = st.doneCh
+			st.conn = .None
+			st.doneCh = .None
+			st.notifyCh = .None
+		})
+		if let .Some(c) = *connOpt {
+			c.Close()
+		}
+		if let .Some(d) = *doneOpt {
+			_ = <-d
+		}
+	}
+
+	/// Cleanly closes both Scene and Logic connections and waits for reader goroutines to exit.
+	pub fun Close(self) {
+		self.CloseScene()
+		self.logicConn.Close()
+		_ = <-self.logicDone
+	}
+}

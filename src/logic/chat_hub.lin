@@ -1,0 +1,864 @@
+//! Concurrency-safe online/zone directory, injectable server-push hub,
+//! 1-3 player party manager, out-of-band leaderboard projection, and
+//! read-only broadcast mail feed cache.
+//!
+//! Uses separate mutexes (`onlineMu`, `lbMu`, `mailMu`, `partyMu`) and
+//! realm/zone indices to minimize contention under 200+ concurrent players.
+//! All network pushes execute strictly OUTSIDE mutexes.
+
+import line.core
+import line.runtime
+import line_mmo.domain
+import line_mmo.protocol
+import std.json
+import std.strings
+
+pub type PushOneFn = (I64, core.Frame) -> Bool
+pub type PushManyFn = (List[I64], core.Frame) -> I64
+
+pub struct OnlineMember {
+	pub playerId: I64
+	pub realmId: I64
+	pub zoneId: I64
+	pub charName: String
+}
+
+struct RealmPusher {
+	pushOne: PushOneFn
+	pushMany: PushManyFn
+}
+
+struct OnlineState {
+	online: Map[String, OnlineMember]
+	byRealm: Map[I64, Map[I64, Bool]]
+	byZone: Map[String, Map[I64, Bool]]
+	selectedRealms: Map[I64, I64]
+	pushers: Map[I64, RealmPusher]
+	nextSeq: I64
+}
+
+struct CachedLeaderboard {
+	realmId: I64
+	byKey: Map[String, domain.LeaderboardEntry]
+	entryJson: Map[String, String]
+	sortedPower: List[domain.LeaderboardEntry]
+	sortedLevel: List[domain.LeaderboardEntry]
+	dirty: Bool
+	jsonCache: Map[String, String]
+}
+
+fun NewCachedLeaderboard(realmId: I64) -> CachedLeaderboard {
+	CachedLeaderboard{
+		realmId: realmId
+		byKey: [:]
+		entryJson: [:]
+		sortedPower: []
+		sortedLevel: []
+		dirty: false
+		jsonCache: [:]
+	}
+}
+
+fun AppendEscapedJson(sb: StringBuilder, s: String) {
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+}
+
+fun FormatLeaderboardEntryJson(e: domain.LeaderboardEntry) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("{\"realmId\":")
+	sb.AppendI64(e.realmId)
+	sb.Append(",\"playerId\":")
+	sb.AppendI64(e.playerId)
+	sb.Append(",\"name\":\"")
+	AppendEscapedJson(sb, e.name)
+	sb.Append("\",\"job\":\"")
+	AppendEscapedJson(sb, e.job)
+	sb.Append("\",\"level\":")
+	sb.AppendI64(e.level)
+	sb.Append(",\"power\":")
+	sb.AppendI64(e.power)
+	sb.Append("}")
+	sb.Build()
+}
+
+fun UpsertCachedEntry(lb: CachedLeaderboard, ek: String, entry: domain.LeaderboardEntry, preJson: String) -> CachedLeaderboard {
+	if let .Some(cur) = lb.byKey.Get(ek) {
+		if cur.power == entry.power && cur.level == entry.level && cur.name == entry.name && cur.job == entry.job {
+			return lb
+		}
+	}
+	var updated = lb
+	updated.byKey.Set(ek, entry)
+	updated.entryJson.Set(ek, preJson)
+	updated.dirty = true
+	updated.jsonCache = [:]
+	updated
+}
+
+fun EnsureSortedPower(lb: CachedLeaderboard) -> CachedLeaderboard {
+	if !lb.dirty { return lb }
+	var updated = lb
+	let all: List[domain.LeaderboardEntry] = []
+	for e in updated.byKey.Values() {
+		all.Push(e)
+	}
+	updated.sortedPower = domain.SortLeaderboardEntries(all, false, domain.MAX_LEADERBOARD_ENTRIES)
+	updated.sortedLevel = []
+	updated.dirty = false
+	updated
+}
+
+struct LbJsonResult {
+	lb: CachedLeaderboard
+	json: String
+}
+
+fun BuildLeaderboardJson(lb: CachedLeaderboard, sortBy: String, limit: I64) -> LbJsonResult {
+	let byLevel = sortBy == "level"
+	let normSort = if byLevel { "level" } else { "power" }
+	let normLimit = if limit <= 0 || limit > domain.MAX_LEADERBOARD_ENTRIES { domain.MAX_LEADERBOARD_ENTRIES } else { limit }
+	let cacheKey = normSort + ":" + normLimit.ToString()
+
+	var cur = EnsureSortedPower(lb)
+	if let .Some(cached) = cur.jsonCache.Get(cacheKey) {
+		return LbJsonResult{ lb: cur; json: cached }
+	}
+
+	var src = cur.sortedPower
+	if byLevel {
+		if cur.sortedLevel.Len() == 0 && cur.sortedPower.Len() > 0 {
+			cur.sortedLevel = domain.SortLeaderboardEntries(cur.sortedPower, true, domain.MAX_LEADERBOARD_ENTRIES)
+		}
+		src = cur.sortedLevel
+	}
+
+	let count = if normLimit < src.Len() { normLimit } else { src.Len() }
+	let sb = StringBuilder.New()
+	sb.Append("{\"realmId\":")
+	sb.AppendI64(cur.realmId)
+	sb.Append(",\"sortBy\":\"")
+	sb.Append(normSort)
+	sb.Append("\",\"count\":")
+	sb.AppendI64(count)
+	sb.Append(",\"entries\":[")
+	var i: I64 = 0
+	for i < count {
+		if i > 0 {
+			sb.Append(",")
+		}
+		let e = src[i]
+		let ek = OnlineKey(e.realmId, e.playerId)
+		match cur.entryJson.Get(ek) {
+			.Some(js) => sb.Append(js)
+			.None => sb.Append(FormatLeaderboardEntryJson(e))
+		}
+		i += 1
+	}
+	sb.Append("]}")
+	let built = sb.Build()
+	cur.jsonCache.Set(cacheKey, built)
+	LbJsonResult{ lb: cur; json: built }
+}
+
+struct LeaderboardState {
+	realmLbs: Map[I64, CachedLeaderboard]
+	globalLb: CachedLeaderboard
+}
+
+struct MailCacheState {
+	realmMails: Map[I64, List[domain.MailItem]]
+	globalMails: List[domain.MailItem]
+}
+
+struct PartyState {
+	nextPartyId: I64
+	parties: Map[I64, domain.PartyInfo]
+	playerParty: Map[String, I64]
+}
+
+pub struct ChatHub {
+	onlineMu: ^Mutex[OnlineState]
+	lbMu: ^Mutex[LeaderboardState]
+	mailMu: ^Mutex[MailCacheState]
+	partyMu: ^Mutex[PartyState]
+}
+
+fun OnlineKey(realmId: I64, playerId: I64) -> String {
+	realmId.ToString() + ":" + playerId.ToString()
+}
+
+fun ZoneKey(realmId: I64, zoneId: I64) -> String {
+	realmId.ToString() + ":z:" + zoneId.ToString()
+}
+
+fun CloneParty(p: domain.PartyInfo) -> domain.PartyInfo {
+	let ms: List[domain.PartyMember] = []
+	for m in p.members {
+		ms.Push(m)
+	}
+	let invs: List[I64] = []
+	for id in p.invitedIds {
+		invs.Push(id)
+	}
+	domain.PartyInfo{
+		partyId: p.partyId
+		realmId: p.realmId
+		leaderId: p.leaderId
+		members: ms
+		invitedIds: invs
+	}
+}
+
+fun PartyMemberIds(p: domain.PartyInfo) -> List[I64] {
+	let ids: List[I64] = []
+	for m in p.members {
+		ids.Push(m.playerId)
+	}
+	ids
+}
+
+fun EncodePartyPush(action: String, party: ?domain.PartyInfo, partyId: I64) -> String {
+	match party {
+		.Some(p) => {
+			let membersArr: List[^json.JsonValue] = []
+			for m in p.members {
+				membersArr.Push(box json.JsonValue.Obj([protocol.JInt("realmId", m.realmId), protocol.JInt("playerId", m.playerId), protocol.JStr("name", m.name)]))
+			}
+			json.JsonValue.Obj([protocol.JStr("action", action), protocol.JInt("partyId", p.partyId), protocol.JInt("realmId", p.realmId), protocol.JInt("leaderId", p.leaderId), protocol.JVal("members", box json.JsonValue.Arr(membersArr))]).Stringify()
+		}
+		.None => {
+			json.JsonValue.Obj([protocol.JStr("action", action), protocol.JInt("partyId", partyId)]).Stringify()
+		}
+	}
+}
+
+def ChatHub {
+	pub fun New() -> ChatHub {
+		ChatHub{
+			onlineMu: box Mutex[OnlineState].New(OnlineState{
+				online: [:]
+				byRealm: [:]
+				byZone: [:]
+				selectedRealms: [:]
+				pushers: [:]
+				nextSeq: 0
+			})
+			lbMu: box Mutex[LeaderboardState].New(LeaderboardState{ realmLbs: [:]; globalLb: NewCachedLeaderboard(0) })
+			mailMu: box Mutex[MailCacheState].New(MailCacheState{ realmMails: [:]; globalMails: [] })
+			partyMu: box Mutex[PartyState].New(PartyState{ nextPartyId: 0; parties: [:]; playerParty: [:] })
+		}
+	}
+
+	/// Registers the per-realm push sink (e.g. `Scheduler.PushToPlayer` & `PushToPlayers`).
+	pub fun RegisterRealmPusher(self, realmId: I64, pushOne: PushOneFn, pushMany: PushManyFn) {
+		self.onlineMu.With((st) => { st.pushers.Set(realmId, RealmPusher{ pushOne: pushOne; pushMany: pushMany }) })
+	}
+
+	pub fun SetOnline(self, realmId: I64, playerId: I64, charName: String, zoneId: I64) {
+		let ok = OnlineKey(realmId, playerId)
+		let zk = ZoneKey(realmId, zoneId)
+		self.onlineMu.With((st) => {
+			if let .Some(prev) = st.online.Get(ok) {
+				if prev.zoneId != zoneId {
+					let oldZk = ZoneKey(realmId, prev.zoneId)
+					if let .Some(oldSet) = st.byZone.Get(oldZk) {
+						_ = oldSet.Delete(playerId)
+					}
+				}
+			}
+			st.online.Set(ok, OnlineMember{
+				playerId: playerId
+				realmId: realmId
+				zoneId: zoneId
+				charName: charName
+			})
+			let rSet: Map[I64, Bool] = match st.byRealm.Get(realmId) {
+				.Some(s) => s
+				.None => [:]
+			}
+			rSet.Set(playerId, true)
+			st.byRealm.Set(realmId, rSet)
+
+			let zSet: Map[I64, Bool] = match st.byZone.Get(zk) {
+				.Some(s) => s
+				.None => [:]
+			}
+			zSet.Set(playerId, true)
+			st.byZone.Set(zk, zSet)
+		})
+	}
+
+	pub fun SetZone(self, realmId: I64, playerId: I64, zoneId: I64) {
+		let ok = OnlineKey(realmId, playerId)
+		let newZk = ZoneKey(realmId, zoneId)
+		self.onlineMu.With((st) => {
+			if let .Some(m) = st.online.Get(ok) {
+				if m.zoneId != zoneId {
+					let oldZk = ZoneKey(realmId, m.zoneId)
+					if let .Some(oldSet) = st.byZone.Get(oldZk) {
+						_ = oldSet.Delete(playerId)
+					}
+					let zSet: Map[I64, Bool] = match st.byZone.Get(newZk) {
+						.Some(s) => s
+						.None => [:]
+					}
+					zSet.Set(playerId, true)
+					st.byZone.Set(newZk, zSet)
+				}
+				var updated = m
+				updated.zoneId = zoneId
+				st.online.Set(ok, updated)
+			}
+		})
+	}
+
+	pub fun SetOffline(self, realmId: I64, playerId: I64) {
+		let ok = OnlineKey(realmId, playerId)
+		self.onlineMu.With((st) => {
+			if let .Some(m) = st.online.Get(ok) {
+				let zk = ZoneKey(realmId, m.zoneId)
+				if let .Some(zSet) = st.byZone.Get(zk) {
+					_ = zSet.Delete(playerId)
+				}
+			}
+			if let .Some(rSet) = st.byRealm.Get(realmId) {
+				_ = rSet.Delete(playerId)
+			}
+			_ = st.online.Delete(ok)
+		})
+	}
+
+	pub fun SetSelectedRealm(self, playerId: I64, realmId: I64) {
+		self.onlineMu.With((st) => { st.selectedRealms.Set(playerId, realmId) })
+	}
+
+	pub fun GetSelectedRealm(self, playerId: I64) -> I64 {
+		let out = box 0
+		self.onlineMu.With((st) => {
+			*out = st.selectedRealms.Get(playerId) ?? 0
+		})
+		*out
+	}
+
+	pub fun GetOnlineMember(self, realmId: I64, playerId: I64) -> ?OnlineMember {
+		let k = OnlineKey(realmId, playerId)
+		let out = box Option[OnlineMember].None
+		self.onlineMu.With((st) => {
+			*out = st.online.Get(k)
+		})
+		*out
+	}
+
+	pub fun RealmPlayers(self, realmId: I64) -> List[I64] {
+		let out: List[I64] = []
+		self.onlineMu.With((st) => {
+			if let .Some(rSet) = st.byRealm.Get(realmId) {
+				for pid in rSet.Keys() {
+					out.Push(pid)
+				}
+			}
+		})
+		out
+	}
+
+	pub fun ZonePlayers(self, realmId: I64, zoneId: I64) -> List[I64] {
+		let out: List[I64] = []
+		let zk = ZoneKey(realmId, zoneId)
+		self.onlineMu.With((st) => {
+			if let .Some(zSet) = st.byZone.Get(zk) {
+				for pid in zSet.Keys() {
+					out.Push(pid)
+				}
+			}
+		})
+		out
+	}
+
+	// --- Generic Server Push Helpers (strictly outside mutex) ---
+
+	pub fun PushToRealmPlayer(self, realmId: I64, playerId: I64, kind: String, body: String) -> Bool {
+		let pusher = box Option[RealmPusher].None
+		let seq = box 0
+		self.onlineMu.With((st) => {
+			st.nextSeq += 1
+			*seq = st.nextSeq
+			*pusher = st.pushers.Get(realmId)
+		})
+		match *pusher {
+			.Some(p) => p.pushOne(playerId, core.Frame{ kind: kind; id: *seq; body: body })
+			.None => false
+		}
+	}
+
+	pub fun PushToRealmPlayers(self, realmId: I64, playerIds: List[I64], kind: String, body: String) -> I64 {
+		if playerIds.Len() == 0 { return 0 }
+		let pusher = box Option[RealmPusher].None
+		let seq = box 0
+		self.onlineMu.With((st) => {
+			st.nextSeq += 1
+			*seq = st.nextSeq
+			*pusher = st.pushers.Get(realmId)
+		})
+		match *pusher {
+			.Some(p) => p.pushMany(playerIds, core.Frame{ kind: kind; id: *seq; body: body })
+			.None => 0
+		}
+	}
+
+	// --- Out-of-band Leaderboard Projection (lazy-sorted + O(1) JSON cache) ---
+
+	pub fun UpsertLeaderboard(self, realmId: I64, ch: domain.Character) {
+		let ek = OnlineKey(realmId, ch.playerId)
+		let entry = domain.LeaderboardEntry{
+			realmId: realmId
+			playerId: ch.playerId
+			name: ch.name
+			job: ch.job
+			level: ch.level
+			power: ch.power
+		}
+		let preJson = FormatLeaderboardEntryJson(entry)
+		self.lbMu.With((st) => {
+			let curRealm = match st.realmLbs.Get(realmId) {
+				.Some(lb) => lb
+				.None => NewCachedLeaderboard(realmId)
+			}
+			st.realmLbs.Set(realmId, UpsertCachedEntry(curRealm, ek, entry, preJson))
+			st.globalLb = UpsertCachedEntry(st.globalLb, ek, entry, preJson)
+		})
+	}
+
+	pub fun GetRealmLeaderboardJson(self, realmId: I64, sortBy: String, limit: I64) -> String {
+		let out = box ""
+		self.lbMu.With((st) => {
+			let cur = match st.realmLbs.Get(realmId) {
+				.Some(lb) => lb
+				.None => NewCachedLeaderboard(realmId)
+			}
+			let res = BuildLeaderboardJson(cur, sortBy, limit)
+			st.realmLbs.Set(realmId, res.lb)
+			*out = res.json
+		})
+		*out
+	}
+
+	pub fun GetGlobalLeaderboardJson(self, sortBy: String, limit: I64) -> String {
+		let out = box ""
+		self.lbMu.With((st) => {
+			let res = BuildLeaderboardJson(st.globalLb, sortBy, limit)
+			st.globalLb = res.lb
+			*out = res.json
+		})
+		*out
+	}
+
+	pub fun SnapshotRealmLeaderboard(self, realmId: I64) -> domain.Leaderboard {
+		let out = box domain.Leaderboard{ realmId: realmId; entries: [] }
+		self.lbMu.With((st) => {
+			if let .Some(lb) = st.realmLbs.Get(realmId) {
+				let sorted = EnsureSortedPower(lb)
+				st.realmLbs.Set(realmId, sorted)
+				let copy: List[domain.LeaderboardEntry] = []
+				for e in sorted.sortedPower {
+					copy.Push(e)
+				}
+				*out = domain.Leaderboard{ realmId: realmId; entries: copy }
+			}
+		})
+		*out
+	}
+
+	pub fun SnapshotGlobalLeaderboard(self) -> domain.Leaderboard {
+		let out = box domain.Leaderboard{ realmId: 0; entries: [] }
+		self.lbMu.With((st) => {
+			let sorted = EnsureSortedPower(st.globalLb)
+			st.globalLb = sorted
+			let copy: List[domain.LeaderboardEntry] = []
+			for e in sorted.sortedPower {
+				copy.Push(e)
+			}
+			*out = domain.Leaderboard{ realmId: 0; entries: copy }
+		})
+		*out
+	}
+
+	// --- Immutable Broadcast Mail Feed Cache (avoids Mailbox lock on mail_sync) ---
+
+	pub fun RecordRealmMail(self, realmId: I64, mail: domain.MailItem) {
+		self.mailMu.With((st) => {
+			let list: List[domain.MailItem] = match st.realmMails.Get(realmId) {
+				.Some(existing) => existing
+				.None => []
+			}
+			for m in list {
+				if m.mailId == mail.mailId { return }
+			}
+			list.Push(mail)
+			st.realmMails.Set(realmId, list)
+		})
+	}
+
+	pub fun RecordGlobalMail(self, mail: domain.MailItem) {
+		self.mailMu.With((st) => {
+			for m in st.globalMails {
+				if m.mailId == mail.mailId { return }
+			}
+			st.globalMails.Push(mail)
+		})
+	}
+
+	pub fun RealmMailsAfter(self, realmId: I64, lastId: I64) -> List[domain.MailItem] {
+		let out: List[domain.MailItem] = []
+		self.mailMu.With((st) => {
+			if let .Some(list) = st.realmMails.Get(realmId) {
+				for m in list {
+					if m.mailId > lastId {
+						out.Push(m)
+					}
+				}
+			}
+		})
+		out
+	}
+
+	pub fun GlobalMailsAfter(self, lastId: I64) -> List[domain.MailItem] {
+		let out: List[domain.MailItem] = []
+		self.mailMu.With((st) => {
+			for m in st.globalMails {
+				if m.mailId > lastId {
+					out.Push(m)
+				}
+			}
+		})
+		out
+	}
+
+	/// Hydrates cached broadcast mail feeds from durable `Store` (useful on process restart).
+	pub fun HydrateMailFeeds(self, realmId: I64, store: runtime.Store) -> Unit ! core.Error {
+		let snaps = try store.ReadEntities([domain.RealmMailFeedKey(realmId), domain.GlobalMailFeedKey()])
+		let rCodec = domain.MailFeedCodec(domain.KIND_REALM_MAIL)
+		let gCodec = domain.MailFeedCodec(domain.KIND_GLOBAL_MAIL)
+		if snaps.Len() >= 1 && snaps[0].exists {
+			let rf = try rCodec.decode(snaps[0].data)
+			for m in rf.mails {
+				self.RecordRealmMail(realmId, m)
+			}
+		}
+		if snaps.Len() >= 2 && snaps[1].exists {
+			let gf = try gCodec.decode(snaps[1].data)
+			for m in gf.mails {
+				self.RecordGlobalMail(m)
+			}
+		}
+		.Ok(.())
+	}
+
+	// --- 1-3 Player Party System (pushes strictly outside mutex) ---
+
+	pub fun CreateParty(self, realmId: I64, leaderId: I64, leaderName: String) -> domain.PartyInfo ! core.Error {
+		let pk = OnlineKey(realmId, leaderId)
+		let err = box Option[core.Error].None
+		let created = box Option[domain.PartyInfo].None
+
+		self.partyMu.With((st) => {
+			if let .Some(_) = st.playerParty.Get(pk) {
+				*err = .Some(core.Error.Rejected("already-in-party", "player already in a party"))
+				return
+			}
+			st.nextPartyId += 1
+			let pid = st.nextPartyId
+			let p = domain.PartyInfo{
+				partyId: pid
+				realmId: realmId
+				leaderId: leaderId
+				members: [domain.PartyMember{ realmId: realmId; playerId: leaderId; name: leaderName }]
+				invitedIds: []
+			}
+			st.parties.Set(pid, p)
+			st.playerParty.Set(pk, pid)
+			*created = .Some(CloneParty(p))
+		})
+
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		let info = match *created {
+			.Some(p) => p
+			.None => return .Err(core.Error.Internal("party-create", "missing created party"))
+		}
+		_ = self.PushToRealmPlayers(realmId, PartyMemberIds(info), protocol.PUSH_PARTY_UPDATE, EncodePartyPush("created", .Some(info), info.partyId))
+		.Ok(info)
+	}
+
+	pub fun InviteToParty(self, realmId: I64, leaderId: I64, targetId: I64) -> domain.PartyInfo ! core.Error {
+		if targetId <= 0 || targetId == leaderId {
+			return .Err(core.Error.Invalid("party-invite", "invalid target player"))
+		}
+		let pk = OnlineKey(realmId, leaderId)
+		let err = box Option[core.Error].None
+		let updated = box Option[domain.PartyInfo].None
+
+		self.partyMu.With((st) => {
+			let partyId = match st.playerParty.Get(pk) {
+				.Some(id) => id
+				.None => {
+					*err = .Some(core.Error.Rejected("not-in-party", "sender is not in a party"))
+					return
+				}
+			}
+			var p = match st.parties.Get(partyId) {
+				.Some(v) => v
+				.None => {
+					*err = .Some(core.Error.Rejected("party-not-found", "party missing"))
+					return
+				}
+			}
+			if p.leaderId != leaderId {
+				*err = .Some(core.Error.Rejected("not-party-leader", "only party leader can invite"))
+				return
+			}
+			if p.members.Len() >= domain.MAX_PARTY_MEMBERS {
+				*err = .Some(core.Error.Rejected("party-full", "party is already full (max 3)"))
+				return
+			}
+			for m in p.members {
+				if m.playerId == targetId {
+					*err = .Some(core.Error.Rejected("already-member", "target already in party"))
+					return
+				}
+			}
+			var alreadyInvited = false
+			for inv in p.invitedIds {
+				if inv == targetId {
+					alreadyInvited = true
+					break
+				}
+			}
+			if !alreadyInvited {
+				p.invitedIds.Push(targetId)
+				st.parties.Set(partyId, p)
+			}
+			*updated = .Some(CloneParty(p))
+		})
+
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		let info = match *updated {
+			.Some(p) => p
+			.None => return .Err(core.Error.Internal("party-invite", "missing party"))
+		}
+		_ = self.PushToRealmPlayer(realmId, targetId, protocol.PUSH_PARTY_UPDATE, EncodePartyPush("invited", .Some(info), info.partyId))
+		.Ok(info)
+	}
+
+	pub fun JoinParty(self, realmId: I64, playerId: I64, playerName: String, partyId: I64) -> domain.PartyInfo ! core.Error {
+		if partyId <= 0 {
+			return .Err(core.Error.Invalid("party-id", "partyId must be positive"))
+		}
+		let pk = OnlineKey(realmId, playerId)
+		let err = box Option[core.Error].None
+		let updated = box Option[domain.PartyInfo].None
+
+		self.partyMu.With((st) => {
+			if let .Some(_) = st.playerParty.Get(pk) {
+				*err = .Some(core.Error.Rejected("already-in-party", "player already in a party"))
+				return
+			}
+			var p = match st.parties.Get(partyId) {
+				.Some(v) => v
+				.None => {
+					*err = .Some(core.Error.Rejected("party-not-found", "party does not exist"))
+					return
+				}
+			}
+			if p.realmId != realmId {
+				*err = .Some(core.Error.Rejected("wrong-realm", "party belongs to another realm"))
+				return
+			}
+			if p.members.Len() >= domain.MAX_PARTY_MEMBERS {
+				*err = .Some(core.Error.Rejected("party-full", "party is full (max 3)"))
+				return
+			}
+			p.members.Push(domain.PartyMember{ realmId: realmId; playerId: playerId; name: playerName })
+			let remInvs: List[I64] = []
+			for inv in p.invitedIds {
+				if inv != playerId {
+					remInvs.Push(inv)
+				}
+			}
+			p.invitedIds = remInvs
+			st.parties.Set(partyId, p)
+			st.playerParty.Set(pk, partyId)
+			*updated = .Some(CloneParty(p))
+		})
+
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		let info = match *updated {
+			.Some(p) => p
+			.None => return .Err(core.Error.Internal("party-join", "missing party"))
+		}
+		_ = self.PushToRealmPlayers(realmId, PartyMemberIds(info), protocol.PUSH_PARTY_UPDATE, EncodePartyPush("joined", .Some(info), info.partyId))
+		.Ok(info)
+	}
+
+	pub fun LeaveParty(self, realmId: I64, playerId: I64) -> ?domain.PartyInfo ! core.Error {
+		let pk = OnlineKey(realmId, playerId)
+		let err = box Option[core.Error].None
+		let remaining = box Option[domain.PartyInfo].None
+		let leftPartyId = box 0
+
+		self.partyMu.With((st) => {
+			let partyId = match st.playerParty.Get(pk) {
+				.Some(id) => id
+				.None => {
+					*err = .Some(core.Error.Rejected("not-in-party", "player is not in a party"))
+					return
+				}
+			}
+			*leftPartyId = partyId
+			_ = st.playerParty.Delete(pk)
+			var p = match st.parties.Get(partyId) {
+				.Some(v) => v
+				.None => return
+			}
+			let nextMembers: List[domain.PartyMember] = []
+			for m in p.members {
+				if m.playerId != playerId {
+					nextMembers.Push(m)
+				}
+			}
+			if nextMembers.Len() == 0 {
+				_ = st.parties.Delete(partyId)
+				return
+			}
+			p.members = nextMembers
+			if p.leaderId == playerId {
+				p.leaderId = nextMembers[0].playerId
+			}
+			st.parties.Set(partyId, p)
+			*remaining = .Some(CloneParty(p))
+		})
+
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		match *remaining {
+			.Some(info) => {
+				_ = self.PushToRealmPlayers(realmId, PartyMemberIds(info), protocol.PUSH_PARTY_UPDATE, EncodePartyPush("left", .Some(info), info.partyId))
+				.Ok(.Some(info))
+			}
+			.None => {
+				_ = self.PushToRealmPlayer(realmId, playerId, protocol.PUSH_PARTY_UPDATE, EncodePartyPush("disbanded", .None, *leftPartyId))
+				.Ok(.None)
+			}
+		}
+	}
+
+	pub fun TransferPartyLeader(self, realmId: I64, leaderId: I64, newLeaderId: I64) -> domain.PartyInfo ! core.Error {
+		if newLeaderId <= 0 || newLeaderId == leaderId {
+			return .Err(core.Error.Invalid("party-leader", "invalid newLeaderId"))
+		}
+		let pk = OnlineKey(realmId, leaderId)
+		let err = box Option[core.Error].None
+		let updated = box Option[domain.PartyInfo].None
+
+		self.partyMu.With((st) => {
+			let partyId = match st.playerParty.Get(pk) {
+				.Some(id) => id
+				.None => {
+					*err = .Some(core.Error.Rejected("not-in-party", "player is not in a party"))
+					return
+				}
+			}
+			var p = match st.parties.Get(partyId) {
+				.Some(v) => v
+				.None => {
+					*err = .Some(core.Error.Rejected("party-not-found", "party missing"))
+					return
+				}
+			}
+			if p.leaderId != leaderId {
+				*err = .Some(core.Error.Rejected("not-party-leader", "only party leader can transfer leadership"))
+				return
+			}
+			var found = false
+			for m in p.members {
+				if m.playerId == newLeaderId {
+					found = true
+					break
+				}
+			}
+			if !found {
+				*err = .Some(core.Error.Rejected("target-not-in-party", "new leader is not a party member"))
+				return
+			}
+			p.leaderId = newLeaderId
+			st.parties.Set(partyId, p)
+			*updated = .Some(CloneParty(p))
+		})
+
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		let info = match *updated {
+			.Some(p) => p
+			.None => return .Err(core.Error.Internal("party-transfer", "missing party"))
+		}
+		_ = self.PushToRealmPlayers(realmId, PartyMemberIds(info), protocol.PUSH_PARTY_UPDATE, EncodePartyPush("leader_changed", .Some(info), info.partyId))
+		.Ok(info)
+	}
+
+	pub fun GetPlayerParty(self, realmId: I64, playerId: I64) -> ?domain.PartyInfo {
+		let pk = OnlineKey(realmId, playerId)
+		let out = box Option[domain.PartyInfo].None
+		self.partyMu.With((st) => {
+			if let .Some(pid) = st.playerParty.Get(pk) {
+				if let .Some(p) = st.parties.Get(pid) {
+					*out = .Some(CloneParty(p))
+				}
+			}
+		})
+		*out
+	}
+
+	// --- 3-Tier Chat Push (strictly outside mutex) ---
+
+	pub fun SendPrivate(self, realmId: I64, fromPlayerId: I64, fromName: String, targetPlayerId: I64, message: String) -> Bool {
+		let body = protocol.EncodeChatPushPayload("private", realmId, 0, fromPlayerId, fromName, targetPlayerId, message)
+		self.PushToRealmPlayer(realmId, targetPlayerId, protocol.PUSH_CHAT_PRIVATE, body)
+	}
+
+	pub fun SendZone(self, realmId: I64, zoneId: I64, fromPlayerId: I64, fromName: String, message: String) -> I64 {
+		let targets = self.ZonePlayers(realmId, zoneId)
+		if targets.Len() == 0 { return 0 }
+		let body = protocol.EncodeChatPushPayload("zone", realmId, zoneId, fromPlayerId, fromName, 0, message)
+		self.PushToRealmPlayers(realmId, targets, protocol.PUSH_CHAT_ZONE, body)
+	}
+
+	pub fun SendWorld(self, realmId: I64, fromPlayerId: I64, fromName: String, message: String) -> I64 {
+		let targets = self.RealmPlayers(realmId)
+		if targets.Len() == 0 { return 0 }
+		let body = protocol.EncodeChatPushPayload("world", realmId, 0, fromPlayerId, fromName, 0, message)
+		self.PushToRealmPlayers(realmId, targets, protocol.PUSH_CHAT_WORLD, body)
+	}
+}
