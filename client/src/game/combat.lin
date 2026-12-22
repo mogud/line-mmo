@@ -14,7 +14,7 @@ def Session {
 		var target = if skill == 4 { self.pid } else { self.Closest(false, Reach(skill)) }
 		if let .Some(a) = self.people.Get(aim) {
 			if a.raw.hp > 0 && a.raw.room == self.scene && a.raw.kind == 0 == (skill == 4) {
-				if play.DistSq(self.me.raw.x, self.me.raw.y, a.raw.x, a.raw.y) <= Reach(skill) * Reach(skill) {
+				if play.DistSq(self.me.raw.x, self.me.raw.y, a.raw.x, a.raw.y) <= Reach(skill) * Reach(skill) && (!self.World() || play.ClearLine(self.me.raw.x, self.me.raw.y, a.raw.x, a.raw.y, false)) {
 					target = aim
 				} else if skill == 4 {
 					if pressed {

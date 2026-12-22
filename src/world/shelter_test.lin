@@ -4,6 +4,51 @@ import mmo_shared as play
 import std.testing
 
 @Test
+fun TestPlaySpawnsAndPursuit(t: ^testing.Test) {
+	let ids: Map[I64, Bool] = [:]
+	for zone in [1001, 1002, 1003, 1004] {
+		let spawns = PlaySpawns(zone)
+		t.Assert(spawns.Len() > 80, "missing outer camps")
+		for m in spawns {
+			t.Assert(!ids.Has(m.id), "duplicate monster")
+			ids.Set(m.id, true)
+			t.Equal(play.Zone(m.x, m.y), zone)
+			t.Assert(!play.Blocked(m.x, m.y), "spawn in a building or tree")
+		}
+	}
+	let cx = play.SiteX(1) - 82
+	let cy = play.SiteY(1) - 42
+	// The player is in melee range, but directly behind the wall.
+	let y = cy - 26
+	t.Assert(InRange(cx, cy + 26, cx, y, MONSTER_MELEE_RANGE) && !play.ClearLine(cx, cy + 26, cx, y, false), "wall fixture")
+	for dt in [10, 20, 33] {
+		var chase = Pursuit.New(cx, cy + 26)
+		var now = 0
+		var around = false
+		var arrived = false
+		for now < 5500 {
+			now += dt
+			let step = match chase.Seek(cx, y, now, dt) {
+				.Some(pt) => pt
+				.None => {
+					t.Fail("no pursuit route")
+					return
+				}
+			}
+			t.Assert(!play.Blocked(step.x, step.y), "chase crossed a wall")
+			if step.x < cx - 46 || step.x > cx + 46 {
+				around = true
+			}
+			if play.DistSq(step.x, step.y, cx, y) < 4 {
+				arrived = true
+				break
+			}
+		}
+		t.Assert(around && arrived, "chase must round the lodge")
+	}
+}
+
+@Test
 fun TestShelterUnlockAndRest(t: ^testing.Test) {
 	let field = PlayField.New()
 	let x = play.SiteX(1)

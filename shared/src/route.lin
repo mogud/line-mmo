@@ -1,0 +1,269 @@
+//! Global field routes, including across scene-host boundaries. Short trips
+//! have a line-of-sight fast path. Longer trips use an eight-neighbor grid.
+
+import core.math
+
+const STRIDE: I64 = 12
+const COLS: I64 = WORLD_SIZE / STRIDE
+
+struct Visit {
+	cell: I64
+	cost: I64
+	rank: I64
+}
+
+struct Trace {
+	parent: I64
+	cost: I64
+}
+
+fun Enqueue(heap: List[Visit], item: Visit) {
+	var i = heap.Len()
+	heap.Push(item)
+	for i > 0 {
+		let parent = (i - 1) / 2
+		if heap[parent].rank <= item.rank { break }
+		heap.Swap(parent, i)
+		i = parent
+	}
+}
+
+fun Dequeue(heap: List[Visit]) -> Visit {
+	let hit = heap[0]
+	heap.Swap(0, heap.Len() - 1)
+	_ = heap.Pop()
+	var i = 0
+	for i * 2 + 1 < heap.Len() {
+		var child = 2 * i + 1
+		if child + 1 < heap.Len() && heap[child + 1].rank < heap[child].rank {
+			child += 1
+		}
+		if heap[i].rank <= heap[child].rank { break }
+		heap.Swap(i, child)
+		i = child
+	}
+	hit
+}
+
+fun CenterOf(cell: I64) -> Point {
+	Point{
+		x: cell % COLS * STRIDE + STRIDE / 2
+		y: cell / COLS * STRIDE + STRIDE / 2
+	}
+}
+
+// A manually steered character may stand right next to a wall. Only use a
+// grid entry that can actually be reached from that side of the wall.
+fun Anchor(p: Point) -> I64 {
+	var cell = -1
+	var best = WORLD_SIZE * WORLD_SIZE
+	var dy = -3
+	for dy <= 3 {
+		var dx = -3
+		for dx <= 3 {
+			let i = p.x / STRIDE + dx
+			let j = p.y / STRIDE + dy
+			dx += 1
+			if i < 0 || j < 0 || i >= COLS || j >= COLS { continue }
+			let q = CenterOf(j * COLS + i)
+			let d = DistSq(p.x, p.y, q.x, q.y)
+			if d < best && Ground(q.x, q.y) == 0 && ClearLine(p.x, p.y, q.x, q.y, false) {
+				cell = j * COLS + i
+				best = d
+			}
+		}
+		dy += 1
+	}
+	cell
+}
+
+fun Corners(steps: Map[I64, Trace], cell: I64, from: Point, goal: Point) -> List[Point] {
+	let reverse = [goal]
+	var node = cell
+	for node >= 0 {
+		reverse.Push(CenterOf(node))
+		node = match steps.Get(node) {
+			.Some(v) => v.parent
+			.None => -1
+		}
+	}
+	let path: List[Point] = []
+	var p = from
+	var i = reverse.Len() - 1
+	for i >= 0 {
+		// Bound shortcut scans along long straight roads. Never smooth
+		// through a corner that the actual movement sweep would reject.
+		var k = i
+		for k > 0 && i - k < 48 {
+			let q = reverse[k - 1]
+			if !ClearLine(p.x, p.y, q.x, q.y, true) { break }
+			k -= 1
+		}
+		let next = reverse[k]
+		if !ClearLine(p.x, p.y, next.x, next.y, false) { return [] }
+		if p.x != next.x || p.y != next.y || k == 0 {
+			path.Push(next)
+		}
+		p = next
+		i = k - 1
+	}
+	path
+}
+
+fun Leg(x: I64, y: I64, goal: Point) -> List[Point] {
+	if ClearLine(x, y, goal.x, goal.y, true) { return [goal] }
+	if DistSq(x, y, goal.x, goal.y) < 80 * 80 && ClearLine(x, y, goal.x, goal.y, false) {
+		return [goal]
+	}
+	let from = Point{ x: x; y: y }
+	let first = Anchor(from)
+	let end = Anchor(goal)
+	if first < 0 || end < 0 { return [] }
+	let heap: List[Visit] = []
+	let steps: Map[I64, Trace] = [:]
+	steps.Set(first, Trace{ parent: -1; cost: 0 })
+	Enqueue(heap, Visit{ cell: first; cost: 0; rank: 0 })
+	// A modest heuristic weight favors following the destination across
+	// long diagonals. Bound work per request, including unreachable clicks.
+	for heap.Len() > 0 && steps.Len() < 16000 {
+		let cur = Dequeue(heap)
+		if cur.cell == end { return Corners(steps, end, from, goal) }
+		if let .Some(prev) = steps.Get(cur.cell) {
+			if prev.cost < cur.cost { continue }
+		}
+		let p = CenterOf(cur.cell)
+		var d = 0
+		for d < 9 {
+			let dx = d % 3 - 1
+			let dy = d / 3 - 1
+			d += 1
+			if dx == 0 && dy == 0 { continue }
+			let qx = p.x + dx * STRIDE
+			let qy = p.y + dy * STRIDE
+			if Ground(qx, qy) != 0 { continue }
+			let diagonal = dx != 0 && dy != 0
+			if diagonal && (Ground(p.x, qy) != 0 || Ground(qx, p.y) != 0) { continue }
+			let j = cur.cell + dy * COLS + dx
+			let cost = cur.cost + (if diagonal { 14 } else { 10 })
+			if let .Some(prev) = steps.Get(j) {
+				if prev.cost <= cost { continue }
+			}
+			let ax = math.AbsI64(end % COLS - j % COLS)
+			let ay = math.AbsI64(end / COLS - j / COLS)
+			let h = math.MaxI64(ax, ay) * 10 + math.MinI64(ax, ay) * 4
+			steps.Set(j, Trace{ parent: cur.cell; cost: cost })
+			Enqueue(heap, Visit{ cell: j; cost: cost; rank: cost * 5 + h * 6 })
+		}
+	}
+	[]
+}
+
+// Keep a long journey to a windlight on the camp road. A route that happens
+// to skirt a roof on the far side of the road would otherwise miss the rest
+// and discovery circle. Arbitrary ground clicks still go straight to the goal.
+pub fun PlotRoute(x: I64, y: I64, tx: I64, ty: I64) -> List[Point] {
+	let goal = WalkablePoint(tx, ty)
+	let length2 = DistSq(x, y, goal.x, goal.y)
+	if length2 < 800 * 800 || !IsLight(SiteAt(goal.x, goal.y)) {
+		return Leg(x, y, goal)
+	}
+	let dx = goal.x - x
+	let dy = goal.y - y
+	let via: List[Point] = []
+	var id = 0
+	for id < SITE_COUNT {
+		let site = id
+		id += 1
+		if IsLight(site) { continue }
+		let p = Point{ x: SiteX(site); y: SiteY(site) + 22 }
+		let projection = (p.x - x) * dx + (p.y - y) * dy
+		if projection <= 0 || projection >= length2 || DistSq(x, y, p.x, p.y) < 120 * 120 {
+			continue
+		}
+		let cross = (p.x - x) * dy - (p.y - y) * dx
+		if cross * cross > 80 * 80 * length2 { continue }
+		var j = via.Len()
+		via.Push(p)
+		for j > 0 && DistSq(x, y, p.x, p.y) < DistSq(x, y, via[j - 1].x, via[j - 1].y) {
+			via.Swap(j - 1, j)
+			j -= 1
+		}
+	}
+	via.Push(goal)
+	let path: List[Point] = []
+	var last = Point{ x: x; y: y }
+	for stop in via {
+		let leg = Leg(last.x, last.y, stop)
+		if leg.Len() == 0 { return [] }
+		for p in leg {
+			path.Push(p)
+		}
+		last = stop
+	}
+	path
+}
+
+// Owned by one traveler. A moving ally is sampled periodically. A stationary
+// destination keeps the same route across region handoffs.
+pub struct Route {
+	pub points: List[Point]
+	pub index: I64 = 0
+	goalX: I64 = -1
+	goalY: I64 = -1
+	plannedAt: I64 = 0
+	progressAt: I64 = 0
+	progressX: I64 = 0
+	progressY: I64 = 0
+}
+
+def Route {
+	pub fun New() -> Route {
+		Route{ points: [] }
+	}
+
+	pub fun Plan(var self, x: I64, y: I64, tx: I64, ty: I64, now: I64) {
+		self.points = PlotRoute(x, y, tx, ty)
+		self.index = 0
+		self.goalX = tx
+		self.goalY = ty
+		self.plannedAt = now
+		self.progressAt = now
+		self.progressX = x
+		self.progressY = y
+	}
+
+	// A pinned map marker is advisory. Recompute from the player's new
+	// position without steering them back to a corner they already passed.
+	pub fun Guide(var self, x: I64, y: I64, tx: I64, ty: I64, now: I64) {
+		if now - self.plannedAt >= 180 && DistSq(x, y, self.progressX, self.progressY) >= 20 * 20 {
+			self.Plan(x, y, tx, ty, now)
+		}
+	}
+
+	pub fun Next(var self, x: I64, y: I64, tx: I64, ty: I64, now: I64) -> ?Point {
+		let moved = DistSq(tx, ty, self.goalX, self.goalY)
+		let age = now - self.plannedAt
+		let stalled = now - self.progressAt > 360
+		if self.points.Len() == 0 || stalled || moved > 0 && (age >= 300 || moved > 100 * 100) {
+			self.Plan(x, y, tx, ty, now)
+		}
+		if self.points.Len() == 0 { return .None }
+		if DistSq(x, y, self.progressX, self.progressY) >= 6 * 6 {
+			self.progressAt = now
+			self.progressX = x
+			self.progressY = y
+		}
+		for self.index + 1 < self.points.Len() {
+			let here = self.points[self.index]
+			let next = self.points[self.index + 1]
+			let d = DistSq(x, y, here.x, here.y)
+			if d > 16 * 16 || d > 4 * 4 && !ClearLine(x, y, next.x, next.y, true) { break }
+			self.index += 1
+		}
+		let step = self.points[self.index]
+		if self.index + 1 == self.points.Len() && moved > 0 && ClearLine(x, y, tx, ty, false) {
+			return .Some(Point{ x: tx; y: ty })
+		}
+		.Some(step)
+	}
+}

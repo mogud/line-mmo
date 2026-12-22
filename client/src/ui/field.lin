@@ -30,7 +30,8 @@ fun MiniMap(c: engine.Canvas, g: ^game.Session) {
 	let y = 18
 	let w = 182
 	Panel(c, x, y, w, 216)
-	c.Text(play.ZoneName(g.area), x + 15, y + 10, 21, view.Hue(g.area))
+	view.Crest(c, g.area, x + 25, y + 21, 28, 255)
+	c.Text(play.ZoneName(g.area), x + 44, y + 10, 20, view.Hue(g.area))
 	Key(c, x + 140, y + 10, 26, "M")
 	let size = w - 18
 	let radius = 430
@@ -39,6 +40,9 @@ fun MiniMap(c: engine.Canvas, g: ^game.Session) {
 	let u = x + 9
 	let v = y + 41
 	c.Tile(c.chart, left * 1200 / play.WORLD_SIZE, top * 1200 / play.WORLD_SIZE, radius * 2400 / play.WORLD_SIZE, radius * 2400 / play.WORLD_SIZE, u, v, size, size, 0xbed3dc)
+	if g.marker {
+		RouteDots(c, g, u, v, size, 2 * radius, left, top)
+	}
 	var j = -1
 	for j < play.SITE_COUNT {
 		let id = j
@@ -126,8 +130,9 @@ fun Regions(c: engine.Canvas, g: ^game.Session) {
 	c.Box(x - 150, 49, 54, 1, engine.Alpha(0xe8d29b, a))
 	c.Box(x + 96, 49, 54, 1, engine.Alpha(0xe8d29b, a))
 	let s = play.ZoneName(g.area)
-	c.Center(s, x + 1, 35, 31, engine.Alpha(DARK, a))
-	c.Center(s, x, 33, 31, engine.Alpha(IVORY, a))
+	view.Crest(c, g.area, x - 66, 49, 37, a)
+	c.Center(s, x + 20, 35, 31, engine.Alpha(DARK, a))
+	c.Center(s, x + 19, 33, 31, engine.Alpha(IVORY, a))
 }
 
 fun Facts(c: engine.Canvas, g: ^game.Session) {
@@ -143,6 +148,69 @@ fun Facts(c: engine.Canvas, g: ^game.Session) {
 }
 
 def Hud {
+	// The first camp and first windlight are optional, visible goals. The
+	// suggestion disappears once the player has unlocked their companion.
+	fun Suggestion(self, g: ^game.Session) -> I64 {
+		if self.navigate || self.chase != 0 || g.marker || play.LightCount(g.journal) > 0 {
+			return -1
+		}
+		if g.journal == 0 { return (*g).NextSite(false) }
+		play.Light(g.area)
+	}
+
+	fun Destination(self, g: ^game.Session) -> String {
+		if self.navigate && self.buddy != 0 { return play.PlayerName(self.buddy) }
+		let id = play.SiteAt(g.markerX, g.markerY)
+		if id >= 0 || play.AtGate(g.markerX, g.markerY) { return game.SiteName(id) }
+		"地图标记"
+	}
+
+	// Keep the name and remaining walking distance below the minimap.
+	// Floating labels at a fixed radius can hide a keeper or an enemy.
+	fun Directions(var self, c: engine.Canvas, g: ^game.Session, enabled: Bool) {
+		let x = c.w - 202
+		let y = 243
+		let site = self.Suggestion(g)
+		if !g.marker && site < 0 { return }
+		let over = enabled && c.Over(x, y, 182, 65)
+		let tint = if self.buddy > 0 { TEAL } else { GOLD }
+		c.Box(x, y, 182, 65, engine.Alpha(if over { 0x224451 } else { DARK }, 222))
+		c.Box(x, y, 3, 65, tint)
+		Token(c, if site >= 0 { SiteIcon(g, site) } else { 5 }, x + 20, y + 19, 27)
+		c.Text(if site >= 0 { game.SiteName(site) } else { self.Destination(g) }, x + 37, y + 9, 18, tint)
+		if g.marker {
+			c.Right((*g).DistanceLeft().ToString() + " m", x + 170, y + 10, 16, IVORY)
+		}
+		let label = if site >= 0 {
+			if play.IsLight(site) {
+				"点亮首盏风灯"
+			} else {
+				"探访附近营地"
+			}
+		} else if !self.navigate {
+			"手动标记"
+		} else if self.buddy > 0 {
+			"跟随中"
+		} else {
+			"自动行走"
+		}
+		c.Text(label, x + 14, y + 37, 16, if over { IVORY } else { MUTED })
+		c.Right(if self.navigate { "取消" } else { "出发" }, x + 170, y + 37, 16, if over { GOLD } else { TEAL })
+		if over && c.click {
+			if site >= 0 {
+				self.Go(g, site)
+				return
+			}
+			if self.navigate {
+				self.CancelWalk(g)
+				(*g).Move(0, 0, false)
+			} else {
+				self.Mark(g, g.markerX, g.markerY, true)
+			}
+			(*g).Cue("ui")
+		}
+	}
+
 	fun Field(var self, c: engine.Canvas, g: ^game.Session, enabled: Bool) {
 		if (*g).World() {
 			MiniMap(c, g)
@@ -208,27 +276,8 @@ def Hud {
 			c.Box(x, y, 3, 35, GOLD)
 			c.Center(g.notice, c.w / 2, y + 6, 19, IVORY)
 		}
-		if g.marker && (*g).World() {
-			let vx = g.markerX - (*g).X()
-			let vy = g.markerY - (*g).Y()
-			let length = math.Sqrt((vx * vx + vy * vy) as F64)
-			if length > 65.0 {
-				let x = c.w / 2 + engine.Round(vx as F64 * 239.0 / length)
-				let y = c.h / 2 + engine.Round(vy as F64 * 145.0 / length)
-				let id = play.SiteAt(g.markerX, g.markerY)
-				let name = if self.navigate && self.buddy != 0 {
-					play.PlayerName(self.buddy) + "   "
-				} else if id >= 0 || play.AtGate(g.markerX, g.markerY) {
-					game.SiteName(id) + "   "
-				} else {
-					""
-				}
-				let title = name + (length as I64).ToString() + " m"
-				let w = c.Measure(title, 17) + 18
-				Token(c, 5, x, y, 24)
-				c.Box(x - w / 2, y + 14, w, 26, engine.Alpha(DARK, 211))
-				c.Center(title, x, y + 17, 17, 0xffecab)
-			}
+		if (*g).World() {
+			self.Directions(c, g, enabled)
 		}
 		if self.typing {
 			let s = "世界   " + String.Join(self.typed, "") + "|"

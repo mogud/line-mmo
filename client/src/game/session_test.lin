@@ -27,14 +27,17 @@ fun WaitFor(g: ^Session, predicate: () -> Bool, ms: I64) -> Bool {
 
 fun Approach(g: ^Session, x: I64, y: I64, ms: I64) -> Bool {
 	let start = time.NowNanos()
+	var path = play.Route.New()
 	for time.ElapsedNanos(start) < ms * 1000000 && !g.disconnected {
-		let dx = x - (*g).X()
-		let dy = y - (*g).Y()
-		if dx * dx + dy * dy < 130 {
+		if play.DistSq(x, y, (*g).X(), (*g).Y()) < 130 {
 			Frame(g, 0, 0, false)
 			return true
 		}
-		Frame(g, dx, dy, false)
+		let p = match path.Next((*g).X(), (*g).Y(), x, y, g.now) {
+			.Some(waypoint) => waypoint
+			.None => return false
+		}
+		Frame(g, p.x - (*g).X(), p.y - (*g).Y(), false)
 	}
 	false
 }

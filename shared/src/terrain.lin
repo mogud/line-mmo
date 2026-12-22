@@ -1,0 +1,63 @@
+//! Foot-level field collision. The two executables embed the same mask, baked
+//! from the scenery by client/tools/terrain.cjs. Rooms use global coordinates.
+
+import core.math
+
+@Embed("terrain.bin")
+const TERRAIN: Slice[U8]
+
+pub struct Point {
+	pub x: I64
+	pub y: I64
+}
+
+fun Ground(x: I64, y: I64) -> I64 {
+	if x < 0 || y < 0 || x >= WORLD_SIZE || y >= WORLD_SIZE { return 3 }
+	let cell = y / 4 * (WORLD_SIZE / 4) + x / 4
+	let bits = TERRAIN[cell / 4] as I64
+	let shift = cell % 4 * 2
+	bits >> shift & 3
+}
+
+pub fun Blocked(x: I64, y: I64) -> Bool {
+	Ground(x, y) & 1 != 0
+}
+
+// A click on a trunk or house snaps to the nearest usable footing. The
+// largest solid is a 94 x 40 lodge. Search outward only for blocked points.
+pub fun WalkablePoint(x: I64, y: I64) -> Point {
+	let u = math.ClampI64(x, 0, WORLD_SIZE - 1)
+	let v = math.ClampI64(y, 0, WORLD_SIZE - 1)
+	var point = Point{ x: u; y: v }
+	if !Blocked(u, v) { return point }
+	var best = WORLD_SIZE * WORLD_SIZE
+	var j = v - 64
+	for j <= v + 64 {
+		var i = u - 64
+		for i <= u + 64 {
+			let d = DistSq(u, v, i, j)
+			if d < best && Ground(i, j) == 0 {
+				point = Point{ x: i; y: j }
+				best = d
+			}
+			i += 4
+		}
+		j += 4
+	}
+	point
+}
+
+// Test at half the cell width. Planned shortcuts use the wider mask so
+// rounding a turn or correcting a network snapshot won't clip the corner.
+pub fun ClearLine(x: I64, y: I64, tx: I64, ty: I64, wide: Bool) -> Bool {
+	let mask = if wide { 2 } else { 1 }
+	let dx = tx - x
+	let dy = ty - y
+	let n = (math.MaxI64(math.AbsI64(dx), math.AbsI64(dy)) + 1) / 2
+	var i = 0
+	for i < n {
+		if Ground(x + dx * i / n, y + dy * i / n) & mask != 0 { return false }
+		i += 1
+	}
+	Ground(tx, ty) & mask == 0
+}

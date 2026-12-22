@@ -70,7 +70,7 @@ def Session {
 		}
 		auth.Step(self.now - t, self.Instance())
 		auth.recovery = math.MaxI64(0, self.Cool(5))
-		if snap || a.hp == 0 || play.DistSq(auth.X(), auth.Y(), self.X(), self.Y()) > 170 * 170 {
+		if snap || a.hp == 0 || play.DistSq(auth.X(), auth.Y(), self.X(), self.Y()) > 170 * 170 || self.World() && !play.ClearLine(self.X(), self.Y(), auth.X(), auth.Y(), false) {
 			self.predicted = auth
 			self.residualX = 0.0
 			self.residualY = 0.0
@@ -96,6 +96,7 @@ def Session {
 			} else {
 				self.people = [:]
 				self.marker = false
+				self.route = play.Route.New()
 				self.discovery = -1
 				self.effects = []
 				self.boundAt = self.now
@@ -152,6 +153,8 @@ def Session {
 				(*a).raw = row
 				self.me = a
 				if revived {
+					self.marker = false
+					self.route = play.Route.New()
 					self.unsent = true
 					self.boundAt = self.now
 				}
@@ -190,8 +193,12 @@ def Session {
 	pub fun Advance(var self, elapsed: I64) {
 		if self.Ready() {
 			let blend = math.Min(1.0, elapsed as F64 / 95.0)
-			self.predicted.x += self.residualX * blend
-			self.predicted.y += self.residualY * blend
+			let cx = self.residualX * blend
+			let cy = self.residualY * blend
+			if !self.World() || play.ClearLine(self.X(), self.Y(), math.Round(self.predicted.x + cx) as I64, math.Round(self.predicted.y + cy) as I64, false) {
+				self.predicted.x += cx
+				self.predicted.y += cy
+			}
 			self.residualX *= 1.0 - blend
 			self.residualY *= 1.0 - blend
 			let ox = self.me.x
@@ -225,7 +232,7 @@ def Session {
 			self.area = zone
 			self.changedAt = self.now
 		}
-		if self.marker && play.DistSq(self.X(), self.Y(), self.markerX, self.markerY) < 55 * 55 {
+		if self.marker && play.DistSq(self.X(), self.Y(), self.markerX, self.markerY) < 55 * 55 && play.ClearLine(self.X(), self.Y(), self.markerX, self.markerY, false) {
 			self.marker = false
 		}
 	}

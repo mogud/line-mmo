@@ -19,6 +19,7 @@ struct Tour {
 	leg: I64 = 0
 	stop: I64 = 0
 	pathShot: Bool = false
+	lodge: Bool = false
 	companionShot: Bool = false
 	intro: I64 = 0
 	frames: I64 = 0
@@ -136,9 +137,23 @@ def Tour {
 			}
 			3 => {
 				if age < 1780 { return }
+				if !self.lodge {
+					(*hud).Mark(g, play.SiteX(1) - 82, play.SiteY(1) - 97, true)
+					self.lodge = true
+					self.snap = "detour"
+					return
+				}
+				(*hud).Follow(g)
+				if hud.navigate { return }
 				(*hud).Go(g, 0)
+				(*hud).Toggle(g, "map")
+				self.snap = "route"
 			}
 			4 => {
+				if hud.panel == "map" {
+					if age < 1450 { return }
+					(*hud).Toggle(g, "map")
+				}
 				(*hud).Follow(g)
 				let target = [0, 6, 18, 12]
 				let shots = ["windlight", "amber", "frost", "violet"]

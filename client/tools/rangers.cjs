@@ -277,9 +277,51 @@ function mark(id){
   diamond(0,0,14,'#2edcc0');diamond(0,0,9,white);diamond(0,0,5,'#166456')
  }
 }
+// The field banners and map labels carry the same four heraldic devices.
+// Keep their silhouettes distinct even when viewed without the region tint.
+function crest(z){
+ const colors=[
+  ['#15443e','#33a56e','#abec72'],['#682e35','#ec612a','#ffb932'],
+  ['#452666','#af71f0','#f6afff'],['#195286','#55c9ee','#c4ffff']
+ ][z];
+ const [ground,mid,high]=colors;
+ oval(0,0,15,15,ink);oval(0,-1,14,14,gold);oval(0,-1,13,13,sun);
+ oval(0,0,13,13,ground);oval(0,-1,11,11,ink);oval(0,0,11,11,ground);
+ if(z===0){
+  box(-1,4,3,6,sun);
+  for(const [y,r] of [[7,9],[2,7],[-3,5]]){
+   poly(ink,-r-1,y+1,0,y-9,r+1,y+1);
+   poly(mid,-r,y,0,y-8,r,y);poly(high,-r,y,0,y-8,1,y-2);
+   line(-r+2,y-2,-1,y-8,white)
+  }
+ }else if(z===1){
+  for(const d of [-1,1]){
+   poly(d<0?high:mid,0,-12,3*d,-5,5*d,-7,4*d,-1,9*d,-5,9*d,0,11*d,0,6*d,5,8*d,7,0,6);
+   line(0,4,6*d,0,d<0?mid:high);
+  }
+  line(0,-6,0,9,sun);line(0,6,-1,10,white,2)
+ }else if(z===2){
+  for(const d of [-1,1]){
+   poly(mid,0,-2,6*d,-7,10*d,-7,9*d,-1,5*d,2,7*d,6,4*d,9,d,4);
+   poly(high,d,0,7*d,-6,9*d,-6,4*d,0);diamond(6*d,-2,2,white);
+   diamond(4*d,5,2,sun);line(d,-4,4*d,-8,white)
+  }
+  oval(0,0,1,5,white);diamond(0,-3,3,sun)
+ }else{
+  for(let i=0;i<6;i++){
+   const a=i*pi/3+pi/2;
+   const p=(x,y=0)=>[x*cos(a)-y*sin(a),x*sin(a)+y*cos(a)];
+   line(0,0,...p(10),high,2);
+   for(const d of [-1,1])line(...p(5),...p(8,3*d),high);
+   diamond(...p(10),2,white)
+  }
+  diamond(0,0,5,white);diamond(0,0,3,mid)
+ }
+}
 function travelers(){
  const s=sheet(384,288);
  for(let z=0;z<4;z++){
+  at(336,z*32+16,()=>crest(z));
   for(let f=0;f<4;f++)at(f*48+22,z*48+43,()=>keeper(z,f));
   for(let f=0;f<4;f++)at(192+f*32+16,z*32+16,()=>moth(f,houses[z]));
  }

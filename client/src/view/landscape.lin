@@ -85,6 +85,8 @@ fun Prop(c: engine.Canvas, cam: Camera, g: ^game.Session, p: engine.Prop) {
 	c.Tile(c.props, id % 8 * 128, id / 8 * 144, 128, 144, x - width / 2, y - cam.Size(128), width, height, engine.Alpha(tint, alpha))
 	if id >= 28 {
 		Chimney(c, cam, p, g.now)
+	} else if id >= 16 && id < 20 {
+		Crest(c, 1001 + id - 16, x + cam.Size(16), y - cam.Size(37), cam.Size(24), alpha)
 	} else if id == 21 || id == 23 {
 		let time = g.now + p.y * 23
 		let u = if id == 23 { x + cam.Size(12) } else { x }

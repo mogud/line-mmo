@@ -132,6 +132,7 @@ enum GhostOp {
 
 struct LiveMonster {
 	cfg: MonsterSpawn
+	pursuit: Pursuit
 	x: I64
 	y: I64
 	hp: I64
@@ -269,6 +270,7 @@ def OpenWorldZone {
 			mCfg.defense = defVal
 			monsters.Set(m.id, LiveMonster{
 				cfg: mCfg
+				pursuit: Pursuit.New(m.x, m.y)
 				x: m.x
 				y: m.y
 				hp: m.maxHp
@@ -691,7 +693,7 @@ def OpenWorldZone {
 					if targetP.hp <= 0 {
 						return .Err(core.Error.Rejected("target-dead", "cannot heal dead ally"))
 					}
-					if !InRange(zp.x, zp.y, targetP.x, targetP.y, spec.range) {
+					if !InRange(zp.x, zp.y, targetP.x, targetP.y, spec.range) || playable && !play.ClearLine(zp.x, zp.y, targetP.x, targetP.y, false) {
 						return .Err(core.Error.Rejected("out-of-range", "target out of range"))
 					}
 					let healAmt = targetP.stats.maxHp * spec.healMaxHpPct / 100
@@ -727,6 +729,7 @@ def OpenWorldZone {
 						if let .Some(lm) = monsters.Get(mid) {
 							if lm.aiState == AI_DEAD || lm.hp <= 0 { continue }
 							if !InRange(zp.x, zp.y, lm.x, lm.y, spec.range) { continue }
+							if playable && !play.ClearLine(zp.x, zp.y, lm.x, lm.y, false) { continue }
 							*rngSeed += 1
 							let calc = ComputeSkillDamage(zp.stats.atk, spec.atkPct, lm.cfg.defense, zp.stats.critRatePct, *rngSeed)
 							let out = ApplyDamage(lm.hp, lm.effects, calc.amount, calc.crit, curNow)
@@ -763,7 +766,7 @@ def OpenWorldZone {
 				if lm.aiState == AI_DEAD || lm.hp <= 0 {
 					return .Err(core.Error.Rejected("monster-dead", "monster already defeated"))
 				}
-				if !InRange(zp.x, zp.y, lm.x, lm.y, spec.range) {
+				if !InRange(zp.x, zp.y, lm.x, lm.y, spec.range) || playable && !play.ClearLine(zp.x, zp.y, lm.x, lm.y, false) {
 					return .Err(core.Error.Rejected("out-of-range", "monster out of skill range"))
 				}
 				(*zp.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
@@ -886,6 +889,9 @@ def OpenWorldZone {
 								m.aiState = AI_IDLE
 								m.x = m.cfg.x
 								m.y = m.cfg.y
+								if playable {
+									m.pursuit = Pursuit.New(m.x, m.y)
+								}
 								m.hp = m.cfg.maxHp
 								m.targetPlayerId = 0
 								m.respawnAtMs = 0
@@ -912,6 +918,9 @@ def OpenWorldZone {
 						if m.aiState == AI_LEASH {
 							m.x = m.cfg.x
 							m.y = m.cfg.y
+							if playable {
+								m.pursuit = Pursuit.New(m.x, m.y)
+							}
 							m.hp = m.cfg.maxHp
 							m.targetPlayerId = 0
 							let emptyThreat: Map[I64, I64] = [:]
@@ -983,7 +992,7 @@ def OpenWorldZone {
 							continue
 						}
 
-						if InRange(m.x, m.y, targetP.x, targetP.y, MONSTER_MELEE_RANGE) {
+						if InRange(m.x, m.y, targetP.x, targetP.y, MONSTER_MELEE_RANGE) && (!playable || play.ClearLine(m.x, m.y, targetP.x, targetP.y, false)) {
 							if elapsedMs >= m.nextAttackMs {
 								m.nextAttackMs = elapsedMs + MONSTER_ATTACK_CD_MS
 								*rngSeed += 1
@@ -1006,7 +1015,18 @@ def OpenWorldZone {
 								}
 							}
 						} else {
-							let nextPt = StepToward(m.x, m.y, targetP.x, targetP.y, moveStep)
+							let nextPt = if playable {
+								match m.pursuit.Seek(targetP.x, targetP.y, elapsedMs, deltaMs) {
+									.Some(p) => p
+									.None => {
+										m.aiState = AI_LEASH
+										monsters.Set(mid, m)
+										continue
+									}
+								}
+							} else {
+								StepToward(m.x, m.y, targetP.x, targetP.y, moveStep)
+							}
 							if playable && (nextPt.x < self.cfg.minX + 60 || nextPt.y < self.cfg.minY + 60 || nextPt.x > self.cfg.maxX - 60 || nextPt.y > self.cfg.maxY - 60) {
 								m.aiState = AI_LEASH
 							} else {

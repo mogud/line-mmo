@@ -54,15 +54,52 @@ def Motion {
 		true
 	}
 
+	// Sweep a dash as well as a regular step. Resolve the axes separately
+	// to allow sliding along a wall without moving through a thin tree.
+	fun Sweep(var self, vx: F64, vy: F64) {
+		if vx == 0.0 && vy == 0.0 { return }
+		let count = 1 + (math.Max(math.Abs(vx), math.Abs(vy)) / 2.0) as I64
+		let sx = vx / count as F64
+		let sy = vy / count as F64
+		let limit = (WORLD_SIZE - 1) as F64
+		var i = 0
+		for i < count {
+			let x = math.Clamp(self.x + sx, 0.0, limit)
+			let y = math.Clamp(self.y + sy, 0.0, limit)
+			if !Blocked(math.Round(x) as I64, self.Y()) {
+				self.x = x
+			}
+			if !Blocked(self.X(), math.Round(y) as I64) {
+				self.y = y
+			}
+			i += 1
+		}
+	}
+
+	// A pursuing actor can move less than a world unit per room tick.
+	// Keep its fractional position between snapshots, including on diagonals.
+	pub fun Approach(var self, point: Point, distance: F64) {
+		let dx = point.x as F64 - self.x
+		let dy = point.y as F64 - self.y
+		let length = math.Sqrt(dx * dx + dy * dy)
+		if length == 0.0 || distance <= 0.0 { return }
+		let ratio = math.Min(1.0, distance / length)
+		self.Sweep(dx * ratio, dy * ratio)
+	}
+
 	pub fun Step(var self, elapsedMs: I64, dungeon: Bool) {
 		if elapsedMs <= 0 { return }
 		let fast = math.MinI64(elapsedMs, self.boost)
 		let normal = math.MaxI64(0, math.MinI64(elapsedMs, self.lease) - fast)
 		let stride = (normal * WALK_SPEED) as F64 / 1000.0
 		let jump = (fast * DASH_RANGE) as F64 / DASH_MS as F64
-		let limit = if dungeon { DUNGEON_EDGE as F64 } else { (WORLD_SIZE - 1) as F64 }
-		self.x = math.Clamp(self.x + self.dx * stride + self.dashX * jump, 0.0, limit)
-		self.y = math.Clamp(self.y + self.dy * stride + self.dashY * jump, 0.0, limit)
+		if dungeon {
+			self.x = math.Clamp(self.x + self.dx * stride + self.dashX * jump, 0.0, DUNGEON_EDGE as F64)
+			self.y = math.Clamp(self.y + self.dy * stride + self.dashY * jump, 0.0, DUNGEON_EDGE as F64)
+		} else {
+			self.Sweep(self.dashX * jump, self.dashY * jump)
+			self.Sweep(self.dx * stride, self.dy * stride)
+		}
 		self.boost -= fast
 		self.recovery = math.MaxI64(0, self.recovery - elapsedMs)
 		self.lease = math.MaxI64(0, self.lease - elapsedMs)

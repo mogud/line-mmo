@@ -14,24 +14,46 @@ fun SiteIcon(g: ^game.Session, id: I64) -> I64 {
 	(if play.IsLight(id) { 2 } else { 0 }) + (if play.Visited(g.journal, id) { 1 } else { 0 })
 }
 
-fun Dotted(c: engine.Canvas, x: I64, y: I64, u: I64, v: I64, tick: I64) {
-	let n = math.MaxI64(1, math.Sqrt(play.DistSq(x, y, u, v) as F64) as I64 / 10)
-	var i = tick / 49 % 10
-	for i < n * 10 {
-		let a = x + (u - x) * i / (n * 10)
-		let b = y + (v - y) * i / (n * 10)
-		c.Dot(a, b, 3, DARK)
-		c.Dot(a, b, 2, GOLD)
-		i += 10
+fun RouteDots(c: engine.Canvas, g: ^game.Session, u: I64, v: I64, width: I64, span: I64, left: I64, top: I64) {
+	var x = u + ((*g).X() - left) * width / span
+	var y = v + ((*g).Y() - top) * width / span
+	var i = 0
+	var offset = g.now / 55 % 8
+	let bottom = v + width - (if span == play.WORLD_SIZE { 4 } else { 23 })
+	for true {
+		let p = match (*g).GuidePoint(i) {
+			.Some(q) => q
+			.None => break
+		}
+		let tx = u + (p.x - left) * width / span
+		let ty = v + (p.y - top) * width / span
+		let length = math.Sqrt(play.DistSq(x, y, tx, ty) as F64) as I64
+		for offset < length {
+			let a = x + (tx - x) * offset / length
+			let b = y + (ty - y) * offset / length
+			if a > u + 3 && a < u + width - 3 && b > v + 3 && b < bottom {
+				c.Dot(a, b, 3, DARK)
+				c.Dot(a, b, 2, GOLD)
+			}
+			offset += 8
+		}
+		offset -= length
+		x = tx
+		y = ty
+		i += 1
 	}
 }
 
-fun MapTitle(c: engine.Canvas, x: I64, y: I64, s: String) {
-	let w = c.Measure(s, 20) + 32
+fun MapTitle(c: engine.Canvas, x: I64, y: I64, s: String, zone: I64) {
+	let icon = if zone > 0 { 32 } else { 0 }
+	let w = c.Measure(s, 20) + 32 + icon
 	c.Box(x - w / 2, y - 5, w, 32, engine.Alpha(DARK, 219))
 	c.Box(x - w / 2 + 5, y - 5, w - 10, 1, COPPER)
 	c.Box(x - w / 2 + 5, y + 26, w - 10, 1, COPPER)
-	c.Center(s, x, y, 20, IVORY)
+	if zone > 0 {
+		view.Crest(c, zone, x - w / 2 + 23, y + 10, 28, 255)
+	}
+	c.Center(s, x + icon / 2, y, 20, IVORY)
 }
 
 def Hud {
@@ -58,12 +80,13 @@ def Hud {
 		if g.marker {
 			let tx = u + g.markerX * w / play.WORLD_SIZE
 			let ty = v + g.markerY * w / play.WORLD_SIZE
-			Dotted(c, px, py, tx, ty, g.now)
+			RouteDots(c, g, u, v, w, play.WORLD_SIZE, 0, 0)
+			c.Ring(tx, ty, 23 + g.now / 160 % 4, 2, GOLD)
 			Token(c, 5, tx, ty, 29)
 		}
 		for z in [1001, 1002, 1003, 1004] {
 			let sx = u + (if z % 2 == 1 { 164 } else { 436 })
-			MapTitle(c, sx, if z < 1003 { v + 25 } else { v + w - 45 }, play.ZoneName(z))
+			MapTitle(c, sx, if z < 1003 { v + 25 } else { v + w - 45 }, play.ZoneName(z), z)
 		}
 		var hover = -2
 		var id = -1
@@ -141,8 +164,15 @@ def Hud {
 		if Button(c, r, y + 495, width, 45, "前往中央遗迹", true) {
 			self.Go(g, -1)
 		}
-		c.Text("点选地标自动行走，方向键接管", r, y + 566, 17, IVORY)
-		c.Text("空地左键标记，右键前往", r, y + 595, 17, MUTED)
+		if g.marker {
+			Token(c, 5, r + 13, y + 575, 28)
+			c.Text(self.Destination(g), r + 31, y + 564, 19, GOLD)
+			c.Right((*g).DistanceLeft().ToString() + " m", r + width, y + 565, 18, IVORY)
+			c.Text(if self.navigate { "关闭行图继续，方向键接管" } else { "右键前往，或关闭行图后点出发" }, r, y + 595, 17, MUTED)
+		} else {
+			c.Text("点选地标自动行走，方向键接管", r, y + 566, 17, IVORY)
+			c.Text("空地左键标记，右键前往", r, y + 595, 17, MUTED)
+		}
 		if c.Over(u, v, w, w) {
 			let gx = (c.mx - u) * 10
 			let gy = (c.my - v) * 10
@@ -154,7 +184,7 @@ def Hud {
 				} else {
 					"   探索"
 				})
-				MapTitle(c, math.ClampI64(c.mx, u + 100, u + w - 100), if c.my > v + 64 { c.my - 54 } else { c.my + 29 }, title)
+				MapTitle(c, math.ClampI64(c.mx, u + 100, u + w - 100), if c.my > v + 64 { c.my - 54 } else { c.my + 29 }, title, 0)
 				if c.click || c.rl.IsMouseButtonPressed(1) {
 					self.Go(g, hover)
 				}

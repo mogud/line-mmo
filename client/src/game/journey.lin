@@ -1,5 +1,6 @@
 //! Navigation and the journal are views of the last authoritative field frame.
 
+import core.math
 import mmo_shared as play
 
 pub fun KeeperName(zone: I64) -> String {
@@ -42,6 +43,36 @@ pub fun SiteName(id: I64) -> String {
 }
 
 def Session {
+	// One live polyline drives the field arrows, both maps and the distance
+	// label. The last point follows the marker between party route updates.
+	pub fun GuidePoint(self, offset: I64) -> ?play.Point {
+		if !self.marker { return .None }
+		let k = self.route.index + offset
+		if k + 1 < self.route.points.Len() { return .Some(self.route.points[k]) }
+		if offset == 0 || k + 1 == self.route.points.Len() {
+			return .Some(play.Point{ x: self.markerX; y: self.markerY })
+		}
+		.None
+	}
+
+	pub fun DistanceLeft(self) -> I64 {
+		var x = self.X()
+		var y = self.Y()
+		var total = 0.0
+		var i = 0
+		for true {
+			let p = match self.GuidePoint(i) {
+				.Some(q) => q
+				.None => break
+			}
+			total += math.Sqrt(play.DistSq(x, y, p.x, p.y) as F64)
+			x = p.x
+			y = p.y
+			i += 1
+		}
+		math.Round(total) as I64
+	}
+
 	fun UpdateJournal(var self, row: play.Actor, reset: Bool) {
 		if self.journal == row.journal { return }
 		let before = self.journal

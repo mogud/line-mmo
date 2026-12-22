@@ -63,7 +63,7 @@ fun TestPartyRouteAcrossHosts(t: ^testing.Test) {
 	}
 	(*second).Go(b, 1)
 	(*second).Background(b)
-	t.Assert(!second.navigate && b.dx == 0 && b.dy == 0, "background must cancel ordinary auto-walk")
+	t.Assert(!second.navigate && !b.marker && b.dx == 0 && b.dy == 0, "background must cancel ordinary auto-walk")
 	(*a).Invite(b.pid)
 	t.Assert(RunParty(sessions, huds, 2500, () => b.invite > 0), "party invitation")
 	(*b).Join()
@@ -91,4 +91,65 @@ fun TestPartyRouteAcrossHosts(t: ^testing.Test) {
 	(*b).Leave()
 	t.Assert(RunParty(sessions, huds, 2400, () => b.party == 0 && !b.people.Has(a.pid) && !second.navigate && !a.people.Has(b.pid)), "leaving clears shared positions and cancels follow")
 	t.Assert(!b.marker && second.buddy == 0, "no stale route")
+}
+
+@Test
+fun TestRouteAroundLodge(t: ^testing.Test) {
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let g = game.Session.New(app.Port(), 1)
+	defer {
+		(*g).Close()
+	}
+	let hud = box Hud.New()
+	let team = [g]
+	let inputs = [hud]
+	if !RunParty(team, inputs, 4000, () => (*g).World()) {
+		t.Fail("world " + g.error)
+		return
+	}
+	t.Equal((*hud).Suggestion(g), 1)
+	let x = play.SiteX(1) - 82
+	let y = play.SiteY(1) - 42
+	(*hud).Mark(g, x, y, true)
+	t.Assert(!play.Blocked(g.markerX, g.markerY) && g.markerY != y, "click inside house")
+	(*hud).Mark(g, x, y + 55, true)
+	if !RunParty(team, inputs, 7100, () => !hud.navigate && play.DistSq(g.me.raw.x, g.me.raw.y, x, y + 55) < 100) {
+		t.Fail("reach front of lodge " + g.error)
+		return
+	}
+	let started = g.now
+	t.Equal((*hud).Suggestion(g), 0)
+	(*g).Move(0, -1, true)
+	t.Assert(RunParty(team, inputs, 1300, () => {
+		t.Assert(!play.Blocked((*g).X(), (*g).Y()) && !play.Blocked(g.me.raw.x, g.me.raw.y), "inside wall")
+		return g.now - started >= 640
+	}), "dash timeout")
+	t.Assert(g.me.raw.y > y && g.me.raw.y < y + 32 && (*g).Cool(5) > 0, "server should stop dash at wall")
+	t.Assert(math.AbsI64((*g).Y() - g.me.raw.y) <= 2, "prediction diverged at wall")
+	(*hud).Mark(g, x, y - 55, true)
+	t.Assert(g.route.points.Len() >= 3 && (*g).DistanceLeft() > 125, "expected a detour")
+	(*hud).Toggle(g, "map")
+	t.Assert(hud.navigate && g.marker && hud.panel == "map", "preview must preserve the route")
+	(*hud).Toggle(g, "map")
+	let side = box false
+	if !RunParty(team, inputs, 4100, () => {
+		t.Assert(!play.Blocked((*g).X(), (*g).Y()) && !play.Blocked(g.me.raw.x, g.me.raw.y), "walked into wall")
+		if math.AbsI64(g.me.raw.x - x) > 46 {
+			*side = true
+		}
+		return !hud.navigate && play.DistSq(g.me.raw.x, g.me.raw.y, x, y - 55) < 100
+	}) {
+		t.Fail("detour " + (*g).X().ToString() + " " + (*g).Y().ToString() + " " + g.notice)
+		return
+	}
+	t.Assert(*side && !g.marker, "did not walk around the lodge")
 }

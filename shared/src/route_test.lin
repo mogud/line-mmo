@@ -1,0 +1,96 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+import std.time
+
+// Run the same steering and collision integration as the client. Vary the
+// time step so an exact hit on the waypoint is not required to make a turn.
+fun WalkRoute(from: Point, goal: Point) -> Bool {
+	var traveler = Motion.Spawn(from.x, from.y)
+	var route = Route.New()
+	var elapsed = 0
+	let frames = [16, 17, 18, 33, 16, 50, 20, 14]
+	var frame = 0
+	for elapsed < 72000 {
+		let x = traveler.X()
+		let y = traveler.Y()
+		if Blocked(x, y) { return false }
+		if DistSq(x, y, goal.x, goal.y) <= 7 * 7 { return true }
+		let q = match route.Next(x, y, goal.x, goal.y, elapsed) {
+			.Some(v) => v
+			.None => return false
+		}
+		_ = traveler.Steer(q.x - x, q.y - y, false)
+		let dt = frames[frame % frames.Len()]
+		traveler.Step(dt, false)
+		frame += 1
+		elapsed += dt
+	}
+	Println("stuck at " + traveler.X().ToString() + "," + traveler.Y().ToString() + " waypoint " + route.index.ToString())
+	false
+}
+
+@Test
+fun TestSolidFootprintsAndDash(t: ^testing.Test) {
+	t.Equal(TERRAIN.Len(), WORLD_SIZE * WORLD_SIZE / 64)
+	let x = SiteX(1) - 82
+	let y = SiteY(1) - 42
+	t.Assert(Blocked(x, y) && !Blocked(x, y + 36), "lodge wall and doorway")
+	let landing = WalkablePoint(x, y)
+	t.Assert(!Blocked(landing.x, landing.y), "blocked target must snap outside")
+	for ms in [10, 20, DASH_MS] {
+		var m = Motion.Spawn(x, y + 49)
+		t.Assert(m.Steer(0, -1, true))
+		var elapsed = 0
+		for elapsed < DASH_MS {
+			m.Step(ms, false)
+			elapsed += ms
+		}
+		t.Assert(!Blocked(m.X(), m.Y()) && m.Y() > y && m.Y() < y + 33, "dash crossed a wall")
+		let before = m.X()
+		_ = m.Steer(1, -1, false)
+		m.Step(120, false)
+		t.Assert(m.X() > before && !Blocked(m.X(), m.Y()), "sliding along a wall")
+	}
+	t.Assert(!ClearLine(CENTER, CENTER, SiteX(18), SiteY(18), false), "fixture should cross trees")
+	t.Assert(!ClearLine(SiteX(1), SiteY(1) + 22, SiteX(7), SiteY(7) + 22, false), "fixture should cross a lodge")
+	t.Assert(!Blocked(START_X, START_Y) && !Blocked(CENTER, CENTER), "arrival sites")
+}
+
+@Test
+fun TestAllFieldRoutes(t: ^testing.Test) {
+	let destinations = [Point{ x: CENTER; y: CENTER }]
+	var id = 0
+	for id < SITE_COUNT {
+		let x = SiteX(id)
+		let y = SiteY(id)
+		t.Assert(!Blocked(x, y) && !Blocked(x, y + 22), "respawn site " + id.ToString())
+		destinations.Push(Point{ x: x; y: y + (if IsLight(id) { 45 } else { 22 }) })
+		id += 1
+	}
+	var count = 0
+	var peak = 0
+	for a in destinations {
+		for b in destinations {
+			if a.x == b.x && a.y == b.y { continue }
+			let t0 = time.NowNanos()
+			let path = PlotRoute(a.x, a.y, b.x, b.y)
+			let us = time.ElapsedNanos(t0) / 1000
+			if us > peak {
+				peak = us
+			}
+			let label = a.x.ToString() + "," + a.y.ToString() + " to " + b.x.ToString() + "," + b.y.ToString()
+			t.Assert(path.Len() > 0, "no path " + label)
+			var last = a
+			for p in path {
+				t.Assert(ClearLine(last.x, last.y, p.x, p.y, false), "blocked leg " + label)
+				last = p
+			}
+			t.Assert(last.x == b.x && last.y == b.y, "wrong endpoint " + label)
+			t.Assert(WalkRoute(a, b), "could not walk " + label)
+			count += 1
+		}
+	}
+	Println("Field routes " + count.ToString() + " peak_us=" + peak.ToString())
+}

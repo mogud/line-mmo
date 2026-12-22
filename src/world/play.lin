@@ -6,6 +6,26 @@ import line.core
 import mmo_shared as play
 import std.strings
 
+struct Pursuit {
+	route: play.Route
+	feet: play.Motion
+}
+
+def Pursuit {
+	fun New(x: I64, y: I64) -> Pursuit {
+		Pursuit{ route: play.Route.New(); feet: play.Motion.Spawn(x, y) }
+	}
+
+	fun Seek(var self, x: I64, y: I64, now: I64, dt: I64) -> ?Point2D {
+		let waypoint = match self.route.Next(self.feet.X(), self.feet.Y(), x, y, now) {
+			.Some(p) => p
+			.None => return .None
+		}
+		self.feet.Approach(waypoint, (MONSTER_MOVE_SPEED * dt) as F64 / 1000.0)
+		.Some(Point2D{ x: self.feet.X(); y: self.feet.Y() })
+	}
+}
+
 struct Drive {
 	motion: play.Motion
 	ack: I64 = 0
@@ -272,11 +292,12 @@ pub fun PlaySpawns(zone: I64) -> List[MonsterSpawn] {
 	for offset in offsets {
 		let x = if zone == ZONE_NE_ROOM_ID || zone == ZONE_SE_ROOM_ID { play.CENTER + offset.x - 1 } else { play.CENTER - offset.x }
 		let y = if zone == ZONE_SW_ROOM_ID || zone == ZONE_SE_ROOM_ID { play.CENTER + offset.y - 1 } else { play.CENTER - offset.y }
+		let at = play.WalkablePoint(x, y)
 		let elite = i == 4 || i == 10 || i >= 17 && i % 7 == 0
 		list.Push(MonsterSpawn{
 			id: 5000 + (zone - 1001) * 100 + i + 1
-			x: x
-			y: y
+			x: at.x
+			y: at.y
 			maxHp: if elite { 370 } else { 145 + 18 * (i % 3) }
 			atk: if elite { 45 } else { 27 + i % 4 }
 			defense: if elite { 10 } else { 5 }

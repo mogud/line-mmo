@@ -30,6 +30,9 @@ pub unsafe fun Blit(tex: raylib.Texture, src: raylib.Rectangle, dst: raylib.Rect
 @Extern("DrawRing", lib: "raylib")
 pub unsafe fun DrawRing(center: raylib.Vector2, inner: F32, outer: F32, start: F32, end: F32, segments: I32, color: raylib.Color)
 
+@Extern("DrawLineEx", lib: "raylib")
+unsafe fun DrawStroke(start: raylib.Vector2, end: raylib.Vector2, width: F32, color: raylib.Color)
+
 @Extern("LoadCodepoints", lib: "raylib")
 unsafe fun LoadCodepoints(text: *U8, count: *I32) -> *I32
 

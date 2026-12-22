@@ -18,7 +18,7 @@ fun Greeting(zone: I64) -> String {
 def Hud {
 	pub fun Visit(var self, g: ^game.Session) {
 		if (*g).Site() < 0 { return }
-		self.navigate = false
+		self.CancelWalk(g)
 		self.Toggle(g, "keeper")
 		(*g).Move(0, 0, false)
 	}

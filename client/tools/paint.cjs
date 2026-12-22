@@ -658,6 +658,7 @@ function world(){
  }
  list.sort((a,b)=>a[2]-b[2]);
  fs.writeFileSync(path.join(dir,'world.csv'),list.map(item=>item.join(',')).join('\n'));
+ require('./terrain.cjs').writeTerrain(list);
  // Quantize the entire land once so no visible palette edge
  // coincides with a server seam. Individual 3152px textures fit 4K GPUs.
  writeTerrain(bg.toBuffer('image/png')).catch(e=>{console.error(e);process.exitCode=1});

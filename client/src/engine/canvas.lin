@@ -187,6 +187,10 @@ def Canvas {
 		self.rl.DrawLine(x as I32, y as I32, u as I32, v as I32, Ink(c))
 	}
 
+	pub fun Stroke(self, x: I64, y: I64, u: I64, v: I64, width: I64, c: I64) {
+		unsafe DrawStroke(Vector(x, y), Vector(u, v), width as F32, Ink(c))
+	}
+
 	pub fun Dot(self, x: I64, y: I64, r: I64, c: I64) {
 		if r > 0 {
 			self.rl.DrawCircle(x as I32, y as I32, r as F32, Ink(c))

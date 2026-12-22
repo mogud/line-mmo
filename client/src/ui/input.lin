@@ -35,8 +35,10 @@ def Hud {
 		self.panel = if self.panel == name { "" } else { name }
 		self.typing = false
 		self.chase = 0
-		if self.panel == "map" || self.panel == "help" {
-			self.navigate = false
+		// Input pauses movement while the map is open. Closing the map
+		// resumes the same route, unless the player chose a new marker.
+		if self.panel == "help" {
+			self.CancelWalk(g)
 		}
 		if self.panel == "bag" {
 			(*g).Refresh()
@@ -50,16 +52,39 @@ def Hud {
 		(*g).Cue("ui")
 	}
 
+	fun CancelWalk(var self, g: ^game.Session) {
+		if self.navigate {
+			(*g).marker = false
+		}
+		self.navigate = false
+		self.buddy = 0
+		self.chase = 0
+	}
+
 	pub fun Mark(var self, g: ^game.Session, x: I64, y: I64, walk: Bool) {
+		let goal = play.WalkablePoint(x, y)
 		(*g).marker = true
-		(*g).markerX = x
-		(*g).markerY = y
-		self.destX = x
-		self.destY = y
+		(*g).markerX = goal.x
+		(*g).markerY = goal.y
+		(*g).route.Plan((*g).X(), (*g).Y(), goal.x, goal.y, g.now)
+		self.destX = goal.x
+		self.destY = goal.y
 		self.navigate = walk
 		self.buddy = 0
 		self.chase = 0
 		self.panel = ""
+		if g.route.points.Len() == 0 {
+			self.NoPath(g)
+		}
+	}
+
+	fun NoPath(var self, g: ^game.Session) {
+		self.navigate = false
+		self.buddy = 0
+		self.chase = 0
+		(*g).marker = false
+		(*g).Move(0, 0, false)
+		(*g).Alert("这里走不到，请选择附近的空地")
 	}
 
 	pub fun Track(var self, g: ^game.Session, id: I64) {
@@ -70,6 +95,7 @@ def Hud {
 		self.chase = 0
 		self.panel = ""
 		(*g).marker = false
+		(*g).route = play.Route.New()
 		(*g).Alert(if stop { "已停止跟随" } else { "跟随 " + play.PlayerName(id) + "    方向键接管" })
 	}
 
@@ -129,9 +155,20 @@ def Hud {
 			} else {
 				7
 			}
-			if play.DistSq((*g).X(), (*g).Y(), self.destX, self.destY) > stop * stop {
+			if play.DistSq((*g).X(), (*g).Y(), self.destX, self.destY) > stop * stop || (*g).World() && !play.ClearLine((*g).X(), (*g).Y(), self.destX, self.destY, false) {
 				dx = self.destX - (*g).X()
 				dy = self.destY - (*g).Y()
+				if (*g).World() {
+					let point = match (*g).route.Next((*g).X(), (*g).Y(), self.destX, self.destY, g.now) {
+						.Some(p) => p
+						.None => {
+							self.NoPath(g)
+							return
+						}
+					}
+					dx = point.x - (*g).X()
+					dy = point.y - (*g).Y()
+				}
 				// The network clamps components to 1000. Scale both together to
 				// preserve the bearing even on a trip across the whole map.
 				let biggest = math.MaxI64(math.AbsI64(dx), math.AbsI64(dy))
@@ -187,6 +224,9 @@ def Hud {
 		if c.Over(0, c.h - 100, 280, 100) || c.Over(c.w - 222, 0, 222, 248) {
 			return true
 		}
+		if c.Over(c.w - 202, 243, 182, 65) && (*g).World() && (g.marker || self.Suggestion(g) >= 0) {
+			return true
+		}
 		((*g).AtGate() || (*g).Site() >= 0) && c.Over(c.w / 2 - 159, c.h - 168, 318, 50)
 	}
 
@@ -198,9 +238,7 @@ def Hud {
 			} else if self.minimal {
 				self.minimal = false
 			} else if self.navigate || self.chase != 0 {
-				self.navigate = false
-				self.chase = 0
-				(*g).marker = false
+				self.CancelWalk(g)
 			} else if g.marker {
 				(*g).marker = false
 			} else {
@@ -213,8 +251,7 @@ def Hud {
 				self.panel = ""
 			} else {
 				self.typing = true
-				self.navigate = false
-				self.chase = 0
+				self.CancelWalk(g)
 				for unsafe engine.CharPressed() != 0 {
 				}
 			}
@@ -273,7 +310,7 @@ def Hud {
 			}
 			return
 		}
-		self.navigate = false
+		self.CancelWalk(g)
 		(*g).Move(0, 0, false)
 	}
 
@@ -340,8 +377,7 @@ def Hud {
 			return
 		}
 		if rl.IsKeyPressed(raylib.KEY_F) && (*g).World() {
-			self.navigate = false
-			self.chase = 0
+			self.CancelWalk(g)
 			(*g).Challenge()
 		}
 		let wheel = rl.MouseWheelMove()
@@ -374,25 +410,31 @@ def Hud {
 			self.navigate = true
 			self.buddy = 0
 			self.chase = 0
+			if (*g).World() {
+				self.Mark(g, self.destX, self.destY, true)
+			}
 			(*g).Place("move", self.destX, self.destY, 0, 490)
 		}
 		if !over && c.click {
-			self.chase = 0
-			self.navigate = false
+			self.CancelWalk(g)
 			if let .Some(a) = g.people.Get(aim) {
 				if a.raw.kind != 0 && a.raw.hp > 0 {
 					self.chase = aim
+					(*g).route = play.Route.New()
+					(*g).marker = false
 					(*g).focus = aim
 				}
 			}
 		}
 		if manual {
-			self.chase = 0
-			self.navigate = false
+			self.CancelWalk(g)
 		}
 		if self.navigate || self.chase != 0 {
 			self.Follow(g)
 		} else {
+			if g.marker && (*g).World() {
+				(*g).route.Guide((*g).X(), (*g).Y(), g.markerX, g.markerY, g.now)
+			}
 			(*g).Move(dx, dy, dash)
 		}
 		var skill = 0

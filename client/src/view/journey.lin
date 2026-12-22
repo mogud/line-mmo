@@ -4,6 +4,11 @@ import mmo_client.engine
 import mmo_client.game
 import mmo_shared as play
 
+pub fun Crest(c: engine.Canvas, zone: I64, x: I64, y: I64, size: I64, alpha: I64) {
+	if zone < 1001 || zone > 1004 { return }
+	c.Tile(c.travelers, 320, (zone - 1001) * 32, 32, 32, x - size / 2, y - size / 2, size, size, engine.Alpha(engine.WHITE, alpha))
+}
+
 fun Waykeepers(c: engine.Canvas, cam: Camera, g: ^game.Session, labels: Bool) {
 	var id = 0
 	for id < play.SITE_COUNT {
@@ -54,28 +59,51 @@ fun Chimney(c: engine.Canvas, cam: Camera, p: engine.Prop, t: I64) {
 }
 
 fun Route(c: engine.Canvas, cam: Camera, g: ^game.Session) {
-	let dx = g.markerX - (*g).X()
-	let dy = g.markerY - (*g).Y()
-	let distance = math.Sqrt((dx * dx + dy * dy) as F64) as I64
-	if distance < 50 { return }
-	let ux = cam.Wx((*g).X())
-	let uy = cam.Wy((*g).Y())
-	var i = 26 + g.now / 36 % 33
-	for i < math.MinI64(distance, 495) {
-		let x = ux + cam.Size(dx * i / distance)
-		let y = uy + cam.Size(dy * i / distance)
-		if x < 0 || y < 0 || x > c.w || y > c.h { break }
-		let opacity = math.MinI64(213, (i - 20) * 6)
-		let endX = x + 7 * dx / distance
-		let endY = y + 7 * dy / distance
-		for side in [-1, 1] {
-			let a = x + (side * 6 * dy - 2 * dx) / distance
-			let b = y - (side * 6 * dx + 2 * dy) / distance
-			c.Line(a, b + 2, endX, endY + 2, engine.Alpha(0x292636, opacity))
-			c.Line(a, b, endX, endY, engine.Alpha(0xffdd78, opacity))
-			c.Line(a, b + 1, endX, endY + 1, engine.Alpha(0xfff5c2, opacity))
+	let targetX = cam.Wx(g.markerX)
+	let targetY = cam.Wy(g.markerY)
+	if targetX > -30 && targetX < c.w + 30 && targetY > -30 && targetY < c.h + 70 {
+		let h = 31 + Wave(g.now, 980, 5)
+		c.Glow(targetX, targetY, 36, engine.Alpha(0xffcf58, 151))
+		c.Ring(targetX, targetY, 12 + Wave(g.now, 980, 3), 2, 0xffecab)
+		c.Stroke(targetX, targetY - 5, targetX, targetY - h, 2, 0xffe087)
+		c.Tile(c.travelers, 240, 240, 48, 48, targetX - 19, targetY - h - 19, 38, 38, engine.WHITE)
+	}
+	var fromX = (*g).X()
+	var fromY = (*g).Y()
+	var ahead = 26 + g.now / 36 % 33
+	var walked = 0
+	var index = 0
+	for ahead < 495 {
+		let p = match (*g).GuidePoint(index) {
+			.Some(q) => q
+			.None => break
 		}
-		c.Glow(x, y, 21, engine.Alpha(0xffdb60, opacity / 2))
-		i += 33
+		let dx = p.x - fromX
+		let dy = p.y - fromY
+		let distance = math.Sqrt((dx * dx + dy * dy) as F64) as I64
+		if walked + distance <= ahead {
+			walked += distance
+			fromX = p.x
+			fromY = p.y
+			index += 1
+			continue
+		}
+		let x = cam.Wx(fromX + dx * (ahead - walked) / distance)
+		let y = cam.Wy(fromY + dy * (ahead - walked) / distance)
+		let opacity = math.MinI64(232, (ahead - 15) * 8)
+		ahead += 33
+		if x < 0 || y < 0 || x > c.w || y > c.h { continue }
+		let endX = x + 6 * dx / distance
+		let endY = y + 6 * dy / distance
+		c.Glow(x, y, 24, engine.Alpha(0xffdb60, opacity / 2))
+		for width in [6, 3] {
+			let color = if width == 6 { 0x192330 } else { 0xffe594 }
+			c.Dot(endX, endY, width / 2, engine.Alpha(color, opacity))
+			for side in [-1, 1] {
+				let a = x + (side * 8 * dy - 4 * dx) / distance
+				let b = y - (side * 8 * dx + 4 * dy) / distance
+				c.Stroke(a, b, endX, endY, width, engine.Alpha(color, opacity))
+			}
+		}
 	}
 }

@@ -11,6 +11,7 @@ def Session {
 			self.marker = true
 			self.markerX = play.CENTER
 			self.markerY = play.CENTER
+			self.route.Plan(self.X(), self.Y(), self.markerX, self.markerY, self.now)
 			self.Alert("已标记遗迹入口   靠近石门按 F")
 			return
 		}

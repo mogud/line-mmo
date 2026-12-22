@@ -251,6 +251,7 @@ pub struct Session {
 	pub marker: Bool = false
 	pub markerX: I64 = 0
 	pub markerY: I64 = 0
+	pub route: play.Route
 	pub lastSkill: I64 = 0
 	pub skillAt: I64 = 0
 	unsent: Bool = true
@@ -282,6 +283,7 @@ def Session {
 			people: [:]
 			me: Avatar.New(a, 0)
 			predicted: play.Motion.Spawn(a.x, a.y)
+			route: play.Route.New()
 			cooldown: [0, 0, 0, 0, 0]
 			items: []
 			letters: []
@@ -345,7 +347,7 @@ def Session {
 				continue
 			}
 			let d = play.DistSq(a.raw.x, a.raw.y, self.me.raw.x, self.me.raw.y)
-			if d <= best {
+			if d <= best && (!self.World() || play.ClearLine(self.me.raw.x, self.me.raw.y, a.raw.x, a.raw.y, false)) {
 				best = d
 				id = a.raw.id
 			}
