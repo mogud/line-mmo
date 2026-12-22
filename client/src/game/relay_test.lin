@@ -1,0 +1,124 @@
+//! Loopback fault injection for the real guest, logic and scene sockets.
+//! No gameplay code or production gateway needs a test mode.
+@file:When(BuildTarget.IS_TEST)
+
+import line.core
+import line.transport
+import line_mmo.server
+import std.strings
+import std.sync
+import std.time
+
+struct DelayedFrame {
+	frame: core.Frame
+	due: I64
+}
+
+// Timestamp on receipt. A burst of N frames must cost one delay, not N.
+fun PipeFrames(src: transport.Conn, dst: transport.Conn, ms: I64, from: String, to: String) {
+	let queue = Channel[DelayedFrame].New(128)
+	let readers = sync.WaitGroup.New()
+	readers.Add(1)
+	_ = spawn {
+		defer {
+			var q = queue
+			q.Close()
+			readers.Done()
+		}
+		for true {
+			var frame = match src.ReadFrame() {
+				.Ok(f) => f
+				.Err(_) => break
+			}
+			let due = time.NowNanos() + ms * 1000000
+			if from != "" && frame.body.Contains(from) {
+				frame.body = frame.body.Replace(from, to)
+			}
+			match queue.TrySend(DelayedFrame{ frame: frame; due: due }) {
+				.Ok => {}
+				_ => break
+			}
+		}
+	}
+	for true {
+		let item = match <-queue {
+			.Some(f) => f
+			.None => break
+		}
+		let wait = item.due - time.NowNanos()
+		if wait > 0 {
+			time.SleepMillis((wait + 999999) / 1000000)
+		}
+		if let .Err(_) = dst.WriteFrame(item.frame) {
+			break
+		}
+	}
+	src.Close()
+	dst.Close()
+	readers.Wait()
+}
+
+fun TestRelay(port: I64, delay: I64, gateway: String, next: I64) -> transport.Server ! core.Error {
+	let relay = try transport.Server.Listen(transport.ServerOptions{
+		host: "127.0.0.1"
+		port: 0
+		maxConns: 8
+		readTimeoutMs: 15000
+		writeTimeoutMs: 3000
+	})
+	let from = if gateway == "" { "" } else { "\"gatewayAddr\":\"" + gateway + "\"" }
+	let to = "\"gatewayAddr\":\"127.0.0.1:" + next.ToString() + "\""
+	relay.Start((local) => {
+		let peer = match transport.Conn.DialWithOptions("127.0.0.1", port, transport.ConnOptions{ readTimeoutMs: 15000; writeTimeoutMs: 3000 }) {
+			.Ok(c) => c
+			.Err(_) => return
+		}
+		let writers = sync.WaitGroup.New()
+		writers.Add(1)
+		_ = spawn {
+			PipeFrames(local, peer, delay, "", "")
+			writers.Done()
+		}
+		PipeFrames(peer, local, delay, from, to)
+		writers.Wait()
+	})
+	.Ok(relay)
+}
+
+struct TestRoute {
+	guest: transport.Server
+	logic: transport.Server
+	scene: transport.Server
+}
+
+def TestRoute {
+	fun Open(app: server.DesktopServer, oneWayMs: I64) -> TestRoute ! core.Error {
+		let realm = match app.cluster.Realm(1) {
+			.Some(r) => r
+			.None => return .Err(core.Error.Invalid("realm", "missing desktop realm"))
+		}
+		let scene = try TestRelay(app.cluster.SceneGatewayPort(), oneWayMs, "", 0)
+		let logic = match TestRelay(realm.Port(), oneWayMs, app.cluster.SceneGatewayAddr(), scene.Port()) {
+			.Ok(gate) => gate
+			.Err(e) => {
+				scene.CloseAll()
+				return .Err(e)
+			}
+		}
+		let guest = match TestRelay(app.Port(), oneWayMs, app.cluster.GatewayAddr(1), logic.Port()) {
+			.Ok(gate) => gate
+			.Err(e) => {
+				logic.CloseAll()
+				scene.CloseAll()
+				return .Err(e)
+			}
+		}
+		.Ok(TestRoute{ guest: guest; logic: logic; scene: scene })
+	}
+
+	fun Close(self) {
+		self.guest.CloseAll()
+		self.logic.CloseAll()
+		self.scene.CloseAll()
+	}
+}

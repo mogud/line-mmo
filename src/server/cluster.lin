@@ -702,7 +702,8 @@ def MmoCluster {
 						participants: parts
 						pushFn: (pids, kind, body) => { hRef.PushToRoomPlayers(res.roomId, pids, kind, body) }
 						onBossClear: (ev) => {
-							let body = protocol.EncodePveBossClearEvent(ev.dungeonId, ev.bossId, ev.exp, ev.gold, ev.rewardItemId, ev.rewardQty)
+							let room = if cfg.playable { res.roomId } else { 0 }
+							let body = protocol.EncodeRoomBossClearEvent(room, ev.dungeonId, ev.bossId, ev.exp, ev.gold, ev.rewardItemId, ev.rewardQty)
 							for pr in ev.participants {
 								dispatchRealmEvent(pr.realmId, pr.playerId, protocol.EVT_PVE_BOSS_CLEAR, body)
 							}

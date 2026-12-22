@@ -73,6 +73,17 @@ def Session {
 		self.Alert("操作未生效，请稍后重试")
 	}
 
+	fun SettleScore(var self, damage: I64, avoided: I64) {
+		// The final damage push can be overtaken by the room's sealed
+		// frame. No further FX from this stream are processed after it.
+		let remaining = damage - self.totalDamage
+		if remaining > 0 {
+			self.Place("hit", play.BOSS_X, play.BOSS_Y - 22, remaining, 690)
+		}
+		self.totalDamage = damage
+		self.avoided = avoided
+	}
+
 	fun Receive(var self, m: net.Message) {
 		if m.kind == "closed" {
 			self.Failed(m.body)
@@ -103,8 +114,7 @@ def Session {
 				let scores = *result.Get("scores")
 				let entry = play.Numbers(*scores.Get(self.pid.ToString()))
 				if entry.Len() == 2 {
-					self.totalDamage = entry[0]
-					self.avoided = entry[1]
+					self.SettleScore(entry[0], entry[1])
 				}
 			}
 			self.Cue(if self.success { "win" } else { "fail" })

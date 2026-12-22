@@ -446,11 +446,9 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 		}
 		onLeave: (leaving) => {
 			if cfg.playable {
-				if let .Some(p) = players.Get(leaving) {
-					var gone = p
-					gone.hp = 0
-					players.Set(leaving, gone)
-				}
+				// Disconnected guests rejoin the field, not this instance.
+				// Keep their score but stop publishing a phantom downed ally.
+				_ = players.Delete(leaving)
 			}
 		}
 	}

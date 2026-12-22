@@ -1,0 +1,277 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import line_mmo.protocol
+import line_mmo.server
+import mmo_shared as play
+import std.json
+import std.os
+import std.strings
+import std.testing
+import std.time
+
+@Test
+fun TestM4MemberLogicLoss(t: ^testing.Test) {
+	CheckPartyLoss(t, false)
+}
+
+@Test
+fun TestM4LeaderSceneLoss(t: ^testing.Test) {
+	CheckPartyLoss(t, true)
+}
+
+// Break only one TCP stream, without a leave request or Client.Close().
+// The other player must retain control even if the lost player was leader.
+fun CheckPartyLoss(t: ^testing.Test, loseLeader: Bool) {
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let route = match TestRoute.Open(app, 0) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		route.Close()
+	}
+	let slot = if loseLeader { 1 } else { 2 }
+	let gone = Session.New(route.guest.Port(), slot)
+	let stay = Session.New(app.Port(), 3 - slot)
+	defer {
+		(*gone).Close()
+		(*stay).Close()
+	}
+	let leader = if loseLeader { gone } else { stay }
+	let follower = if loseLeader { stay } else { gone }
+	if !StartPartyFight(t, leader, follower) { return }
+	let room = stay.scene
+	// A receipt from another instance of this same boss can arrive while
+	// this fight is active. It must never turn on this room's credit flag.
+	let old = protocol.EncodeRoomBossClearEvent(room + 1, 1, play.BOSS_ID, 300, 150, 401, 1)
+	(*stay).Reward(*json.JsonValue.Parse(old))
+	t.Assert(!stay.credited && stay.prizeGold == 0, "wrong encounter credited")
+	let tick = stay.serverAt
+	let x = stay.me.raw.x
+	if loseLeader {
+		route.scene.CloseAll()
+	} else {
+		route.logic.CloseAll()
+	}
+	if !WaitFor(stay, () => {
+		Frame(gone, 0, 0, false)
+		return gone.disconnected && stay.members.Len() == 1 && stay.leader == stay.pid && stay.serverAt > tick + 500
+	}, 3500) {
+		t.Fail("party not recovered " + gone.error + " / " + stay.error + " " + stay.notice)
+		return
+	}
+	t.Assert(!stay.people.Has(gone.pid), "departed player remains in the instance")
+	t.Assert((*stay).Cast(2, 0, true), "surviving player lost control")
+	let start = stay.now
+	for stay.now - start < 190 && !stay.disconnected {
+		Frame(stay, 1, 0, false)
+	}
+	t.Assert(WaitFor(stay, () => stay.totalDamage > 0 && stay.me.raw.x > x + 10, 1200), "no movement or damage after lost peer")
+	t.Equal(stay.scene, room)
+	let back = Session.New(app.Port(), slot)
+	defer {
+		(*back).Close()
+	}
+	if !PairUntil(stay, back, () => (*back).World() && back.items.Len() > 0, 4000) {
+		t.Fail("rejoin " + back.error + stay.error)
+		return
+	}
+	t.Assert(back.party == 0 && !back.people.Has(play.BOSS_ID) && !back.people.Has(stay.pid), "old room after reconnect")
+	if !loseLeader || os.LookupEnv("STONEWARD_ACCEPTANCE") ?? "" != "1" { return }
+	// The other session is already back in the field before this fight ends.
+	let began = stay.now
+	for stay.finished == "" && stay.now - began < 83000 && !stay.disconnected && !back.disconnected {
+		Fight(stay)
+		Frame(back, 0, 0, false)
+	}
+	t.Assert(stay.success, "survivor outcome " + stay.finished + stay.error)
+	t.Assert(PairUntil(stay, back, () => stay.credited && Relics(stay) == 1, 3500), "survivor reward")
+	(*stay).Return()
+	t.Assert(PairUntil(stay, back, () => (*stay).World() && stay.people.Has(back.pid) && back.people.Has(stay.pid), 3900), "reunite in field")
+	t.Assert(PairUntil(stay, back, () => Relics(back) == 1, 1600), "original party's reward should still update the bag")
+	t.Assert(!back.credited && back.finished == "" && !back.people.Has(play.BOSS_ID), "old settlement in new session")
+	t.Equal(Relics(stay), 1)
+}
+
+// One continuous character, session and inventory. The 10-fight run takes
+// several minutes, so only opt into it during release qualification.
+@Test
+fun TestM4TenRematches(t: ^testing.Test) {
+	if os.LookupEnv("STONEWARD_ACCEPTANCE") ?? "" != "1" {
+		t.Skip("set STONEWARD_ACCEPTANCE=1 for the ten-fight playthrough")
+		return
+	}
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let route = match TestRoute.Open(app, 50) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		route.Close()
+	}
+	let g = Session.New(route.guest.Port(), 1)
+	defer {
+		(*g).Close()
+	}
+	if !WaitFor(g, () => g.scene == 1001 && g.items.Len() > 0, 6500) {
+		t.Fail("login " + g.error)
+		return
+	}
+	let entered = g.now
+	if !WaitFor(g, () => g.now >= entered + 60000, 62500) || !(*g).Ready() || g.serverAt < 59000 {
+		t.Fail("lost session during one idle minute " + g.error)
+		return
+	}
+	if !CheckLaggedWalk(t, g, route) { return }
+	let gold = g.gold
+	// A wipe must not award anything, and must allow an immediate retry.
+	(*g).Challenge()
+	if !WaitFor(g, () => (*g).Instance(), 4500) || !WaitFor(g, () => g.finished != "", 45000) {
+		t.Fail("waiting for defeat " + g.error + " " + g.notice)
+		return
+	}
+	t.Equal(g.finished, "dungeon_wiped")
+	t.Assert(!g.credited && !g.success && Relics(g) == 0 && g.gold == gold, "reward on defeat")
+	let rooms: Map[I64, Bool] = [:]
+	var round = 1
+	for round <= 10 {
+		rooms.Set(g.scene, true)
+		(*g).Challenge()
+		if !WaitFor(g, () => (*g).Instance() && g.finished == "" && !rooms.Has(g.scene), 4800) {
+			t.Fail("retry " + round.ToString() + " " + g.error + " " + g.notice)
+			return
+		}
+		t.Assert(!g.credited && !g.success && g.phase == 1 && g.bestChain == 0 && g.totalDamage == 0, "stale combat state")
+		t.Assert(g.people.Len() == 2 && g.people.Has(play.BOSS_ID) && !(*g).Dead(), "old actors on retry")
+		if !CheckSoloFight(t, g, round) { return }
+		let progress = math.MinI64(round, g.goal)
+		if !WaitFor(g, () => g.credited && Relics(g) == round && g.gold == gold + 150 * round && g.quest == progress, 4000) {
+			t.Fail("inventory mismatch at round " + round.ToString() + " gold=" + g.gold.ToString() + " relics=" + Relics(g).ToString())
+			return
+		}
+		t.Equal(g.prizeExp, 300)
+		t.Equal(g.prizeGold, 150)
+		t.Equal(g.exp + 50 * g.level * (g.level - 1), round * 300)
+		round += 1
+	}
+	(*g).Return()
+	t.Assert(WaitFor(g, () => (*g).World() && (*g).Ready(), 4400), "return after ten wins")
+	t.Assert(!g.people.Has(play.BOSS_ID) && g.explode == 0 && g.totalDamage == 0, "dungeon leaked into world")
+	t.Equal(Relics(g), 10)
+}
+
+fun CheckLaggedWalk(t: ^testing.Test, g: ^Session, route: TestRoute) -> Bool {
+	t.Assert(route.logic.ActiveConns() == 1 && route.scene.ActiveConns() == 1, "missing relay connection")
+	let sent = time.NowNanos()
+	(*g).Say("M4")
+	if !WaitFor(g, () => g.chat.Contains("M4"), 1600) {
+		t.Fail("chat echo " + g.error)
+		return false
+	}
+	let rtt = time.ElapsedNanos(sent) / 1000000
+	t.Assert(rtt >= 100 && rtt < 600, "echo outside latency budget " + rtt.ToString())
+	let x = (*g).X()
+	Frame(g, 1, 0, false)
+	t.Assert((*g).X() > x && g.me.raw.x == x, "no prediction on first input frame")
+	let start = g.now
+	var reverse = 0
+	for g.now - start < 3000 && g.scene == 1001 && !g.disconnected {
+		let last = (*g).X()
+		Frame(g, 1, 0, false)
+		reverse = math.MaxI64(reverse, last - (*g).X())
+	}
+	if g.scene != 1002 || g.crossings != 1 {
+		t.Fail("delayed handoff " + g.error)
+		return false
+	}
+	let stop = (*g).X()
+	let stoppedAt = g.now
+	_ = WaitFor(g, () => g.now - stoppedAt > 650, 1200)
+	let drift = math.AbsI64((*g).X() - stop)
+	Println("M4 echo_ms=" + rtt.ToString() + " max_reverse=" + reverse.ToString() + " stop_drift=" + drift.ToString())
+	t.Assert(reverse <= 3 && drift <= 24, "rubber banding during handoff")
+	t.Assert(math.AbsI64((*g).X() - g.me.raw.x) <= 2 && g.pending.Len() == 0, "prediction failed to converge")
+	if !Approach(g, play.CENTER, play.CENTER, 4000) || !WaitFor(g, () => (*g).AtGate(), 900) {
+		t.Fail("gate " + g.error)
+		return false
+	}
+	true
+}
+
+fun CheckSoloFight(t: ^testing.Test, g: ^Session, round: I64) -> Bool {
+	let start = g.now
+	var floating = 0
+	var slams = 0
+	var warned = false
+	var wx = 0
+	var wy = 0
+	var radius = 0
+	var firstHit = 0
+	if !(*g).Cast(2, 0, true) || (*g).Cast(2, 0, true) {
+		t.Fail("invalid initial cooldown")
+		return false
+	}
+	for g.finished == "" && !g.disconnected && g.now - start < 70000 {
+		if g.explode > 0 {
+			warned = true
+			wx = g.cx
+			wy = g.cy
+			radius = g.radius
+		}
+		Fight(g)
+		for e in g.effects {
+			if e.at != g.now { continue }
+			if e.kind == "hit" || e.kind == "crit" {
+				if firstHit == 0 {
+					firstHit = g.now - start
+				}
+				floating += e.amount
+			}
+			if e.kind == "slam" {
+				t.Assert(warned && e.x == wx && e.y == wy && e.amount == radius, "unannounced or displaced impact")
+				warned = false
+				slams += 1
+			}
+		}
+		t.Assert(floating <= g.totalDamage, "duplicate damage text")
+	}
+	Println("M4 win=" + round.ToString() + " room=" + g.scene.ToString() + " status=" + g.finished + " hit_ms=" + firstHit.ToString() + " slams=" + slams.ToString() + " dodged=" + g.avoided.ToString() + " damage=" + floating.ToString() + "/" + g.totalDamage.ToString())
+	if !g.success || g.phase != 2 || g.avoided < 1 || g.avoided > slams || firstHit < 100 {
+		t.Fail("bad encounter " + round.ToString() + " " + g.finished + g.error)
+		return false
+	}
+	if let .Some(boss) = g.people.Get(play.BOSS_ID) {
+		t.Equal(floating, g.totalDamage, "all confirmed damage should be shown exactly once")
+		t.Equal(g.totalDamage, boss.raw.maxHp)
+		t.Equal(boss.raw.hp, 0)
+	} else {
+		t.Fail("missing boss at settlement")
+		return false
+	}
+	true
+}

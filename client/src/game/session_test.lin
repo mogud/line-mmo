@@ -110,6 +110,14 @@ fun TestSessionSoloAndRetry(t: ^testing.Test) {
 	(*g).Challenge()
 	t.Assert(WaitFor(g, () => g.scene != firstRoom && (*g).Instance(), 4200), "retry " + g.error + " " + g.notice)
 	t.Assert(!g.credited && !g.success && g.phase == 1 && g.bestChain == 0, "stale fight state")
+	// Reproduce a sealed frame racing the last 13 points of bleed damage.
+	(*g).totalDamage = 8011
+	let before = g.effects.Len()
+	(*g).SettleScore(8024, 6)
+	(*g).SettleScore(8024, 6)
+	t.Equal(g.effects.Len(), before + 1)
+	t.Equal(g.effects[before].amount, 13)
+	t.Equal(g.totalDamage, 8024)
 }
 
 @Test
@@ -153,7 +161,26 @@ fun TestSessionLootPartyAndQuest(t: ^testing.Test) {
 	(*g).Leave()
 	t.Assert(WaitFor(g, () => g.party == 0, 1400), "leave")
 	let goldBefore = g.gold
-	if !Approach(g, play.CENTER - 256, play.CENTER - 144, 3500) {
+	// Stop inside aggro range, outside melee range. Observe the monster
+	// moving before closing the gap and verify its complete life cycle.
+	let target = (*g).Closest(false, 190)
+	let initialMob = match g.people.Get(target) {
+		.Some(m) => m.raw
+		.None => {
+			t.Fail("missing nearby monster")
+			return
+		}
+	}
+	if !Approach(g, initialMob.x + 83, initialMob.y, 2500) || !WaitFor(g, () => {
+		if let .Some(mob) = g.people.Get(target) {
+			return mob.raw.target == g.pid && mob.raw.x > initialMob.x + 8
+		}
+		return false
+	}, 2200) {
+		t.Fail("monster did not pursue player")
+		return
+	}
+	if !Approach(g, initialMob.x, initialMob.y, 3500) {
 		t.Fail("away " + g.error)
 		return
 	}
@@ -167,6 +194,19 @@ fun TestSessionLootPartyAndQuest(t: ^testing.Test) {
 	t.Equal(g.kills, 1)
 	t.Equal(g.quest, 1)
 	t.Equal(g.exp, 42)
+	t.Equal(g.gold, goldBefore + 16)
+	t.Assert(WaitFor(g, () => !g.people.Has(target), 1100), "defeated monster still visible")
+	if !Approach(g, play.START_X, play.START_Y, 2600) {
+		t.Fail("return to road")
+		return
+	}
+	t.Assert(PairUntil(g, b, () => {
+		if let .Some(mob) = g.people.Get(target) {
+			return mob.raw.hp == initialMob.maxHp && mob.raw.x == initialMob.x && mob.raw.y == initialMob.y && b.people.Has(target)
+		}
+		return false
+	}, 15000), "monster must respawn at full health on both clients")
+	t.Equal(g.kills, 1)
 	t.Equal(g.gold, goldBefore + 16)
 }
 
@@ -205,29 +245,7 @@ fun TestSessionTeamClear(t: ^testing.Test) {
 		(*a).Close()
 		(*b).Close()
 	}
-	if !PairUntil(a, b, () => a.scene == 1001 && b.scene == 1001, 4000) {
-		t.Fail("login " + a.error + b.error)
-		return
-	}
-	(*a).Invite(b.pid)
-	if !PairUntil(a, b, () => b.invite != 0, 3000) {
-		t.Fail("invite")
-		return
-	}
-	(*b).Join()
-	if !PairUntil(a, b, () => a.members.Len() == 2 && b.party == a.party, 3000) {
-		t.Fail("join")
-		return
-	}
-	if !Approach(a, play.CENTER, play.CENTER, 3000) {
-		t.Fail("gate")
-		return
-	}
-	(*a).Challenge()
-	if !PairUntil(a, b, () => a.scene >= 2000 && a.scene == b.scene, 4000) {
-		t.Fail("transport " + a.error + b.error)
-		return
-	}
+	if !StartPartyFight(t, a, b) { return }
 	t.Assert((*a).Cast(4, b.pid, true), "targeted shield refused")
 	t.Assert(PairUntil(a, b, () => b.me.raw.shield > 0 && a.me.raw.shield == 0, 1300), "ally shield didn't land")
 	let start = time.NowNanos()
@@ -249,6 +267,33 @@ fun TestSessionTeamClear(t: ^testing.Test) {
 	t.Assert(PairUntil(a, b, () => a.scene == 1001 && b.scene == 1001 && a.people.Has(b.pid), 3800), "return to field")
 	t.Equal(Relics(a), 1)
 	t.Equal(Relics(b), 1)
+}
+
+fun StartPartyFight(t: ^testing.Test, a: ^Session, b: ^Session) -> Bool {
+	if !PairUntil(a, b, () => a.scene == 1001 && b.scene == 1001, 4000) {
+		t.Fail("login " + a.error + b.error)
+		return false
+	}
+	(*a).Invite(b.pid)
+	if !PairUntil(a, b, () => b.invite != 0, 3000) {
+		t.Fail("invite")
+		return false
+	}
+	(*b).Join()
+	if !PairUntil(a, b, () => a.members.Len() == 2 && b.party == a.party, 3000) {
+		t.Fail("join")
+		return false
+	}
+	if !Approach(a, play.CENTER, play.CENTER, 3000) {
+		t.Fail("gate")
+		return false
+	}
+	(*a).Challenge()
+	if !PairUntil(a, b, () => a.scene >= 2000 && a.scene == b.scene, 4000) {
+		t.Fail("transport " + a.error + b.error)
+		return false
+	}
+	true
 }
 
 @Test

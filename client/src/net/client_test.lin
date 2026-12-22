@@ -54,6 +54,10 @@ def Walker {
 			let rows = play.Actors(obj)
 			let next: Map[I64, play.Actor] = [:]
 			for a in rows {
+				if next.Has(a.id) {
+					self.fail = "duplicate actor in wire snapshot " + a.id.ToString()
+					return
+				}
 				if a.id == (*self.client).pid {
 					self.me = .Some(a)
 					if m.kind == "bound" {
@@ -65,6 +69,10 @@ def Walker {
 					}
 				}
 				next.Set(a.id, a)
+			}
+			if !next.Has(self.client.pid) {
+				self.fail = "self missing from snapshot"
+				return
 			}
 			self.visible = next
 			if m.kind == "bound" {
@@ -95,6 +103,42 @@ def Walker {
 }
 
 @Test
+fun TestPlayDropLateSceneFrames(t: ^testing.Test) {
+	let q = Channel[Packet].New(16)
+	var c = Client{
+		pid: 10001
+		inbox: q
+		pending: [:]
+		gen: 2
+		room: 2001
+	}
+	c.DropScene()
+	c.room = 1001
+	c.seq = 7
+	for kind in ["bound", play.SNAPSHOT, "err", "sealed", "closed"] {
+		t.Assert(Deliver(q, 2, Message{
+			scene: true
+			kind: kind
+			id: 2001
+			body: "0\n{}"
+		}))
+	}
+	t.Assert(Deliver(q, 3, Message{
+		scene: true
+		kind: play.SNAPSHOT
+		id: 1001
+		body: "{}"
+	}))
+	if let .Some(m) = c.Poll() {
+		t.Assert(m.kind == play.SNAPSHOT && m.id == 1001, "late room traffic escaped its generation")
+	} else {
+		t.Fail("current snapshot was lost")
+	}
+	t.Assert(c.room == 1001 && c.seq == 7 && c.gen == 3, "old traffic reset the new scene")
+	c.Close()
+}
+
+@Test
 fun TestPlayWalkFourHostHandoffs(t: ^testing.Test) {
 	let serverApp = match server.DesktopServer.Start(0) {
 		.Ok(v) => v
@@ -107,8 +151,14 @@ fun TestPlayWalkFourHostHandoffs(t: ^testing.Test) {
 		serverApp.Close()
 	}
 	let w = Walker.Open(serverApp.Port(), 1)
+	let idle = Walker.Open(serverApp.Port(), 2)
 	defer {
 		(*w.client).Close()
+		(*idle.client).Close()
+	}
+	if !(*idle).Until(1001, 0, 0) {
+		t.Fail(idle.fail)
+		return
 	}
 	if !(*w).Until(1001, 0, 0) {
 		t.Fail(w.fail)
@@ -124,6 +174,7 @@ fun TestPlayWalkFourHostHandoffs(t: ^testing.Test) {
 	}
 	t.Assert(w.shieldOnEntry > 0, "shield lost across boundary")
 	t.Assert(w.cooldownOnEntry > 0, "dash cooldown reset at handoff")
+	t.Assert(w.visible.Has(idle.client.pid), "stationary player missing across adjacent hosts")
 	if !(*w).Until(1004, 0, 1) {
 		t.Fail(w.fail)
 		return
@@ -142,6 +193,7 @@ fun TestPlayWalkFourHostHandoffs(t: ^testing.Test) {
 			t.Fail(w.fail)
 			return
 		}
+		t.Assert(w.visible.Has(idle.client.pid), "stationary player missing across diagonal")
 		if !(*w).Until(1001, -1, -1) {
 			t.Fail(w.fail)
 			return
@@ -149,6 +201,15 @@ fun TestPlayWalkFourHostHandoffs(t: ^testing.Test) {
 		rounds += 1
 	}
 	t.Assert(w.arrivals.Len() >= 11, "missing crossings")
+	// The observer's independent snapshot tick may follow the traveler's
+	// bound frame. It must catch up within the client's ally grace period.
+	let joined = time.NowNanos()
+	(*idle).Pump()
+	for !idle.visible.Has(w.client.pid) && idle.fail == "" && time.ElapsedNanos(joined) < 280000000 {
+		time.SleepMillis(8)
+		(*idle).Pump()
+	}
+	t.Assert(idle.fail == "" && idle.visible.Has(w.client.pid), "observer lost traveler " + idle.fail)
 	t.Assert((*c).gen == 2, "reopened a scene TCP connection")
 	if let .Some(link) = original {
 		t.Assert(link.conn.IsHealthy(), "scene connection closed on handoff")

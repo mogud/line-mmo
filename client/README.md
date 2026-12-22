@@ -49,6 +49,27 @@ lin test -v ./client/src/game --race --no-cache
 lin test -v ./client/src/ui --race --no-cache
 ```
 
+### M4 联机验收
+
+在仓库根目录使用 PowerShell 运行。无需手动启动开发服或打开图形窗口。默认测试会断开队员的逻辑连接和队长的场景连接，分别检查队伍、场景、移动和攻击。下面的完整验收还会让角色静置一分钟、打完断线后的副本，并用同一角色连续再战，约需六分钟。
+
+```powershell
+lin test -v -f TestPlay ./client/src/net --race --no-cache
+lin test -v -f TestSessionLoot ./client/src/game --race --no-cache
+$env:STONEWARD_ACCEPTANCE = '1'
+try {
+    lin test -v -f TestM4 ./client/src/game --race --no-cache
+} finally {
+    Remove-Item Env:STONEWARD_ACCEPTANCE
+}
+```
+
+- **跨区**。静止玩家和移动玩家连接同一台开发服。穿过相邻区和对角区，检查快照里每个角色只有一份，场景 TCP 保持连接，护盾和闪避冷却延续。另行注入过期场景消息，确认当前场景不受影响。
+- **断线**。转发器直接切断一条 TCP 连接。队长掉线后，队员接任并可以独自通关。重连的角色回到大世界。奖励仍按开战时的成员名单发放，过期房间的入账消息只刷新背包和角色数据。
+- **延迟与再战**。测试转发器为上下行各增加 50 毫秒，帧按到达时间排队，保留顺序。日志中的回声时间还包含本机调度和游戏帧等待。先原地等待团灭，再连续通关十次。对照预警圆心和半径、闪避次数、伤害飘字总和、经验、金币、背包和委托进度。此项验证固定延迟，未模拟丢包和网络抖动。
+
+### 实机巡游
+
 以下实机测试需要启动开发服和可用的图形设备。隐藏窗口仍会渲染真实画面，使用空闲的角色编号即可。截图保存在可执行文件旁。
 
 | 命令 | 检查内容 |

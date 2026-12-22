@@ -199,9 +199,13 @@ def Session {
 		let exp = protocol.OptInt(obj, "exp", 0)
 		let gold = protocol.OptInt(obj, "gold", 0)
 		if protocol.OptInt(obj, "bossId", 0) == play.BOSS_ID {
-			self.credited = true
-			self.prizeExp = exp
-			self.prizeGold = gold
+			// The logic socket outlives individual scenes. A previous clear
+			// still updates the bag, but cannot confirm this fight's reward.
+			if self.Instance() && protocol.OptInt(obj, "roomId", self.scene) == self.scene {
+				self.credited = true
+				self.prizeExp = exp
+				self.prizeGold = gold
+			}
 		} else if protocol.OptInt(obj, "monsterId", 0) > 0 {
 			self.kills += 1
 			let item = protocol.OptInt(obj, "dropItemId", 0)

@@ -282,7 +282,15 @@ pub fun EncodeWorldMonsterKillEvent(monsterId: I64, exp: I64, gold: I64, dropIte
 }
 
 pub fun EncodePveBossClearEvent(dungeonId: I64, bossId: I64, exp: I64, gold: I64, rewardItemId: I64, rewardQty: I64) -> String {
-	json.JsonValue.Obj([JInt("dungeonId", dungeonId), JInt("bossId", bossId), JInt("exp", exp), JInt("gold", gold), JInt("rewardItemId", rewardItemId), JInt("rewardQty", rewardQty)]).Stringify()
+	EncodeRoomBossClearEvent(0, dungeonId, bossId, exp, gold, rewardItemId, rewardQty)
+}
+
+pub fun EncodeRoomBossClearEvent(roomId: I64, dungeonId: I64, bossId: I64, exp: I64, gold: I64, rewardItemId: I64, rewardQty: I64) -> String {
+	let fields = [JInt("dungeonId", dungeonId), JInt("bossId", bossId), JInt("exp", exp), JInt("gold", gold), JInt("rewardItemId", rewardItemId), JInt("rewardQty", rewardQty)]
+	if roomId > 0 {
+		fields.Push(JInt("roomId", roomId))
+	}
+	json.JsonValue.Obj(fields).Stringify()
 }
 
 pub fun EncodePvpMatchResultEvent(mode: String, won: Bool, ratingDelta: I64, gold: I64) -> String {
