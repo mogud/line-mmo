@@ -127,7 +127,8 @@ static void transfer(int target)
 
 int main(int argc, char **argv)
 {
-    int seconds = argc == 2 ? atoi(argv[1]) : 0;
+    int team = argc == 2 && !strcmp(argv[1], "party");
+    int seconds = argc == 2 && !team ? atoi(argv[1]) : 0;
     if (seconds < 0 || seconds > 1800) return 2;
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     swprintf(desktopName, 96, L"Stoneward-%lu-%llu", GetCurrentProcessId(), GetTickCount64());
@@ -152,7 +153,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 2; ++i) {
         WCHAR cmd[256];
         swprintf(cmd, 256, L"player%d\\Stoneward.exe --port=%d --slot=%d --width=960 --height=540 %ls",
-                 i + 1, port, i + 1, seconds ? L"--mute" : L"--tour");
+                 i + 1, port, i + 1, seconds ? L"--mute" : team ? L"--party-tour" : L"--tour");
         launch(&players[i].process, cmd, i ? L"player2" : L"player1", i ? L"player2.log" : L"player1.log");
     }
     for (int tries = 0; !players[0].window || !players[1].window; ++tries) {

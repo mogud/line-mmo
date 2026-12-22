@@ -16,6 +16,9 @@ fun Main() {
 	var tour = false
 	var bench = false
 	var record = false
+	var team = false
+	var journey = false
+	var circuit = false
 	var muted = false
 	var width = 1280
 	var height = 720
@@ -32,8 +35,17 @@ fun Main() {
 		if arg == "--mute" {
 			muted = true
 		}
+		if arg == "--party-tour" {
+			team = true
+			tour = true
+		}
 		if arg == "--tour" {
 			tour = true
+		}
+		if arg == "--journey" || arg == "--circuit" {
+			circuit = arg == "--circuit"
+			tour = true
+			journey = true
 		}
 		if arg == "--record" {
 			tour = true
@@ -49,6 +61,9 @@ fun Main() {
 		if arg.StartsWith("--height=") {
 			height = math.ClampI64(I64.Parse(arg.Slice(9, arg.Len())) ?? height, 504, 2160)
 		}
+	}
+	if tour {
+		smoke = false
 	}
 	let rl = match engine.LoadRuntime() {
 		.Ok(api) => api
@@ -89,7 +104,12 @@ fun Main() {
 	let cam = box view.Camera{}
 	let hud = box ui.Hud.New()
 	(*hud).muted = muted
-	var route = Tour{ record: record }
+	var route = Tour{
+		team: team
+		record: record
+		journey: journey
+		circuit: circuit
+	}
 	var video = engine.Recorder.New(record)
 	defer {
 		video.Finish()
@@ -98,6 +118,8 @@ fun Main() {
 	var nextAttempt = 0
 	let start = time.NowNanos()
 	var last = start / 1000000
+	var sampledAt = last
+	var samples = 0
 	var frameCount = 0
 	var stamp = 0
 	var cpuTime = 0
@@ -109,6 +131,14 @@ fun Main() {
 		let now = begin / 1000000
 		let dt = math.ClampI64(now - last, 1, 60)
 		last = now
+		// Sample real frame boundaries. Raylib's rolling FPS history only
+		// advances when queried and a screenshot can stall the following frame.
+		samples += 1
+		if now - sampledAt >= 1000 {
+			(*c).fps = (samples * 1000 + (now - sampledAt) / 2) / (now - sampledAt)
+			sampledAt = now
+			samples = 0
+		}
 		(*c).Resize()
 		(*g).Pump(now)
 		if tour {
@@ -150,12 +180,17 @@ fun Main() {
 			let total = time.NowNanos() - stamp
 			if total >= 4500000000 {
 				Println("fps " + (frameCount * 1000000000 / total).ToString() + ", avg tick/draw/present in us " + (cpuTime / frameCount / 1000).ToString() + "/" + (renderTime / frameCount / 1000).ToString() + "/" + (presentTime / frameCount / 1000).ToString() + ", max ms " + (peak / 1000000).ToString())
-				break
+				if !tour { break }
+				frameCount = 0
+				cpuTime = 0
+				renderTime = 0
+				presentTime = 0
+				peak = 0
 			}
 		}
 		sound.Update(g.sounds, now, (*g).Instance(), g.me.walking && (*g).Ready())
 		if record {
-			video.Capture(now, g.sounds, g.me.walking, g.scene)
+			video.Capture(now, g.sounds, g.me.walking && (*g).Ready(), g.scene)
 		}
 		(*g).sounds = []
 		if smoke && !bench && g.scene != 0 && now - g.boundAt >= 800 {
@@ -166,13 +201,19 @@ fun Main() {
 		if tour {
 			route.Observe(g, *cam, *c)
 			if route.complete {
-				if !g.success || g.crossings < 4 {
+				if !g.success || !g.credited || g.crossings < (if team { 1 } else { 4 }) || circuit && play.LightCount(g.journal) != 4 || team && g.members.Len() != 2 {
 					os.Exit(2)
 				}
 				break
 			}
 		}
-		if (smoke || tour) && (g.disconnected && retries >= 3 || time.ElapsedNanos(start) > 70000000000) {
+		if (smoke || tour) && (g.disconnected && retries >= 3 || time.ElapsedNanos(start) > (if circuit {
+			240000000000
+		} else if journey || team {
+			125000000000
+		} else {
+			70000000000
+		})) {
 			Println("Smoke test failed: " + g.error)
 			os.Exit(1)
 		}

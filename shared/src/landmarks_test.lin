@@ -1,0 +1,46 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.json
+
+@Test
+fun TestLandmarks(t: ^testing.Test) {
+	var i = 0
+	var journal = 0
+	for i < SITE_COUNT {
+		let x = SiteX(i)
+		let y = SiteY(i)
+		t.Equal(Zone(x, y), 1001 + i / SITES_PER_ZONE)
+		t.Equal(SiteAt(x, y + SHELTER_RADIUS), i)
+		t.Equal(SiteAt(x + SHELTER_RADIUS + 1, y), -1)
+		t.Assert(!Visited(journal, i), "new landmark")
+		journal = journal | 1 << i
+		t.Assert(Visited(journal, i), "site bit")
+		t.Equal(Sanctuary(journal, x + 130, y), i)
+		i += 1
+	}
+	t.Equal(Sanctuary(1, SiteX(6), SiteY(6)), -1)
+	t.Equal(LightCount(journal), 4)
+	t.Equal(SiteAt(CENTER, CENTER), -1)
+	t.Assert(!Visited(journal, -1) && !Visited(journal, SITE_COUNT), "out of bounds")
+	let hero = Actor{
+		id: 1
+		kind: 0
+		room: 1001
+		x: 345
+		y: 456
+		hp: 10
+		maxHp: 10
+		journal: journal
+	}
+	let restored = Actor.Decode(*json.JsonValue.Parse(hero.Encode())) ?? Actor{
+		id: 2
+		kind: 0
+		room: 0
+		x: 0
+		y: 0
+		hp: 0
+		maxHp: 1
+	}
+	t.Equal(restored.journal, journal)
+}

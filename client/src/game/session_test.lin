@@ -96,6 +96,7 @@ fun TestSessionSoloAndRetry(t: ^testing.Test) {
 	}
 	t.Assert(g.success, "outcome " + g.finished + " " + g.error + " damage " + g.totalDamage.ToString())
 	t.Assert(g.phase == 2 && g.avoided > 0, "missing boss phase or dodge")
+	t.Assert(g.bestChain >= 3 && g.chainDamage <= g.totalDamage, "confirmed combo")
 	if !g.success { return }
 	if let .Some(boss) = g.people.Get(play.BOSS_ID) {
 		t.Equal(g.totalDamage, boss.raw.maxHp)
@@ -108,7 +109,7 @@ fun TestSessionSoloAndRetry(t: ^testing.Test) {
 	t.Equal(g.items[1].count, 1)
 	(*g).Challenge()
 	t.Assert(WaitFor(g, () => g.scene != firstRoom && (*g).Instance(), 4200), "retry " + g.error + " " + g.notice)
-	t.Assert(!g.credited && !g.success && g.phase == 1, "stale fight state")
+	t.Assert(!g.credited && !g.success && g.phase == 1 && g.bestChain == 0, "stale fight state")
 }
 
 @Test
@@ -270,12 +271,55 @@ fun TestSessionTravelBeyondOriginalBounds(t: ^testing.Test) {
 		t.Fail(g.error)
 		return
 	}
-	if !Approach(g, BeaconX(1004), BeaconY(1004), 22600) {
+	if !Approach(g, play.SiteX(18), play.SiteY(18), 22600) {
 		t.Fail("travel " + g.error + " at " + (*g).X().ToString() + " " + (*g).Y().ToString())
 		return
 	}
-	t.Assert(g.beacons.Has(1004), "snow beacon")
+	t.Assert(WaitFor(g, () => play.Visited(g.journal, 18), 700), "snow beacon")
+	t.Assert(play.Visited(g.journal, 19) && play.Visited(g.journal, 20), "two camps along the high road")
+	t.Equal((*g).Camps(), 2)
+	t.Equal(play.LightCount(g.journal), 1)
 	t.Equal(g.scene, 1004)
 	t.Assert(g.crossings > 0, "expected actual host transfer")
-	t.Assert(play.DistSq(g.me.raw.x, g.me.raw.y, BeaconX(1004), BeaconY(1004)) < 46 * 46, "client and server positions diverged")
+	t.Assert(play.DistSq(g.me.raw.x, g.me.raw.y, play.SiteX(18), play.SiteY(18)) < 46 * 46, "client and server positions diverged")
+}
+
+@Test
+fun TestSessionShelterRespawnAndReconnect(t: ^testing.Test) {
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let g = Session.New(app.Port(), 1)
+	if !WaitFor(g, () => g.scene == 1001, 4200) || !Approach(g, play.SiteX(1), play.SiteY(1), 7000) {
+		(*g).Close()
+		t.Fail("could not reach the camp " + g.error)
+		return
+	}
+	t.Assert(WaitFor(g, () => play.Visited(g.journal, 1) && g.me.raw.hp == g.me.raw.maxHp, 4200), "rest until fully healed")
+	// Deliberately stand next to the elite east of the first camp.
+	if !Approach(g, play.CENTER - 424, play.CENTER - 486, 2500) || !WaitFor(g, () => (*g).Dead(), 16400) {
+		t.Fail("no defeat at the elite " + g.error + " hp " + g.me.raw.hp.ToString())
+		(*g).Close()
+		return
+	}
+	(*g).Respawn()
+	t.Assert(WaitFor(g, () => !(*g).Dead() && (*g).Site() == 1, 2300), "expected the closest unlocked shelter")
+	t.Equal(g.me.raw.hp, g.me.raw.maxHp)
+	let before = g.journal
+	(*g).Close()
+	time.SleepMillis(340)
+	let next = Session.New(app.Port(), 1)
+	defer {
+		(*next).Close()
+	}
+	t.Assert(WaitFor(next, () => (*next).World(), 4800), "reconnect " + next.error)
+	t.Equal(next.journal, before)
+	t.Assert(play.Visited(next.journal, 1) && next.discovery < 0, "reconnect must not celebrate old visits")
 }

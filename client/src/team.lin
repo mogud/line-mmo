@@ -1,0 +1,92 @@
+//! Two packaged clients, two ordinary guest sessions, one field route and
+//! one shared challenge. The driver only starts the clients and checks logs.
+
+import mmo_client.game
+import mmo_client.ui
+import mmo_shared as play
+import std.strings
+
+def Tour {
+	fun Team(var self, g: ^game.Session, hud: ^ui.Hud) {
+		let lead = g.pid == 10001
+		let other = if lead { 10002 } else { 10001 }
+		let age = g.now - self.since
+		if (*g).Instance() {
+			(*hud).navigate = false
+			(*hud).buddy = 0
+			(*hud).panel = ""
+			self.step = 10
+			Println("team instance " + g.scene.ToString() + " members " + g.members.Len().ToString() + " crossings " + g.crossings.ToString())
+			if lead {
+				_ = (*g).Cast(4, other, false)
+			}
+			return
+		}
+		let mate = match g.people.Get(other) {
+			.Some(a) => a
+			.None => return
+		}
+		match self.step {
+			0 => {
+				if age < 1250 { return }
+				if lead {
+					(*g).Invite(other)
+				} else {
+					if g.invite == 0 { return }
+					(*g).Join()
+				}
+				self.Next(g, "invite")
+			}
+			1 => {
+				if !(*g).Grouped(other) { return }
+				(*hud).Toggle(g, "party")
+				self.Next(g, "party")
+			}
+			2 => {
+				if lead {
+					if age < 1100 { return }
+					(*hud).Go(g, 7)
+				} else {
+					// Let the leader pass the normal view range before following.
+					if play.DistSq(mate.raw.x, mate.raw.y, (*g).X(), (*g).Y()) < 560 * 560 {
+						return
+					}
+					(*hud).Track(g, other)
+				}
+				self.Next(g, "following")
+			}
+			3 => {
+				if lead {
+					(*hud).Follow(g)
+				} else {
+					(*hud).Background(g)
+				}
+				if !play.Visited(g.journal, 7) || !play.Visited(mate.raw.journal, 7) { return }
+				self.Next(g, "reunion")
+			}
+			4 => {
+				if age < 1700 { return }
+				if lead {
+					(*hud).Go(g, -1)
+				}
+				self.Next(g, "")
+			}
+			5 => {
+				if lead {
+					(*hud).Follow(g)
+				} else {
+					(*hud).Background(g)
+				}
+				if !(*g).AtGate() || !play.AtGate(mate.raw.x, mate.raw.y) { return }
+				self.Next(g, "gate")
+			}
+			6 => {
+				(*g).Move(0, 0, false)
+				if !lead || age < 900 { return }
+				(*g).Challenge()
+				self.Next(g, "")
+			}
+			_ => {}
+		}
+	}
+}

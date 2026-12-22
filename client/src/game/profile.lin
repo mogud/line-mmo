@@ -17,6 +17,14 @@ def Session {
 		}
 	}
 
+	pub fun Grouped(self, id: I64) -> Bool {
+		if self.party == 0 { return false }
+		for member in self.members {
+			if member == id { return true }
+		}
+		false
+	}
+
 	pub fun ReadMail(self) {
 		_ = (*self.client).Call("cmd", protocol.CMD_MAIL_SYNC, "{}")
 	}

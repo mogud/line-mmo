@@ -13,6 +13,13 @@ struct Tour {
 	step: I64 = 0
 	since: I64 = 0
 	record: Bool = false
+	team: Bool = false
+	journey: Bool = false
+	circuit: Bool = false
+	leg: I64 = 0
+	stop: I64 = 0
+	pathShot: Bool = false
+	companionShot: Bool = false
 	intro: I64 = 0
 	frames: I64 = 0
 	previous: I64 = 0
@@ -48,6 +55,12 @@ def Tour {
 		if g.explode > (*g).Clock() {
 			if play.DistSq(a.x, a.y, g.cx, g.cy) < 112 * 112 {
 				x = if g.cx < play.BOSS_X { 1 } else { -1 }
+			}
+		} else if self.team {
+			let targetX = play.BOSS_X + (if g.pid == 10001 { -45 } else { 45 })
+			if play.DistSq(a.x, a.y, targetX, play.BOSS_Y + 20) > 11 * 11 {
+				x = targetX - a.x
+				y = play.BOSS_Y + 20 - a.y
 			}
 		} else if play.DistSq(a.x, a.y, play.BOSS_X, play.BOSS_Y) > 52 * 52 {
 			x = play.BOSS_X - a.x
@@ -99,6 +112,75 @@ def Tour {
 		self.since = g.now
 	}
 
+	fun Excursion(var self, g: ^game.Session, hud: ^ui.Hud) {
+		let age = g.now - self.since
+		match self.stop {
+			0 => {
+				if age < 650 { return }
+				(*hud).Go(g, 1)
+				self.snap = "depart"
+			}
+			1 => {
+				(*hud).Follow(g)
+				if age > 1300 && !self.pathShot {
+					self.snap = "path"
+					self.pathShot = true
+				}
+				if hud.navigate || !play.Visited(g.journal, 1) { return }
+				self.snap = "camp"
+			}
+			2 => {
+				if age < 1360 { return }
+				(*hud).Visit(g)
+				self.snap = "keeper"
+			}
+			3 => {
+				if age < 1780 { return }
+				(*hud).Go(g, 0)
+			}
+			4 => {
+				(*hud).Follow(g)
+				let target = [0, 6, 18, 12]
+				let shots = ["windlight", "amber", "frost", "violet"]
+				if hud.navigate || !play.Visited(g.journal, target[self.leg]) { return }
+				self.snap = shots[self.leg]
+			}
+			5 => {
+				if age < 2200 { return }
+				if self.circuit && self.leg < 3 {
+					let stops = [6, 18, 12]
+					(*hud).Go(g, stops[self.leg])
+					self.leg += 1
+					self.stop = 4
+					self.since = g.now
+					return
+				}
+				(*hud).Toggle(g, "map")
+				self.snap = "journey"
+				Println("journey camps " + (*g).Camps().ToString() + " lights " + play.LightCount(g.journal).ToString())
+			}
+			6 => {
+				if age < 1160 { return }
+				(*hud).Go(g, -1)
+			}
+			7 => {
+				(*hud).Follow(g)
+				if age > 2500 && !self.companionShot {
+					self.snap = "companion"
+					self.companionShot = true
+				}
+				if hud.navigate || !(*g).AtGate() { return }
+				self.snap = "home"
+			}
+			_ => {
+				self.journey = false
+				return
+			}
+		}
+		self.stop += 1
+		self.since = g.now
+	}
+
 	fun Input(var self, g: ^game.Session, hud: ^ui.Hud) {
 		if g.finished != "" {
 			if !self.complete && self.step != 20 && (!g.success || g.credited) {
@@ -106,7 +188,14 @@ def Tour {
 				self.step = 20
 				self.since = g.now
 				Println("fight " + g.finished + " credit " + g.credited.ToString() + " dodged " + g.avoided.ToString())
+				if let .Some(boss) = g.people.Get(play.BOSS_ID) {
+					Println("damage " + g.totalDamage.ToString() + " max " + boss.raw.maxHp.ToString())
+				}
 			}
+			return
+		}
+		if self.journey && (*g).Dead() && (*g).World() {
+			(*g).Respawn()
 			return
 		}
 		if !(*g).Ready() { return }
@@ -115,12 +204,23 @@ def Tour {
 			self.ready = true
 		}
 		let age = g.now - self.since
+		if self.team && self.step < 10 {
+			self.Team(g, hud)
+			return
+		}
 		if self.record && self.step == 0 {
 			self.Field(g, hud)
 			return
 		}
+		if self.journey && self.step == 4 {
+			if self.stop == 0 {
+				(*hud).panel = ""
+			}
+			self.Excursion(g, hud)
+			return
+		}
 		match self.step {
-			0 => if age > 660 { self.Next(g, "entry") }
+			0 => if age > 1090 { self.Next(g, "entry") }
 			1 => {
 				(*hud).panel = "map"
 				self.Next(g, "atlas")
@@ -163,6 +263,13 @@ def Tour {
 
 	fun Observe(var self, g: ^game.Session, cam: view.Camera, c: engine.Canvas) {
 		if g.scene == 0 { return }
+		if (*g).World() {
+			if self.frames > 0 {
+				self.maxStep = math.Max(self.maxStep, math.Abs(cam.x - self.previous as F64))
+			}
+			self.frames += 1
+			self.previous = engine.Round(cam.x)
+		}
 		if self.record {
 			if self.step == 20 && g.now - self.since > 1850 {
 				self.complete = true
@@ -171,19 +278,12 @@ def Tour {
 		}
 		if self.queued != "" {
 			engine.Screenshot(self.queued + ".png")
-			Println(self.queued + " room " + g.scene.ToString() + " fps " + c.rl.FPS().ToString())
+			Println(self.queued + " room " + g.scene.ToString() + " fps " + (if c.fps == 0 { "warming" } else { c.fps.ToString() }))
 			if self.queued == "result" {
 				self.complete = true
 			}
 		}
 		self.queued = self.snap
 		self.snap = ""
-		if (*g).World() {
-			if self.frames > 0 {
-				self.maxStep = math.Max(self.maxStep, math.Abs(cam.x - self.previous as F64))
-			}
-			self.frames += 1
-			self.previous = engine.Round(cam.x)
-		}
 	}
 }

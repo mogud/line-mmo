@@ -1,0 +1,23 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import mmo_shared as play
+import std.testing
+
+@Test
+fun TestWarningPointsIntoArena(t: ^testing.Test) {
+	let r = 90
+	for x in [0, 5, 42, 230, 470, 499, 500] {
+		for y in [0, 5, 42, 230, 470, 499, 500] {
+			for dx in [-53, 0, 53] {
+				for dy in [-53, 0, 53] {
+					let cx = math.ClampI64(x + dx, 0, play.DUNGEON_EDGE)
+					let cy = math.ClampI64(y + dy, 0, play.DUNGEON_EDGE)
+					let target = WayOut.Find(x, y, cx, cy, r)
+					t.Assert(target.Valid(), "arrow cannot point beyond a wall")
+					t.Assert(play.DistSq(target.x, target.y, cx, cy) > r * r, "target outside impact")
+				}
+			}
+		}
+	}
+}

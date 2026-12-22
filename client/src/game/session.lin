@@ -14,6 +14,10 @@ pub struct Avatar {
 	pub fromY: F64
 	pub updated: I64
 	pub facing: I64 = 1
+	pub direction: I64 = 1
+	pub step: F64 = 0.0
+	pub chip: I64 = 0
+	pub chipAt: I64 = 0
 	pub walking: Bool = false
 	pub flash: I64 = 0
 	pub swing: I64 = 0
@@ -40,13 +44,85 @@ def Avatar {
 		math.Round(self.y) as I64
 	}
 
+	// South is zero and east is two. Mirror east-facing poses for the west.
+	pub fun Turn(var self, dx: I64, dy: I64) {
+		if dx == 0 && dy == 0 { return }
+		if dx != 0 {
+			self.facing = if dx < 0 { -1 } else { 1 }
+		}
+		let u = math.AbsI64(dx)
+		let v = math.AbsI64(dy)
+		if v * 100 <= u * 41 {
+			self.direction = 2
+		} else {
+			let diagonal = u * 100 > v * 41
+			self.direction = if dy > 0 {
+				if diagonal {
+					1
+				} else {
+					0
+				}
+			} else {
+				if diagonal {
+					3
+				} else {
+					4
+				}
+			}
+		}
+	}
+
+	pub fun ForwardX(self) -> I64 {
+		if self.direction == 0 || self.direction == 4 {
+			0
+		} else {
+			self.facing
+		}
+	}
+
+	pub fun ForwardY(self) -> I64 {
+		if self.direction == 2 {
+			0
+		} else if self.direction < 2 {
+			1
+		} else {
+			-1
+		}
+	}
+
+	pub fun Busy(self, now: I64) -> Bool {
+		self.action > 0 && now - self.swing < (if self.action == 1 { 314 } else { 420 })
+	}
+
+	pub fun ChipHealth(self, now: I64) -> I64 {
+		let age = now - self.chipAt
+		if age >= 590 || self.chip <= self.raw.hp { return self.raw.hp }
+		self.raw.hp + (self.chip - self.raw.hp) * math.MinI64(390, 590 - age) / 390
+	}
+
+	fun Damage(var self, hp: I64, now: I64) {
+		if hp < self.raw.hp {
+			self.chip = self.ChipHealth(now)
+			self.chipAt = now
+		}
+		self.raw.hp = hp
+	}
+
+	fun Stride(var self, ox: F64, oy: F64) {
+		if self.raw.kind != 0 || !self.walking { return }
+		let x = self.x - ox
+		let y = self.y - oy
+		self.step += math.Min(10.0, math.Sqrt(x * x + y * y))
+	}
+
 	fun Sync(var self, a: play.Actor, now: I64) {
 		self.fromX = self.x
 		self.fromY = self.y
 		self.walking = a.x != self.raw.x || a.y != self.raw.y
-		if a.x != self.raw.x {
-			self.facing = if a.x < self.raw.x { -1 } else { 1 }
+		if !self.Busy(now) || a.dash > 0 {
+			self.Turn(a.x - self.raw.x, a.y - self.raw.y)
 		}
+		self.Damage(a.hp, now)
 		if a.skill > 0 && a.castAt != self.raw.castAt {
 			self.action = a.skill
 			self.swing = now
@@ -57,8 +133,11 @@ def Avatar {
 
 	fun Interpolate(var self, now: I64) {
 		let delta = math.Clamp((now - self.updated) as F64 / play.SNAPSHOT_MS as F64, 0.0, 1.0)
+		let ox = self.x
+		let oy = self.y
 		self.x = self.fromX + (self.raw.x as F64 - self.fromX) * delta
 		self.y = self.fromY + (self.raw.y as F64 - self.fromY) * delta
+		self.Stride(ox, oy)
 	}
 }
 
@@ -122,6 +201,10 @@ pub struct Session {
 	pub prizeExp: I64 = 0
 	pub prizeGold: I64 = 0
 	pub totalDamage: I64 = 0
+	pub chain: I64 = 0
+	pub chainAt: I64 = 0
+	pub bestChain: I64 = 0
+	pub chainDamage: I64 = 0
 	pub avoided: I64 = 0
 	pub people: Map[I64, ^Avatar]
 	pub me: ^Avatar
@@ -162,7 +245,9 @@ pub struct Session {
 	pub shake: I64 = 0
 	pub effects: List[Effect]
 	pub sounds: List[String]
-	pub beacons: Map[I64, Bool]
+	pub journal: I64 = 0
+	pub discovery: I64 = -1
+	pub discoveredAt: I64 = 0
 	pub marker: Bool = false
 	pub markerX: I64 = 0
 	pub markerY: I64 = 0
@@ -205,7 +290,6 @@ def Session {
 			effects: []
 			sounds: []
 			pending: []
-			beacons: [:]
 		}
 	}
 
@@ -287,22 +371,6 @@ def Session {
 			amount: amount
 			duration: ms
 		})
-	}
-}
-
-pub fun BeaconX(zone: I64) -> I64 {
-	if zone % 2 == 1 {
-		play.CENTER - 1930
-	} else {
-		play.CENTER + 1930
-	}
-}
-
-pub fun BeaconY(zone: I64) -> I64 {
-	if zone <= 1002 {
-		play.CENTER - 1930
-	} else {
-		play.CENTER + 1930
 	}
 }
 

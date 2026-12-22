@@ -1,0 +1,81 @@
+//! Landmark dressing, cloudlets from chimneys, and ground-level breadcrumbs.
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_shared as play
+
+fun Waykeepers(c: engine.Canvas, cam: Camera, g: ^game.Session, labels: Bool) {
+	var id = 0
+	for id < play.SITE_COUNT {
+		let site = id
+		id += 1
+		if play.IsLight(site) { continue }
+		let x = play.SiteX(site)
+		let y = play.SiteY(site)
+		let u = cam.Wx(x - 43)
+		let v = cam.Wy(y + 9)
+		if u < -100 || u > c.w + 100 || v < -28 || v > c.h + 166 { continue }
+		let zone = 1001 + site / play.SITES_PER_ZONE
+		let known = play.Visited(g.journal, site)
+		if labels {
+			let color = if known { Hue(zone) } else { 0xffe9ac }
+			let title = if known { "守灯人 · " + game.KeeperName(zone) } else { game.SiteName(site) }
+			let top = v - cam.Size(58)
+			let width = c.Measure(title, 17) + 22
+			c.Box(u - width / 2, top - 3, width, 25, engine.Alpha(0x102132, 204))
+			c.Center(title, u, top, 17, color)
+			if !known {
+				Star(c, u, top - 13 + Wave(g.now, 910, 4), 6, 0xffd35e)
+			}
+			continue
+		}
+		let t = g.now + id * 197
+		let size = cam.Size(48)
+		unsafe engine.Ellipse(u as I32, v as I32, cam.Size(16) as F32, cam.Size(5) as F32, engine.Ink(engine.Alpha(0x071d2b, 142)))
+		c.Tile(c.travelers, t / 356 % 4 * 48, (zone - 1001) * 48, 48, 48, u - cam.Size(22), v - cam.Size(43), size, size, engine.WHITE)
+		c.Glow(u + cam.Size(17), v - cam.Size(22), cam.Size(24), engine.Alpha(0xffbb42, 138 + Wave(t, 830, 34)))
+		for i in [0, 1, 2, 3, 4, 5] {
+			let a = (t / 22 + i * 13) % 78
+			let tx = u + cam.Size(17 + Wave(t + i * 140, 1160, 4))
+			let ty = v - cam.Size(22 + a / 2)
+			Star(c, tx, ty, 2 + i % 3, engine.Alpha(0xffe6a5, 238 - a * 3))
+		}
+	}
+}
+
+fun Chimney(c: engine.Canvas, cam: Camera, p: engine.Prop, t: I64) {
+	let x = cam.Wx(p.x + 24)
+	let y = cam.Wy(p.y - 70)
+	for i in [0, 1, 2, 3, 4, 5] {
+		let frame = (t / 43 + p.x * 7 + i * 16) % 96
+		let u = x + cam.Size(frame / 4) + Wave(t + i * 431, 3700, 7)
+		c.Dot(u, y - cam.Size(frame / 2), cam.Size(3 + frame / 11), engine.Alpha(0xffedd5, 102 - frame))
+	}
+}
+
+fun Route(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	let dx = g.markerX - (*g).X()
+	let dy = g.markerY - (*g).Y()
+	let distance = math.Sqrt((dx * dx + dy * dy) as F64) as I64
+	if distance < 50 { return }
+	let ux = cam.Wx((*g).X())
+	let uy = cam.Wy((*g).Y())
+	var i = 26 + g.now / 36 % 33
+	for i < math.MinI64(distance, 495) {
+		let x = ux + cam.Size(dx * i / distance)
+		let y = uy + cam.Size(dy * i / distance)
+		if x < 0 || y < 0 || x > c.w || y > c.h { break }
+		let opacity = math.MinI64(213, (i - 20) * 6)
+		let endX = x + 7 * dx / distance
+		let endY = y + 7 * dy / distance
+		for side in [-1, 1] {
+			let a = x + (side * 6 * dy - 2 * dx) / distance
+			let b = y - (side * 6 * dx + 2 * dy) / distance
+			c.Line(a, b + 2, endX, endY + 2, engine.Alpha(0x292636, opacity))
+			c.Line(a, b, endX, endY, engine.Alpha(0xffdd78, opacity))
+			c.Line(a, b + 1, endX, endY + 1, engine.Alpha(0xfff5c2, opacity))
+		}
+		c.Glow(x, y, 21, engine.Alpha(0xffdb60, opacity / 2))
+		i += 33
+	}
+}

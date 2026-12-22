@@ -1,0 +1,94 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import line_mmo.server
+import mmo_client.game
+import mmo_shared as play
+import std.testing
+import std.time
+
+fun RunParty(sessions: List[^game.Session], huds: List[^Hud], limit: I64, done: () -> Bool) -> Bool {
+	let start = time.NowNanos()
+	for time.ElapsedNanos(start) < limit * 1000000 {
+		time.SleepMillis(17)
+		let now = time.NowNanos() / 1000000
+		var i = 0
+		for g in sessions {
+			let dt = math.ClampI64(now - g.now, 1, 60)
+			(*g).Pump(now)
+			if g.disconnected { return false }
+			if (*g).Ready() {
+				if i == 0 {
+					(*huds[i]).Follow(g)
+				} else {
+					(*huds[i]).Background(g)
+				}
+			}
+			(*g).Advance(dt)
+			(*g).sounds = []
+			i += 1
+		}
+		if done() { return true }
+	}
+	false
+}
+
+@Test
+fun TestPartyRouteAcrossHosts(t: ^testing.Test) {
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let a = game.Session.New(app.Port(), 1)
+	let b = game.Session.New(app.Port(), 2)
+	let c = game.Session.New(app.Port(), 3)
+	defer {
+		(*a).Close()
+		(*b).Close()
+		(*c).Close()
+	}
+	let sessions = [a, b, c]
+	let first = box Hud.New()
+	let second = box Hud.New()
+	let huds = [first, second, box Hud.New()]
+	if !RunParty(sessions, huds, 7000, () => a.people.Has(b.pid) && c.people.Has(a.pid)) {
+		t.Fail("players could not see each other at spawn")
+		return
+	}
+	(*second).Go(b, 1)
+	(*second).Background(b)
+	t.Assert(!second.navigate && b.dx == 0 && b.dy == 0, "background must cancel ordinary auto-walk")
+	(*a).Invite(b.pid)
+	t.Assert(RunParty(sessions, huds, 2500, () => b.invite > 0), "party invitation")
+	(*b).Join()
+	t.Assert(RunParty(sessions, huds, 2500, () => (*a).Grouped(b.pid) && (*b).Grouped(a.pid)), "party membership")
+	(*first).Go(a, 7)
+	t.Assert(RunParty(sessions, huds, 8700, () => !first.navigate && play.Visited(a.journal, 7)), "leader at maple camp")
+	t.Equal(a.scene, 1002)
+	t.Assert(!c.people.Has(a.pid) && !a.people.Has(c.pid), "distant non-members must remain hidden")
+	if !RunParty(sessions, huds, 900, () => b.people.Has(a.pid) && a.people.Has(b.pid)) {
+		t.Fail("missing cross-host party positions")
+		return
+	}
+	t.Equal(b.journal, 0)
+	(*second).Track(b, a.pid)
+	t.Assert(RunParty(sessions, huds, 8200, () => b.scene == 1002 && (*b).Site() == 7 && play.Visited(b.journal, 7)), "follow across boundary")
+	t.Assert(second.navigate && second.buddy == a.pid, "stay attached at destination")
+	(*first).Go(a, 1)
+	t.Assert(RunParty(sessions, huds, 11500, () => !first.navigate && (*b).Site() == 1), "follow across second seam")
+	(*second).Track(b, a.pid)
+	t.Assert(!second.navigate && second.buddy == 0, "manual stop")
+	(*first).Go(a, 7)
+	t.Assert(RunParty(sessions, huds, 9300, () => !first.navigate && (*a).Site() == 7), "leader returns east")
+	t.Assert(b.people.Has(a.pid) && !c.people.Has(a.pid), "only current members can see leader")
+	(*second).Track(b, a.pid)
+	(*b).Leave()
+	t.Assert(RunParty(sessions, huds, 2400, () => b.party == 0 && !b.people.Has(a.pid) && !second.navigate && !a.people.Has(b.pid)), "leaving clears shared positions and cancels follow")
+	t.Assert(!b.marker && second.buddy == 0, "no stale route")
+}

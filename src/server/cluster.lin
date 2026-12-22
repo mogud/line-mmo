@@ -222,8 +222,18 @@ def MmoCluster {
 		}
 
 		let entry = Mutex[?EntryHandler].New(.None)
-		let field: ?world.PlayField = if cfg.playable { .Some(world.PlayField.New()) } else { .None }
 		let chatHub = logic.ChatHub.New()
+		let field: ?world.PlayField = if cfg.playable { .Some(world.PlayField.WithParty((rid, pid) => {
+			let allies: List[I64] = []
+			if let .Some(party) = chatHub.GetPlayerParty(rid, pid) {
+				for member in party.members {
+					if member.realmId == rid && member.playerId != pid {
+						allies.Push(member.playerId)
+					}
+				}
+			}
+			allies
+		})) } else { .None }
 		let matchmaker = logic.Matchmaker.New((_) => {})
 		let realms: Map[I64, RealmNode] = [:]
 		let realmOrder: List[I64] = []

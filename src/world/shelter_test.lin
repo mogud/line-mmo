@@ -1,0 +1,48 @@
+@file:When(BuildTarget.IS_TEST)
+
+import mmo_shared as play
+import std.testing
+
+@Test
+fun TestShelterUnlockAndRest(t: ^testing.Test) {
+	let field = PlayField.New()
+	let x = play.SiteX(1)
+	let y = play.SiteY(1)
+	var p = ZonePlayer{
+		playerId: 10001
+		realmId: 1
+		x: x
+		y: y
+		hp: 100
+		stats: CombatStatsFromPower(1, 100)
+		effects: box StatusEffects.New()
+		drive: Drive.New(x, y)
+		mirroredTo: []
+	}
+	p.hp = field.Rest(p, 1370)
+	t.Equal(p.hp, 149)
+	t.Assert(p.drive.sheltered && play.Visited(p.drive.journal, 1), "reach a camp")
+	t.Equal(field.Rest(p, 2000), 149)
+	(*p.drive).Cast(SKILL_BASIC, 2000, 5017)
+	t.Assert(!p.drive.sheltered, "attacking interrupts rest")
+	t.Equal(field.Rest(p, 4999), 149)
+	p.hp = 294
+	t.Equal(field.Rest(p, 5000), 295)
+	p.x = x + play.SHELTER_RADIUS + 1
+	_ = field.Rest(p, 5010)
+	t.Assert(!p.drive.sheltered, "leaving a camp")
+	p.x = play.SiteX(0)
+	p.y = play.SiteY(0)
+	_ = field.Rest(p, 8000)
+	t.Equal(p.drive.journal, 3)
+	let d = Drive.New(play.START_X, play.START_Y)
+	field.Restore(10002, 1001, 250, d, p.effects)
+	t.Equal(d.journal, 0)
+	field.Restore(10001, 1001, 250, d, p.effects)
+	t.Equal(d.journal, 3)
+	field.Carry(p, 1002, 8900)
+	let next = Drive.New(play.CENTER, play.CENTER - 12)
+	field.Restore(10001, 1002, 1390, next, p.effects)
+	t.Equal(next.journal, 3)
+	t.Assert(!next.sheltered, "shelter must not follow the player across a seam")
+}

@@ -1,6 +1,6 @@
 //! Play session constants and wire names. The regular stress profile stays untouched.
 
-pub const PLAY_VERSION: String = "ruins-1"
+pub const PLAY_VERSION: String = "ruins-2"
 pub const PLAY_PORT: I64 = 17410
 pub const ENTER_WORLD: String = "play.enter"
 pub const SNAPSHOT: String = "play.snapshot"

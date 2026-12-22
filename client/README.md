@@ -9,14 +9,17 @@ Windows x64 俯视角动作 RPG。客户端用 Lin 编写，Raylib 负责窗口�
 | 体验 | 操作 |
 | --- | --- |
 | 找到四区交界处 | 按 M 查看地图，点「前往中央遗迹」。按 F3 可观察房间号与累计交接次数 |
-| 探索四境 | M 选择地标自动行走，左键标记，右键前往。WASD 或方向键接管，滚轮调整镜头 |
+| 探索四境 | 按 M 点营地、风灯或中央遗迹自动行走。空地左键标记，右键前往。WASD 或方向键接管，Esc 取消，滚轮缩放 |
+| 守灯人 | 行图选择「探索最近营地」，进营地按 F 问路。点亮第一盏风灯解锁野外随行灯蛾，四盏全亮后会变成金翅灯蛾 |
+| 休整与复活 | 靠近营地或风灯可回血，主动攻击会打断休整。野外倒下按 Enter 在本区最近的已发现据点复活，未发现据点时回到中央石门附近 |
 | 打怪与成长 | 左键点怪追击，长按左键或 K 普攻。Q 重击，E 旋风斩，R 治疗并套盾，空格朝移动方向闪避 |
 | 领取委托 | 累计击败野外精灵或遗迹守卫五次，按 J 领取铁剑。B 查看行囊，经验药水每瓶加 25 经验。战力在下次进入战斗场景时换算为属性 |
 | 组队合作 | P 邀请附近角色，对方按 Y 接受。队长靠近石门按 F 进入副本。鼠标指向近处队友按 R 可给对方加盾 |
-| 挑战守卫 | 快速走出红圈，半血后留意第二锤。F 再战，Enter 返回世界。世界中倒下按 Enter 复活 |
+| 跨区同行 | 组队后按 P 点「跟随队友」。切换窗口时仅主动选择的跟随继续，按方向键或 Esc 即可停止。M 显示大世界中的队友位置 |
+| 挑战守卫 | 落锤前沿箭头离开红圈，半血后留意第二锤。空格可冲刺，仍会受伤。F 再战，Enter 返回世界 |
 | 其他 | Enter 世界聊天，P 提供固定短句，L 信箱，Tab 战力榜，V 静音，F1 指引，F2 收起界面，F11 全屏 |
 
-UI 打开时服务器仍在推进。四盏风灯是本次客户端会话的探索记录。地面装饰为可穿过的软遮挡，自动行走采用直线移动。中文显示使用 Windows 等线粗体或黑体，字库由构建脚本按源码提取，自由聊天中的生僻字或字库外字符可能显示为问号。角色编号 1 至 9 供本机测试，不要让两个窗口占用相同编号。
+UI 打开时服务器仍在推进。20 处营地和 4 座风灯由开发服按角色编号记录。跨区、进出副本、重连会保留进度，关服清空。新版快照增加了探索信息，握手版本为 `ruins-2`，请配套更新客户端与开发服。地面装饰为可穿过的软遮挡，自动行走采用直线移动。中文显示使用 Windows 等线粗体或黑体，字库由构建脚本按源码提取，自由聊天中的生僻字或字库外字符可能显示为问号。角色编号 1 至 9 供本机测试，不要让两个窗口占用相同编号。
 
 ## 编译与打包
 
@@ -36,24 +39,34 @@ UI 打开时服务器仍在推进。四盏风灯是本次客户端会话的探�
 ```powershell
 $env:STONEWARD_TEST_DLL = (Resolve-Path .\dist\raylib.dll).Path
 lin test -v ./client/src/engine
+lin test -v ./client/src/view
 lin test -v ./shared
 lin test -v ./src/world
 lin test -v ./src/logic
 lin test -v -f TestMmoM1MemoryBackend ./src/server
 lin test -v -f TestPlay ./client/src/net --race --no-cache
-lin test -v -f TestSession ./client/src/game --race --no-cache
+lin test -v ./client/src/game --race --no-cache
+lin test -v ./client/src/ui --race --no-cache
 ```
 
-已有开发服运行时，使用空闲角色运行 `.\dist\Stoneward.exe --tour --slot=3`，可在隐藏窗口里穿越四区、进入副本、通关并保存实机截图。`--benchmark` 会在出生点预热后统计约 4.5 秒的帧率，期间不截图。`--smoke` 只做入场截图。三种模式都需要实际图形设备。
+以下实机测试需要启动开发服和可用的图形设备。隐藏窗口仍会渲染真实画面，使用空闲的角色编号即可。截图保存在可执行文件旁。
+
+| 命令 | 检查内容 |
+| --- | --- |
+| `.\dist\Stoneward.exe --tour --slot=3` | 连续穿越四区、进入副本、击败守卫、结算 |
+| `.\dist\Stoneward.exe --journey --slot=3` | 增加自动寻路到松针驿、问路、点灯和原路返回 |
+| `.\dist\Stoneward.exe --circuit --slot=3` | 跑完四座风灯再回中央遗迹，检查四灯记录和守卫奖励 |
+| `.\dist\Stoneward.exe --smoke` | 只做入场截图 |
+| `.\dist\Stoneward.exe --benchmark` | 预热后采样约 4.5 秒。与巡游参数共用时连续采样，截图会占用帧时间 |
 
 ### 架构
 
-- `shared/src` 共享世界常量、输入意图、方向运动、冲刺和快照。逻辑协议继续使用根包的 `line_mmo.protocol`。
+- `shared/src` 共享世界常量、24 处地标坐标、输入意图、方向运动、冲刺和快照。逻辑协议继续使用根包的 `line_mmo.protocol`。
 - `devserver/src` 启动试玩配置。普通内存服和压测沿用原有坐标及战斗配置。开发入口只签发本机测试登录票。
 - `src/net` 在后台收发逻辑、场景两条 TCP 连接。跨区使用既有场景连接，先发送源房间最后的输入确认再交接。独立副本切换时丢弃上一场景的迟到帧。
-- `src/game` 在主线程更新本地预测和远端插值。服务端每约 20 毫秒模拟一次，约 80 毫秒下发附近实体。交接延续位移、生命、护盾和冷却，结算按服务端总计，入账等待逻辑服确认。
+- `src/game` 在主线程更新本地预测和远端插值。服务端每约 20 毫秒模拟一次，约 80 毫秒下发附近实体。交接延续位移、生命、护盾和冷却。队伍成员能跨区看到彼此的位置，离队后恢复普通可见范围。结算按服务端总计，入账等待逻辑服确认。
 - `src/engine`、`src/view` 和 `src/ui` 管理资源、相机、深度、战斗特效和中文界面。整个世界为 6000 × 6000，四块纹理按同一世界坐标对齐。两台场景主机各承载两个分区，客户端持续显示相邻区域的实体。
-- `assets` 已含运行时美术和声音。可选离线工具 `tools/paint.cjs` 依赖 Node、@napi-rs/canvas 0.1.100 和 sharp 0.34.5，`tools/score.cjs` 只依赖 Node。另有开发用 `--record`，需先在 dist 建空的 capture 目录并预留 5 GB 空间，跑完后用 `node client/tools/encode.cjs` 和 FFmpeg 合成演示。
+- `assets` 已含运行时美术和声音。可选离线工具 `tools/paint.cjs` 绘制场景，`tools/cartography.cjs` 生成行图，`tools/rangers.cjs` 生成八向角色、守灯人和灯蛾。绘制工具使用 Node、@napi-rs/canvas 0.1.100 和 sharp 0.34.5，`tools/score.cjs` 只依赖 Node。录制演示可先在 dist 下创建空的 capture 目录，再运行 `Stoneward.exe --record --journey`，1280 × 720 建议预留 10 GB 临时空间。录完运行 `node client/tools/encode.cjs` 和 FFmpeg 合成视频。
 
 ### Windows 双窗口焦点
 
@@ -66,9 +79,10 @@ Windows 版 Raylib 将原生 GLFW 编进了 `raylib.dll`。游戏不依赖独立
 ```powershell
 .\build-game.ps1 -Zip
 .\client\tools\test-focus.ps1
+.\client\tools\test-focus.ps1 -Party
 .\client\tools\test-focus.ps1 -StressSeconds 132
 ```
 
-默认模式切换 40 次，然后检查两位玩家各自完成四次跨区交接、通关和奖励入账。指定 `-StressSeconds` 时，两个普通客户端静音运行到指定时长，持续切换焦点，最后检查它们能否正常退出。日志和巡游截图保存在 `.lin/focus-check`。两种模式共用目录，请依次执行。
+默认模式切换 40 次，然后检查两位玩家各自完成四次跨区交接、通关和奖励入账。指定 `-StressSeconds` 时，两个普通客户端静音运行到指定时长，持续切换焦点，最后检查它们能否正常退出。日志和巡游截图保存在 `.lin/focus-check`。使用 `-Party` 会在独立内存服里让两个客户端组队，队员等队长离开附近视野后才开始跟随，在赤叶驿会合，再一起回去挑战守卫。脚本校验房间号、双方结算奖励和总伤害。三种模式共用目录，请依次执行。
 
 双人协作可另行验证。移动时切走，确认后台角色停步，再试打开面板后切回。用 P 邀请、Y 接受，由队长在石门按 F。双方按 F3 确认进入同一副本，通关后对照两份结算的伤害总和与首领最大生命值，最后分别按 Enter 返回大世界。

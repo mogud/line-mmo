@@ -1,0 +1,94 @@
+//! One windlight and five shelters per quadrant. Coordinates match the
+//! plazas in client/tools/paint.cjs. Indices are stable journal bits.
+pub const SITES_PER_ZONE: I64 = 6
+pub const SITE_COUNT: I64 = 24
+pub const SHELTER_RADIUS: I64 = 70
+
+pub fun Light(zone: I64) -> I64 {
+	(zone - 1001) * SITES_PER_ZONE
+}
+
+pub fun SiteX(id: I64) -> I64 {
+	let offset = match id % SITES_PER_ZONE {
+		1 => 560
+		2 => 1440
+		3 => 2390
+		4 => 2069
+		5 => 823
+		_ => 1930
+	}
+	if id / SITES_PER_ZONE % 2 == 0 {
+		CENTER - offset
+	} else {
+		CENTER + offset
+	}
+}
+
+pub fun SiteY(id: I64) -> I64 {
+	let offset = match id % SITES_PER_ZONE {
+		1 => 510
+		2 => 1390
+		3 => 2470
+		4 => 678
+		5 => 1940
+		_ => 1930
+	}
+	if id / SITES_PER_ZONE < 2 {
+		CENTER - offset
+	} else {
+		CENTER + offset
+	}
+}
+
+pub fun IsLight(id: I64) -> Bool {
+	id >= 0 && id < SITE_COUNT && id % SITES_PER_ZONE == 0
+}
+
+pub fun Visited(journal: I64, id: I64) -> Bool {
+	id >= 0 && id < SITE_COUNT && journal & 1 << id != 0
+}
+
+pub fun LightCount(journal: I64) -> I64 {
+	var count = 0
+	var i = 0
+	for i < SITE_COUNT {
+		if Visited(journal, i) {
+			count += 1
+		}
+		i += SITES_PER_ZONE
+	}
+	count
+}
+
+/// A shrine or fire can only be discovered while inside its circle.
+pub fun SiteAt(x: I64, y: I64) -> I64 {
+	let first = Light(Zone(x, y))
+	var id = first
+	for id < first + SITES_PER_ZONE {
+		if DistSq(x, y, SiteX(id), SiteY(id)) <= SHELTER_RADIUS * SHELTER_RADIUS {
+			return id
+		}
+		id += 1
+	}
+	-1
+}
+
+/// Respawns must remain inside the current room. An unexplored quadrant
+/// falls back to its own side of the central gate.
+pub fun Sanctuary(journal: I64, x: I64, y: I64) -> I64 {
+	let first = Light(Zone(x, y))
+	var best = -1
+	var distance = WORLD_SIZE * WORLD_SIZE
+	var id = first
+	for id < first + SITES_PER_ZONE {
+		if Visited(journal, id) {
+			let d = DistSq(x, y, SiteX(id), SiteY(id))
+			if d < distance {
+				best = id
+				distance = d
+			}
+		}
+		id += 1
+	}
+	best
+}

@@ -1,0 +1,92 @@
+//! Navigation and the journal are views of the last authoritative field frame.
+
+import mmo_shared as play
+
+pub fun KeeperName(zone: I64) -> String {
+	match zone {
+		1001 => "松萝"
+		1002 => "丹柚"
+		1003 => "夜汀"
+		_ => "初霁"
+	}
+}
+
+pub fun SiteName(id: I64) -> String {
+	match id {
+		0 => "青岚风灯"
+		1 => "松针驿"
+		2 => "鹿角集"
+		3 => "栖鹭庄"
+		4 => "桦溪亭"
+		5 => "石泉营"
+		6 => "金枫风灯"
+		7 => "赤叶驿"
+		8 => "枫蜜集"
+		9 => "余晖庄"
+		10 => "斜阳亭"
+		11 => "铜铃营"
+		12 => "萤光风灯"
+		13 => "苇岸驿"
+		14 => "流萤集"
+		15 => "紫藤庄"
+		16 => "浮灯亭"
+		17 => "夜渡营"
+		18 => "霜白风灯"
+		19 => "霜枝驿"
+		20 => "冰河集"
+		21 => "归雪庄"
+		22 => "雾松亭"
+		23 => "北星营"
+		_ => "风灯遗迹"
+	}
+}
+
+def Session {
+	fun UpdateJournal(var self, row: play.Actor, reset: Bool) {
+		if self.journal == row.journal { return }
+		let before = self.journal
+		self.journal = row.journal
+		if reset { return }
+		let id = play.SiteAt(row.x, row.y)
+		if play.Visited(before, id) || !play.Visited(row.journal, id) { return }
+		self.discovery = id
+		self.discoveredAt = self.now
+		self.Place("beacon", play.SiteX(id), play.SiteY(id), row.room, 1450)
+		self.Cue(if play.IsLight(id) { "light" } else { "camp" })
+	}
+
+	pub fun Camps(self) -> I64 {
+		var count = 0
+		var i = 0
+		for i < play.SITE_COUNT {
+			if !play.IsLight(i) && play.Visited(self.journal, i) {
+				count += 1
+			}
+			i += 1
+		}
+		count
+	}
+
+	pub fun Site(self) -> I64 {
+		if !self.World() { return -1 }
+		play.SiteAt(self.me.raw.x, self.me.raw.y)
+	}
+
+	// Keep the closest unexplored destination first, even across a seam.
+	pub fun NextSite(self, light: Bool) -> I64 {
+		var best = -1
+		var d = play.WORLD_SIZE * play.WORLD_SIZE * 2
+		var i = 0
+		for i < play.SITE_COUNT {
+			if light == play.IsLight(i) && !play.Visited(self.journal, i) {
+				let dist = play.DistSq(self.X(), self.Y(), play.SiteX(i), play.SiteY(i))
+				if dist < d {
+					d = dist
+					best = i
+				}
+			}
+			i += 1
+		}
+		best
+	}
+}

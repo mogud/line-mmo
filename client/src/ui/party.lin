@@ -17,12 +17,24 @@ def Hud {
 		var v = y + 102
 		for member in g.members {
 			ids.Set(member, true)
-			c.Icon(8, x + 24, v, 34)
+			c.Tile(c.travelers, 192 + (member - 10001) % 3 * 64, 128, 64, 64, x + 24, v, 34, 34, engine.WHITE)
 			c.Text(play.PlayerName(member), x + 72, v + 4, 20, IVORY)
 			if member == g.leader {
 				c.Text("队长", x + 172, v + 6, 17, GOLD)
 			}
-			c.Right(if member == g.pid { "我" } else { "队友" }, x + 486, v + 5, 18, TEAL)
+			if member != g.pid && (*g).World() {
+				if let .Some(a) = g.people.Get(member) {
+					c.Text(play.ZoneName(a.raw.room), x + 246, v + 7, 17, MUTED)
+					let following = self.navigate && self.buddy == member
+					if Button(c, x + 363, v, 129, 34, if following { "停止跟随" } else { "跟随队友" }, !following) {
+						self.Track(g, member)
+					}
+				} else {
+					c.Right("尚未入场", x + 486, v + 5, 17, MUTED)
+				}
+			} else {
+				c.Right(if member == g.pid { "我" } else { "队友" }, x + 486, v + 5, 18, TEAL)
+			}
 			v += 43
 		}
 		if g.invite > 0 {

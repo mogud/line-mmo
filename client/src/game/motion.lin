@@ -29,12 +29,14 @@ def Session {
 			self.refreshAt = self.now + 75
 			_ = self.predicted.Steer(dx, dy, false)
 		}
-		if dx != 0 {
-			(*self.me).facing = if dx < 0 { -1 } else { 1 }
+		if dash || !(*self.me).Busy(self.now) {
+			(*self.me).Turn(dx, dy)
 		}
 		if dash && self.Cool(5) == 0 {
-			let x = if dx == 0 && dy == 0 { self.me.facing } else { dx }
-			if self.Steer(x, dy, true) && self.predicted.Steer(x, dy, true) {
+			let x = if dx == 0 && dy == 0 { (*self.me).ForwardX() } else { dx }
+			let y = if dx == 0 && dy == 0 { (*self.me).ForwardY() } else { dy }
+			if self.Steer(x, y, true) && self.predicted.Steer(x, y, true) {
+				(*self.me).action = 0
 				self.cooldown[4] = self.now + play.DASH_CD
 				self.lockUntil = math.MaxI64(self.lockUntil, self.now + play.DASH_MS)
 				self.Place("dash", self.X(), self.Y(), self.me.facing, 265)
@@ -93,9 +95,15 @@ def Session {
 				self.crossings += 1
 			} else {
 				self.people = [:]
+				self.marker = false
+				self.discovery = -1
 				self.effects = []
 				self.boundAt = self.now
 				self.totalDamage = 0
+				self.chain = 0
+				self.bestChain = 0
+				self.chainDamage = 0
+				self.chainAt = 0
 				self.avoided = 0
 				self.focus = 0
 				self.lastSkill = 0
@@ -134,6 +142,13 @@ def Session {
 			let a = self.people.Get(row.id) ?? Avatar.New(row, self.now)
 			if row.id == self.pid {
 				let revived = a.raw.hp == 0 && row.hp > 0
+				if self.World() {
+					self.UpdateJournal(row, reset)
+					if !revived && !reset && row.hp > a.raw.hp && play.SiteAt(row.x, row.y) >= 0 {
+						self.Place("rest", row.x, row.y, row.hp - a.raw.hp, 950)
+					}
+				}
+				(*a).Damage(row.hp, self.now)
 				(*a).raw = row
 				self.me = a
 				if revived {
@@ -145,6 +160,11 @@ def Session {
 				(*a).y = self.predicted.y
 			} else {
 				(*a).Sync(row, self.now)
+				if row.kind == 0 && a.swing == self.now && row.target != row.id {
+					if let .Some(victim) = self.people.Get(row.target) {
+						(*a).Turn(victim.raw.x - row.x, victim.raw.y - row.y)
+					}
+				}
 			}
 			next.Set(row.id, a)
 		}
@@ -174,10 +194,13 @@ def Session {
 			self.predicted.y += self.residualY * blend
 			self.residualX *= 1.0 - blend
 			self.residualY *= 1.0 - blend
+			let ox = self.me.x
+			let oy = self.me.y
 			self.predicted.Step(elapsed, self.Instance())
 			(*self.me).x = self.predicted.x
 			(*self.me).y = self.predicted.y
 			(*self.me).walking = self.dx != 0 || self.dy != 0
+			(*self.me).Stride(ox, oy)
 			if self.World() {
 				self.Explore()
 			}
@@ -201,12 +224,6 @@ def Session {
 		if self.area != zone {
 			self.area = zone
 			self.changedAt = self.now
-		}
-		if !self.beacons.Has(zone) && play.DistSq(self.me.raw.x, self.me.raw.y, BeaconX(zone), BeaconY(zone)) < 78 * 78 {
-			self.beacons.Set(zone, true)
-			self.Place("beacon", BeaconX(zone), BeaconY(zone), zone, 1300)
-			self.Alert(play.ZoneName(zone) + "风灯已点亮   " + self.beacons.Len().ToString() + " / 4")
-			self.Cue("loot")
 		}
 		if self.marker && play.DistSq(self.X(), self.Y(), self.markerX, self.markerY) < 55 * 55 {
 			self.marker = false

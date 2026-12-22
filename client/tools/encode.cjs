@@ -23,16 +23,21 @@ function sound(ms,id,gain=1,limit=Infinity){
  if(!/^[a-z]+$/.test(id))throw Error("Unknown cue");
  const source=fs.readFileSync(path.join(root,'assets',id+'.wav'));
  const pos=Math.round(ms*rate/1000);
- const n=Math.min((source.length-44)/2,mix.length-pos,limit*rate/1000);
+ const period=(source.length-44)/2;
+ const loop=id==='meadow'||id==='citadel';
+ const n=Math.min(loop?Infinity:period,mix.length-pos,limit*rate/1000);
  for(let i=0;i<n;i++){
-  mix[pos+i]+=source.readInt16LE(44+i*2)/32768*gain*Math.min(1,(n-i)/300);
+  mix[pos+i]+=source.readInt16LE(44+(i%period)*2)/32768*gain*Math.min(1,(n-i)/300);
  }
 }
-let step=0,track='',since=0;
+let step=0,track='',since=0,finished=false;
 for(let [t,kind,num,room,walk] of rows){
  const time=Number(t);
- if(kind!=='frame'){sound(time,kind);continue}
- if(walk==='true' && time>=step){sound(time,'step');step=time+241}
+ if(kind!=='frame'){
+  if(kind==='win'||kind==='fail')finished=true;
+  sound(time,kind);continue
+ }
+ if(!finished && walk==='true' && time>=step){sound(time,'step');step=time+241}
  let music=Number(room)>=2000?'citadel':'meadow';
  if(music!==track){
   if(track)sound(since,track,1,time-since);

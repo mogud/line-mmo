@@ -11,15 +11,41 @@ const DARK: I64 = 0x0d1b27
 const TEAL: I64 = 0x75dec7
 const LOW: I64 = 0xf6846d
 
+fun Gem(c: engine.Canvas, x: I64, y: I64, radius: I64, color: I64) {
+	var i = 0
+	for i < radius {
+		c.Box(x - i, y - radius + i, i * 2 + 1, (radius - i) * 2 + 1, color)
+		i += 1
+	}
+}
+
 fun Panel(c: engine.Canvas, x: I64, y: I64, w: I64, h: I64) {
-	c.Box(x - 2, y + 4, w + 4, h, engine.Alpha(0x04131f, 95))
-	c.Box(x, y, w, h, engine.Alpha(0x0c1a27, 239))
-	c.Border(x, y, w, h, 0x0b1419)
-	c.Border(x + 2, y + 2, w - 4, h - 4, 0x907548)
-	c.Border(x + 4, y + 4, w - 8, h - 8, 0x2f4246)
-	for v in [y + 2, y + h - 5] {
-		c.Box(x + 2, v, 15, 2, GOLD)
-		c.Box(x + w - 17, v, 15, 2, GOLD)
+	// Recessed blue enamel edged in brass, with raised corner rivets.
+	c.Box(x - 2, y + 5, w + 4, h, engine.Alpha(0x041120, 107))
+	c.Box(x + 4, y, w - 8, h, 0x09141f)
+	c.Box(x, y + 4, w, h - 8, 0x09141f)
+	c.Box(x + 4, y + 4, w - 8, h - 8, 0x102330)
+	c.Box(x + 6, y + 6, w - 12, h - 12, 0x0e1f2c)
+	c.Box(x + 7, y + 7, w - 14, h / 3, 0x122736)
+	c.Box(x + 7, y + 7 + h / 3, w - 14, h / 4, 0x102331)
+	c.Border(x + 3, y + 3, w - 6, h - 6, 0xa4804e)
+	c.Border(x + 5, y + 5, w - 10, h - 10, 0x37505a)
+	c.Box(x + 12, y + 4, w - 24, 1, 0x684e39)
+	c.Box(x + 14, y + 7, w - 28, 1, 0x213b47)
+	for i in [-1, 1] {
+		let u = if i == 1 { x + 4 } else { x + w - 5 }
+		for j in [-1, 1] {
+			let v = if j == 1 { y + 4 } else { y + h - 5 }
+			let r = if i == 1 { u } else { u - 20 }
+			let b = if j == 1 { v } else { v - 15 }
+			c.Box(r, v - 1, 20, 2, 0xc0965a)
+			c.Box(u - 1, b, 2, 16, 0xc0965a)
+			c.Line(u + i * 9, v, u, v + j * 9, 0xd7b574)
+			Gem(c, u, v, 5, 0x1a1a22)
+			Gem(c, u, v, 4, 0xdca75b)
+			Gem(c, u, v, 2, 0x6e5345)
+			c.Box(u - 1, v - 2, 2, 2, 0xffecaf)
+		}
 	}
 }
 
@@ -51,10 +77,18 @@ fun Button(c: engine.Canvas, x: I64, y: I64, w: I64, h: I64, title: String, main
 	} else {
 		0x1d3442
 	}
-	c.Box(x, y + 2, w, h, 0x091621)
+	c.Box(x, y + 3, w, h, 0x06101d)
 	c.Box(x, y, w, h, color)
 	c.Border(x, y, w, h, if over || main { 0xffdf9d } else { 0x668083 })
-	c.Box(x + 1, y + 1, w - 2, 1, engine.Alpha(0xffffff, 58))
+	c.Box(x + 1, y + 1, w - 2, h / 2, engine.Alpha(0xfff8cb, if main { 40 } else { 10 }))
+	c.Box(x + 1, y + 1, w - 2, 1, engine.Alpha(0xffffff, 77))
+	c.Box(x + 1, y + h - 4, w - 2, 3, engine.Alpha(0x422034, 55))
+	if main && w > 162 {
+		for a in [x + 12, x + w - 13] {
+			Gem(c, a, y + h / 2, 4, 0x855330)
+			Gem(c, a, y + h / 2, 2, 0xffe4a1)
+		}
+	}
 	c.Center(title, x + w / 2, y + (h - 20) / 2, 19, if main { 0x211b19 } else { IVORY })
 	over && c.click
 }

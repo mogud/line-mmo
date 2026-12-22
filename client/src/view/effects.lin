@@ -11,19 +11,119 @@ fun Warning(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 	let r = cam.Size(g.radius)
 	let left = math.ClampI64(g.explode - (*g).Clock(), 0, g.windup)
 	let passed = (g.windup - left) * r / g.windup
-	c.Dot(x, y, r, engine.Alpha(0xe94631, 72 + passed * 39 / r))
-	c.Ring(x, y, r, 6, 0xba3527)
-	c.Ring(x, y, r - 3, 3, 0xffda77)
-	c.Ring(x, y, r - passed, 4, engine.Alpha(0xfff1ba, 221))
-	c.Glow(x, y, r, engine.Alpha(0xf5532d, 115))
-	for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
-		let a = i * 100
-		let u = Wave(a, 1600, r)
-		let v = Wave(a + 400, 1600, r)
-		c.Line(x + u, y + v, x + u * 9 / 10, y + v * 9 / 10, 0xffb760)
+	let heat = if g.phase == 2 { 0xff3c30 } else { 0xe6492d }
+	let hot = left <= 260
+	c.Dot(x, y, r, engine.Alpha(heat, 63 + passed * 49 / r))
+	c.Ring(x, y, r, 10, engine.Alpha(0x8b1d23, 201))
+	c.Ring(x, y, r, 3, if hot { 0xfff4ae } else { 0xff7740 })
+	c.Ring(x, y, r - 11, 2, engine.Alpha(0xffd47e, 177))
+	c.Ring(x, y, r - passed, 3, engine.Alpha(0xfff1ba, 216))
+	c.Glow(x, y, r, engine.Alpha(0xf5532d, 85))
+	// A fixed perimeter always shows the hit radius. The inner ring contracts
+	// to the impact point while the segmented border fills clockwise.
+	for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+		let a = i * 30 - 90
+		let charged = i * r < 12 * passed
+		let color = if charged { 0xffe394 } else { 0xef5c32 }
+		c.Arc(x, y, r - 3, 5, a + 2, a + 28, color)
+		let u = Wave(i * 100, 1200, r)
+		let v = Wave(i * 100 + 300, 1200, r)
+		for side in [-1, 1] {
+			let px = x + u * 92 / 100 + v * side * 4 / 100
+			let py = y + v * 92 / 100 - u * side * 4 / 100
+			c.Line(px, py, x + u * 84 / 100, y + v * 84 / 100, color)
+			c.Line(px, py + 1, x + u * 84 / 100, y + v * 84 / 100 + 1, color)
+		}
 	}
-	c.Box(x - 12, y - 1, 24, 3, 0xffe197)
-	c.Box(x - 1, y - 12, 3, 24, 0xffe197)
+	Star(c, x, y, 14, 0xffef9b)
+}
+
+struct WayOut {
+	x: I64
+	y: I64
+}
+
+def WayOut {
+	fun Valid(self) -> Bool {
+		self.x >= 0 && self.x <= play.DUNGEON_EDGE && self.y >= 0 && self.y <= play.DUNGEON_EDGE
+	}
+
+	// Try the radius through the player's feet first. Where it runs into an
+	// arena wall, pick the closest reachable point just outside the circle.
+	fun Find(x: I64, y: I64, cx: I64, cy: I64, radius: I64) -> WayOut {
+		let r = radius + 7
+		var vx = x - cx
+		let vy = y - cy
+		if vx == 0 && vy == 0 {
+			vx = if x <= play.BOSS_X { 1 } else { -1 }
+		}
+		let scale = r as F64 / math.Sqrt((vx * vx + vy * vy) as F64)
+		var best = WayOut{
+			x: cx + engine.Round(vx as F64 * scale)
+			y: cy + engine.Round(vy as F64 * scale)
+		}
+		if best.Valid() { return best }
+		var distance = play.DUNGEON_EDGE * play.DUNGEON_EDGE
+		var j = 0
+		for j < 32 {
+			let option = WayOut{ x: cx + Wave(j, 32, r); y: cy + Wave(j + 8, 32, r) }
+			j += 1
+			if !option.Valid() { continue }
+			let cost = play.DistSq(option.x, option.y, x, y)
+			if cost < distance {
+				best = option
+				distance = cost
+			}
+		}
+		best
+	}
+}
+
+// Guide a player towards the nearest edge. Use the predicted position for
+// responsiveness, leaving the HUD status tied to confirmed server positions.
+fun Escape(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	if g.explode <= 0 || g.radius <= 0 || (*g).Dead() { return }
+	let x = (*g).X()
+	let y = (*g).Y()
+	if play.DistSq(x, y, g.cx, g.cy) > g.radius * g.radius { return }
+	let exit = WayOut.Find(x, y, g.cx, g.cy, g.radius)
+	let vx = exit.x - x
+	let vy = exit.y - y
+	let d = math.Sqrt((vx * vx + vy * vy) as F64)
+	let tx = cam.Wx(x)
+	let ty = cam.Wy(y)
+	let dx = engine.Round(vx as F64 * 100.0 / d)
+	let dy = engine.Round(vy as F64 * 100.0 / d)
+	for j in [0, 1, 2] {
+		let n = 39 + j * 14 + g.now / 20 % 14
+		let u = tx + dx * n / 100
+		let v = ty + dy * n / 100
+		for side in [-1, 1] {
+			let a = u + (side * dy - dx) / 11
+			let b = v - (side * dx + dy) / 11
+			c.Line(u, v + 2, a, b + 2, 0x561a22)
+			c.Line(u, v, a, b, 0xfff8ae)
+			c.Line(u, v + 1, a, b + 1, 0xffdf65)
+		}
+	}
+}
+
+fun Impact(c: engine.Canvas, x: I64, y: I64, age: I64, crit: Bool) {
+	if age >= 230 { return }
+	let color = if crit { 0xff9c3b } else { 0xffda81 }
+	let size = if crit { 74 } else { 46 }
+	let alpha = (230 - age) * 255 / 230
+	c.Glow(x, y, size, engine.Alpha(color, alpha))
+	Star(c, x, y, 1 + alpha * size / 512, engine.Alpha(0xfff1c1, alpha))
+	for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+		let r = size * (i % 3 + 3) * (26000 - (230 - age) * (230 - age) / 2) / 96000
+		let dx = Wave(i * 100 + 38, 1000, r)
+		let dy = Wave(i * 100 + 288, 1000, r * 4 / 5)
+		let tx = x + dx
+		let ty = y + dy + age * age / 2900
+		c.Line(tx, ty, x + dx * 5 / 8, y + dy * 5 / 8, engine.Alpha(color, alpha))
+		c.Box(tx - 2, ty - 1, if crit { 5 } else { 3 }, 3, engine.Alpha(0xffeb9e, alpha))
+	}
 }
 
 fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
@@ -42,9 +142,20 @@ fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 			c.Ring(x, y - 31, 26 + f / 3, 3, engine.Alpha(0x9fb5ff, alpha / 2))
 			continue
 		}
-		if k == "slam" || k == "phase" || k == "beacon" {
+		if k == "beacon" {
+			let hue = Hue(e.amount)
+			let r = cam.Size(36 + 37 * f / 100)
+			for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+				let u = x + Wave(f + i * 80, 1280, r)
+				let v = y + Wave(f + i * 80 + 320, 1280, r / 2) - cam.Size(f * (i % 4 + 3) / 7)
+				c.Glow(u, v, 26, engine.Alpha(hue, alpha * 2 / 3))
+				Star(c, u, v, 3 + i % 5, engine.Alpha(0xfff3af, alpha))
+			}
+			continue
+		}
+		if k == "slam" || k == "phase" {
 			let r = if k == "slam" { cam.Size(e.amount) } else { cam.Size(94) }
-			let color = if k == "beacon" { Hue(e.amount) } else { 0xff8d42 }
+			let color = 0xff8d42
 			c.Ring(x, y, r / 2 + r * f / 160, 9, engine.Alpha(color, 205 - f * 2))
 			c.Ring(x, y, r / 2 + r * f / 190, 4, engine.Alpha(0xfff5ce, 210 - f * 2))
 			c.Glow(x, y, r, engine.Alpha(color, 255 - f * 2))
@@ -65,7 +176,13 @@ fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 		var size = 27
 		var dx = 15 + Wave(e.at, 900, 15)
 		var dy = cam.Size(39) + f * 4 / 5
-		if k == "heal" {
+		if k == "rest" {
+			color = 0x90ffb6
+			size = 21
+			label = "+" + label
+			dx = 78
+			dy = 69 + f
+		} else if k == "heal" {
 			color = 0x87ffab
 			label = if e.amount == 0 { "护盾" } else { "+" + label }
 			c.Ring(x, y - 28, 42 + f / 2, 3, engine.Alpha(color, 191 - f))
@@ -88,28 +205,31 @@ fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 			size = 20
 			dy += 28
 		} else {
+			let strong = k == "crit"
 			if (*g).Instance() {
-				dx = if (*g).X() >= play.BOSS_X { -83 - Wave(e.at, 920, 23) } else { 89 + Wave(e.at, 920, 23) }
-				dy = cam.Size(28) + f
+				dx = e.face * (97 + e.amount % 4 * 13 + f / 3)
+				dy = cam.Size(22) + f * (180 - f) / 92
+			} else {
+				dx = e.face * (47 + f / 2)
+				dy = cam.Size(58) + f * (180 - f) / 96
 			}
-			if k == "crit" {
-				color = 0xffb451
-				size = 36
+			size += math.MaxI64(0, 7 - age / 20)
+			if strong {
+				color = 0xffb449
+				size += 9
 				label = label + "!"
 			}
-			if age < 180 {
-				let v = y - cam.Size(17)
-				Star(c, x, v, 21 - age / 11, engine.Alpha(0xffffae, alpha))
-				for m in [0, 1, 2, 3, 4, 5, 6, 7] {
-					let spark = age / 4 + 8
-					let u = Wave(m * 100, 800, spark)
-					let w = Wave(m * 100 + 200, 800, spark)
-					c.Line(x + u, y - 28 + w, x + u * 3 / 2, y - 28 + w * 3 / 2, 0xffe5a2)
-				}
+			if e.face < 0 {
+				color = 0xb6e6ed
+				size = if strong { 27 } else { 21 }
 			}
+			Impact(c, x, y - cam.Size(17), age, strong)
 		}
 		let u = x + dx - c.Measure(label, size) / 2
-		c.Text(label, u + 1, y - dy + 2, size, engine.Alpha(0x15212c, alpha))
+		for offset in [-1, 1] {
+			c.Text(label, u + offset, y - dy + 1, size, engine.Alpha(0x15212c, alpha))
+		}
+		c.Text(label, u + 1, y - dy + 3, size, engine.Alpha(0x151421, alpha))
 		c.Text(label, u, y - dy, size, engine.Alpha(color, alpha))
 	}
 }

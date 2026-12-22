@@ -17,16 +17,17 @@ pub struct Actor {
 	pub dash: I64 = 0
 	pub skill: I64 = 0
 	pub castAt: I64 = 0
+	pub journal: I64 = 0
 }
 
 def Actor {
 	pub fun Encode(self) -> String {
-		"[" + self.id.ToString() + "," + self.kind.ToString() + "," + self.x.ToString() + "," + self.y.ToString() + "," + self.hp.ToString() + "," + self.maxHp.ToString() + "," + self.room.ToString() + "," + self.shield.ToString() + "," + self.target.ToString() + "," + self.dash.ToString() + "," + self.skill.ToString() + "," + self.castAt.ToString() + "]"
+		"[" + self.id.ToString() + "," + self.kind.ToString() + "," + self.x.ToString() + "," + self.y.ToString() + "," + self.hp.ToString() + "," + self.maxHp.ToString() + "," + self.room.ToString() + "," + self.shield.ToString() + "," + self.target.ToString() + "," + self.dash.ToString() + "," + self.skill.ToString() + "," + self.castAt.ToString() + (if self.journal > 0 { "," + self.journal.ToString() } else { "" }) + "]"
 	}
 
 	pub fun Decode(node: json.JsonValue) -> ?Actor {
 		let a = Numbers(node)
-		if a.Len() != 12 || a[0] <= 0 || a[5] <= 0 { return .None }
+		if a.Len() != 12 && a.Len() != 13 || a[0] <= 0 || a[5] <= 0 { return .None }
 		.Some(Actor{
 			id: a[0]
 			kind: a[1]
@@ -40,6 +41,7 @@ def Actor {
 			dash: a[9]
 			skill: a[10]
 			castAt: a[11]
+			journal: if a.Len() == 13 { a[12] & 0xffffff } else { 0 }
 		})
 	}
 }

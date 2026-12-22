@@ -1,0 +1,38 @@
+@file:When(BuildTarget.IS_TEST)
+
+import mmo_shared as play
+import std.testing
+
+@Test
+fun TestAvatarTurnsAndDamageTrail(t: ^testing.Test) {
+	let row = play.Actor{
+		id: 10001
+		kind: 0
+		x: 10
+		y: 12
+		hp: 100
+		maxHp: 100
+		room: 1001
+	}
+	let a = Avatar.New(row, 0)
+	for dx in [-1, 0, 1] {
+		for dy in [-1, 0, 1] {
+			if dx == 0 && dy == 0 { continue }
+			(*a).Turn(dx, dy)
+			(*a).Turn(0, 0)
+			t.Equal((*a).ForwardX(), dx)
+			t.Equal((*a).ForwardY(), dy)
+		}
+	}
+	(*a).Turn(10, -95)
+	t.Equal(a.direction, 4)
+	(*a).Turn(-95, 10)
+	t.Equal(a.direction, 2)
+	t.Equal(a.facing, -1)
+	(*a).Damage(70, 1000)
+	t.Equal((*a).ChipHealth(1100), 100)
+	t.Equal((*a).ChipHealth(1395), 85)
+	t.Equal((*a).ChipHealth(1590), 70)
+	(*a).Damage(93, 2000)
+	t.Equal((*a).ChipHealth(2001), 93)
+}

@@ -10,29 +10,113 @@ fun Sprite(c: engine.Canvas, x: I64, y: I64, scale: I64, row: I64, frame: I64, f
 	c.Tile(c.actors, frame * 192, row * 128, 192 * facing, 128, x - w / 2, y - scale * 116 / 100, w, h, tint)
 }
 
-fun Skill(c: engine.Canvas, cam: Camera, x: I64, y: I64, action: I64, left: Bool, age: I64) {
-	if age < 0 || age > 350 || action < 1 { return }
-	let a = if left { 180 } else { 0 }
-	let opacity = math.MinI64(235, (350 - age) * 2)
+fun Ranger(c: engine.Canvas, x: I64, y: I64, scale: I64, row: I64, dir: I64, frame: I64, face: I64, tint: I64) {
+	let n = scale * 96 / 100
+	c.Tile(c.rangers, frame * 96, (row * 5 + dir) * 96, 96 * face, 96, x - n / 2, y - scale * 62 / 100, n, n, tint)
+}
+
+fun Companion(c: engine.Canvas, cam: Camera, a: ^game.Avatar, x: I64, y: I64, t: I64) {
+	let n = play.LightCount(a.raw.journal)
+	if n == 0 { return }
+	let u = x + cam.Size(Wave(t, 5740, 6) - a.facing * 28)
+	let v = y - cam.Size(32 + Wave(t, 1660, 5))
+	let size = cam.Size(29)
+	let f = t / 85 % 4 * 32
+	let sx = if n == 4 { f } else { 192 + f }
+	let sy = if n == 4 { 200 } else { (n - 1) * 32 }
+	let color = if n == 4 { 0xffd257 } else { Hue(1000 + n) }
+	for i in [1, 2, 3, 4] {
+		let dx = (t / 22 + i * 11) % 37
+		let px = u - cam.Size(dx) * a.facing
+		let py = v + Wave(t + 100 * i, 1000, 5) + dx / 3
+		Star(c, px, py, 3 - dx / 14, engine.Alpha(color, 239 - dx * 6))
+	}
+	c.Glow(u, v, cam.Size(25), engine.Alpha(color, 164))
+	c.Tile(c.travelers, sx, sy, 32, 32, u - size / 2, v - size / 2, size, size, engine.WHITE)
+}
+
+fun Hero(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar, row: I64, x: I64, y: I64, tint: I64) {
+	let me = a.raw.id == g.pid
+	let age = g.now - a.swing
+	let t = g.now + a.raw.id * 103
+	var face = a.facing
+	var dir = a.direction
+	var frame = if a.walking { 4 + (a.step / 7.5) as I64 % 8 } else { t / 300 % 4 }
+	let dash = if me { g.predicted.boost } else { a.raw.dash }
+	if a.raw.hp <= 0 {
+		frame = 31
+		dir = 2
+	} else if dash > 0 {
+		frame = 30
+		let amount = if dir == 1 || dir == 3 { 8 } else { 11 }
+		for i in [3, 2, 1] {
+			let off = cam.Size(amount * i)
+			let u = off * (*a).ForwardX()
+			let v = off * (*a).ForwardY()
+			Ranger(c, x - u, y - v, cam.scale, row, dir, frame, face, engine.Alpha(0x88baff, 167 - i * 38))
+		}
+	} else if (*a).Busy(g.now) {
+		if a.action == 1 {
+			frame = 12 + math.MinI64(5, age / 52)
+		} else if a.action == 2 {
+			frame = 18 + math.MinI64(5, age / 70)
+		} else if a.action == 3 {
+			let turn = (age / 26 + (if face > 0 { dir } else { 8 - dir })) % 8
+			dir = if turn > 4 { 8 - turn } else { turn }
+			face = if turn > 4 { -1 } else { 1 }
+			frame = 24 + age / 52 % 2
+		} else {
+			frame = 26 + age / 140
+		}
+	} else if a.flash > g.now {
+		frame = 29
+	}
+	if a.raw.hp > 0 && a.raw.journal > 0 {
+		Companion(c, cam, a, x, y, t)
+	}
+	Ranger(c, x, y, cam.scale, row, dir, frame, face, tint)
+}
+
+fun Skill(c: engine.Canvas, cam: Camera, x: I64, y: I64, a: ^game.Avatar, age: I64) {
+	let action = a.action
+	if age < 0 || age >= 420 || action < 1 { return }
 	if action == 1 || action == 2 {
 		let heavy = action == 2
-		let angle = math.MinI64(135, age * 3 / 5)
-		let begin = if left { a + 65 - angle } else { a - 178 + angle }
-		let r = cam.Size(if heavy { 66 } else { 47 })
-		let color = if heavy { 0xffa33f } else { 0x85e4f5 }
-		c.Arc(x, y, r + 3, 15, begin, begin + 103, engine.Alpha(color, opacity / 3))
-		c.Arc(x, y, r, 6, begin + 15, begin + 94, engine.Alpha(color, opacity))
-		c.Arc(x, y, r - 2, 3, begin + 24, begin + 88, engine.Alpha(0xfffada, opacity))
-		if heavy {
-			c.Arc(x, y, r - 13, 4, begin + 40, begin + 116, engine.Alpha(0xf07137, opacity))
-			c.Glow(x, y, 81, engine.Alpha(0xff8b37, opacity / 2))
+		let ms = if heavy { 410 } else { 308 }
+		if age >= ms { return }
+		let angle = 90 - 45 * a.direction
+		let color = if heavy { 0xffa136 } else { 0x7adfff }
+		let f = age * 100 / ms
+		if f < 30 {
+			if heavy {
+				c.Glow(x + cam.Size(10) * a.facing, y - cam.Size(25), cam.Size(46), engine.Alpha(color, 100 + f * 4))
+			}
+			return
+		}
+		let t = math.MinI64(100, (f - 30) * 2)
+		let opacity = math.MinI64(245, (100 - f) * 8)
+		let sweep = 200 - (100 - t) * (100 - t) / 50
+		let tip = angle - 105 + sweep
+		let r = cam.Size((if heavy { 53 } else { 41 }) + t / 9)
+		let left = a.facing < 0
+		// Draw the trail from its translucent tapered tail towards the blade.
+		for i in [4, 3, 2, 1, 0] {
+			let end = tip - i * 23
+			let u = if left { 180 - end } else { end - 25 }
+			let v = if left { 205 - end } else { end }
+			let w = cam.Size((if heavy { 13 } else { 9 }) - i * 2)
+			c.Arc(x, y, r - i, w, u, v, engine.Alpha(color, opacity * (5 - i) / 7))
+			c.Arc(x, y, r + 1 - i, 6 - i, u, v, engine.Alpha(0xfffbdc, opacity * (6 - i) / 6))
+			c.Arc(x, y, r + 6 - i, 2, u, v, engine.Alpha(color, opacity * (5 - i) / 5))
 		}
 	} else if action == 3 {
+		let opacity = math.MinI64(233, (420 - age) * 2)
 		for d in [0, 120, 240] {
-			let r = cam.Size(45 + age * 50 / 350)
-			c.Arc(x, y, r, 16, d + age, d + age + 95, engine.Alpha(0x21badd, opacity / 2))
-			c.Arc(x, y, r - 7, 5, d + age + 10, d + age + 105, engine.Alpha(0xd8ffff, opacity))
-			c.Arc(x, y, r - 23, 3, d + age + 39, d + age + 116, engine.Alpha(0x76e3e2, opacity))
+			let r = cam.Size(36 + age * 59 / 420)
+			let ang = d - age * 2
+			c.Arc(x, y, r, 16, ang, ang + 94, engine.Alpha(0x21badd, opacity / 2))
+			c.Arc(x, y, r - 3, 5, ang, ang + 75, engine.Alpha(0xd8ffff, opacity))
+			c.Arc(x, y, r - 23, 3, ang + 20, ang + 86, engine.Alpha(0x76e3e2, opacity))
 		}
 	}
 }
@@ -56,7 +140,7 @@ fun Actor(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar) {
 	}
 	let t = g.now + id * 103
 	let age = g.now - a.swing
-	var frame = if player { t / 500 % 2 } else { t / 156 % 4 }
+	var frame = t / 156 % 4
 	let scale = if elite {
 		cam.scale * 143 / 100
 	} else if boss {
@@ -74,7 +158,10 @@ fun Actor(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar) {
 	let shadow = cam.Size(radius)
 	unsafe engine.Ellipse(x as I32, y as I32, shadow as F32, (shadow / 4) as F32, engine.Ink(engine.Alpha(0x071d2b, 142)))
 	if a.raw.hp <= 0 {
-		c.Label("倒下", x, y - 30, 17, 0xffb4a0)
+		if player {
+			Hero(c, cam, g, a, row, x, y, 0xa6a7b7)
+		}
+		c.Label("倒下", x, y - 55, 17, 0xffb4a0)
 		return
 	}
 	if me {
@@ -84,23 +171,7 @@ fun Actor(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar) {
 		c.Ring(x, y - cam.Size(17), cam.Size(26), 3, engine.Alpha(0x72ffe4, 185))
 		c.Dot(x, y - cam.Size(17), cam.Size(26), engine.Alpha(0x4bfcc0, 50))
 	}
-	if player {
-		if a.walking {
-			frame = 2 + t / 88 % 4
-		}
-		if age < 270 {
-			frame = 5 + math.MinI64(2, age / 90)
-		}
-		if me && g.predicted.boost > 0 || !me && a.raw.dash > 0 {
-			frame = 7
-			for i in [3, 2, 1] {
-				let off = cam.Size(i * 11)
-				let u = if me { engine.Round(g.predicted.dashX * off as F64) } else { off * face }
-				let v = if me { engine.Round(g.predicted.dashY * off as F64) } else { 0 }
-				Sprite(c, x - u, y - v, scale, row, frame, face, engine.Alpha(0x9ab8ff, 165 - i * 38))
-			}
-		}
-	} else if boss {
+	if boss {
 		if g.explode > 0 {
 			frame = if g.explode - (*g).Clock() > 500 { 4 } else { 5 }
 		} else if age < 260 {
@@ -114,7 +185,12 @@ fun Actor(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar) {
 	}
 	let flash = a.flash > g.now
 	let u = if flash { x + Wave(g.now, 73, 5) } else { x }
-	Sprite(c, u, y, scale, row, frame, face, if flash { 0xffaa91 } else { engine.WHITE })
+	let tint = if flash { 0xffaa91 } else { engine.WHITE }
+	if player {
+		Hero(c, cam, g, a, row, u, y, tint)
+	} else {
+		Sprite(c, u, y, scale, row, frame, face, tint)
+	}
 	if flash {
 		c.Glow(x, y - cam.Size(if boss { 40 } else { 14 }), cam.Size(40), engine.Alpha(0xffceb2, 156))
 	}
@@ -125,7 +201,7 @@ fun Actor(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar) {
 		Star(c, x + 11, v + 4, 3, 0xffdc73)
 	}
 	if player {
-		Skill(c, cam, x, y - cam.Size(12), a.action, a.facing < 0, age)
+		Skill(c, cam, x, y - cam.Size(12), a, age)
 	}
 }
 
@@ -152,7 +228,7 @@ fun Tag(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar) {
 	} else {
 		49
 	})
-	let targeted = g.focus == a.raw.id || a.raw.target == g.pid
+	let targeted = !player && (g.focus == a.raw.id || a.raw.target == g.pid)
 	if x < -80 || x > c.w + 80 || y < -40 || y > c.h { return }
 	let color = if me {
 		0xfff0bf
@@ -174,6 +250,7 @@ fun Tag(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar) {
 	if !me {
 		let w = if elite { 84 } else { 62 }
 		c.Box(x - w / 2 - 2, y + 21, w + 4, 8, engine.Alpha(0x061520, 214))
+		c.Box(x - w / 2, y + 23, w * (*a).ChipHealth(g.now) / a.raw.maxHp, 4, 0xffdf85)
 		c.Box(x - w / 2, y + 23, w * a.raw.hp / a.raw.maxHp, 4, if player { 0x7dea9f } else { 0xe75d4c })
 		if targeted {
 			c.Line(x - 5, y - 10, x, y - 5, 0xffcd6b)

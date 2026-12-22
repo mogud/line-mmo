@@ -425,7 +425,7 @@ def OpenWorldZone {
 			var bestThreat: I64 = -1
 			for tid in m.threat.Keys() {
 				if let .Some(p) = players.Get(tid) {
-					if p.hp > 0 && !(*p.drive).transit {
+					if p.hp > 0 && !(*p.drive).transit && !p.drive.sheltered {
 						let th = m.threat.Get(tid) ?? 0
 						if th > bestThreat {
 							bestThreat = th
@@ -587,7 +587,7 @@ def OpenWorldZone {
 				}
 				if let .Some(field) = self.cfg.field {
 					field.Publish(self.cfg.roomId, players, monsters)
-					let rows = field.Nearby(pid, self.cfg.roomId, zp.x, zp.y)
+					let rows = field.Nearby(zp, self.cfg.roomId)
 					return .Ok((*zp.drive).Snapshot(*nowMs, zp.effects, rows, ""))
 				}
 				let visibleNeighbors = (*aoi).Neighbors(pid)
@@ -623,7 +623,13 @@ def OpenWorldZone {
 					if playable {
 						revived.x = if self.cfg.minX == 0 { play.CENTER - 46 } else { play.CENTER + 46 }
 						revived.y = if self.cfg.minY == 0 { play.CENTER - 46 } else { play.CENTER + 46 }
+						let site = play.Sanctuary(zp.drive.journal, zp.x, zp.y)
+						if site >= 0 {
+							revived.x = play.SiteX(site)
+							revived.y = play.SiteY(site) + 22
+						}
 						revived.drive = Drive.New(revived.x, revived.y)
+						(*revived.drive).journal = zp.drive.journal
 					}
 					revived.hp = revived.stats.maxHp
 					(*revived.effects).ClearAll()
@@ -699,7 +705,7 @@ def OpenWorldZone {
 					players.Set(targetPid, targetP)
 					(*zp.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
 					if playable {
-						(*zp.drive).Cast(spec.id, curNow)
+						(*zp.drive).Cast(spec.id, curNow, targetPid)
 					}
 
 					let evBody = EncodeHealEvent(pid, targetPid, spec.id, targetP.hp - prevHp, (*targetP.effects).shieldHp, targetP.hp)
@@ -713,7 +719,7 @@ def OpenWorldZone {
 				if spec.isAoe {
 					(*zp.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
 					if playable {
-						(*zp.drive).Cast(spec.id, curNow)
+						(*zp.drive).Cast(spec.id, curNow, inp.targetId)
 					}
 					let hitIds: List[I64] = []
 					var totalDmg: I64 = 0
@@ -762,7 +768,7 @@ def OpenWorldZone {
 				}
 				(*zp.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
 				if playable {
-					(*zp.drive).Cast(spec.id, curNow)
+					(*zp.drive).Cast(spec.id, curNow, inp.targetId)
 				}
 				*rngSeed += 1
 				let calc = ComputeSkillDamage(zp.stats.atk, spec.atkPct, lm.cfg.defense, zp.stats.critRatePct, *rngSeed)
@@ -844,7 +850,16 @@ def OpenWorldZone {
 								if (*p.drive).transit { continue }
 							}
 						}
-						let te = TickEffects(p.hp, p.effects, elapsedMs)
+						var hp = p.hp
+						if let .Some(field) = self.cfg.field {
+							var current = players.Get(pid) ?? p
+							hp = field.Rest(current, elapsedMs)
+							if hp != current.hp {
+								current.hp = hp
+								players.Set(pid, current)
+							}
+						}
+						let te = TickEffects(hp, p.effects, elapsedMs)
 						if te.bleedTicked {
 							var up = players.Get(pid) ?? p
 							up.hp = te.remainingHp
@@ -919,7 +934,7 @@ def OpenWorldZone {
 							var closestDistSq: I64 = MONSTER_AGGRO_RADIUS * MONSTER_AGGRO_RADIUS + 1
 							for pid in near {
 								if let .Some(p) = players.Get(pid) {
-									if p.hp <= 0 || (*p.drive).transit { continue }
+									if p.hp <= 0 || (*p.drive).transit || p.drive.sheltered { continue }
 									let dsq = DistSq(m.x, m.y, p.x, p.y)
 									if dsq <= MONSTER_AGGRO_RADIUS * MONSTER_AGGRO_RADIUS && dsq < closestDistSq {
 										closestDistSq = dsq
@@ -1008,7 +1023,7 @@ def OpenWorldZone {
 						field.Publish(self.cfg.roomId, players, monsters)
 						for p in players.Values() {
 							if (*p.drive).transit { continue }
-							let rows = field.Nearby(p.playerId, self.cfg.roomId, p.x, p.y)
+							let rows = field.Nearby(p, self.cfg.roomId)
 							self.cfg.pushFn([p.playerId], play.SNAPSHOT, (*p.drive).Snapshot(elapsedMs, p.effects, rows, ""))
 						}
 					}
@@ -1021,6 +1036,9 @@ def OpenWorldZone {
 				if let .Some(zp) = players.Get(pid) {
 					clearGhostMirrors(pid, zp.mirroredTo)
 					_ = players.Delete(pid)
+					if let .Some(field) = self.cfg.field {
+						field.Publish(self.cfg.roomId, players, monsters)
+					}
 				}
 				if (*aoi).Has(pid) && !ghosts.Has(pid) {
 					let oldNeighbors = filterRealPlayers((*aoi).Leave(pid))

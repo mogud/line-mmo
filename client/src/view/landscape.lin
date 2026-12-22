@@ -66,8 +66,13 @@ fun Prop(c: engine.Canvas, cam: Camera, g: ^game.Session, p: engine.Prop) {
 	} else {
 		51
 	}
-	if math.AbsI64((*g).X() - p.x) < wide + 9 && (*g).Y() <= p.y + 22 && (*g).Y() > p.y - tall {
-		alpha = 92
+	let nearX = wide + 22 - math.AbsI64((*g).X() - p.x)
+	let nearY = math.MinI64((*g).Y() - p.y + tall + 14, p.y + 33 - (*g).Y())
+	if nearX > 0 && nearY > 0 {
+		// A soft transition keeps the controlled hero visible as the canopy
+		// passes, without flipping an entire tree from opaque to transparent.
+		let coverage = math.MinI64(19, math.MinI64(nearX, nearY))
+		alpha = 255 - 163 * coverage / 19
 	} else if id != 20 {
 		for a in g.people.Values() {
 			if math.AbsI64(a.raw.x - p.x) < wide && a.raw.y <= p.y + 12 && a.raw.y > p.y - tall {
@@ -76,9 +81,11 @@ fun Prop(c: engine.Canvas, cam: Camera, g: ^game.Session, p: engine.Prop) {
 			}
 		}
 	}
-	let tint = if id >= 24 && id < 28 && !g.beacons.Has(1001 + id - 24) { 0xaab5c9 } else { engine.WHITE }
+	let tint = if id >= 24 && id < 28 && !play.Visited(g.journal, play.Light(1001 + id - 24)) { 0xaab5c9 } else { engine.WHITE }
 	c.Tile(c.props, id % 8 * 128, id / 8 * 144, 128, 144, x - width / 2, y - cam.Size(128), width, height, engine.Alpha(tint, alpha))
-	if id == 21 || id == 23 {
+	if id >= 28 {
+		Chimney(c, cam, p, g.now)
+	} else if id == 21 || id == 23 {
 		let time = g.now + p.y * 23
 		let u = if id == 23 { x + cam.Size(12) } else { x }
 		let v = if id == 23 { y - cam.Size(31) } else { y - cam.Size(51) }
@@ -89,52 +96,79 @@ fun Prop(c: engine.Canvas, cam: Camera, g: ^game.Session, p: engine.Prop) {
 		}
 	} else if id >= 24 && id < 28 {
 		let zone = 1001 + id - 24
-		if g.beacons.Has(zone) {
+		if play.Visited(g.journal, play.Light(zone)) {
 			c.Glow(x, y - cam.Size(62), cam.Size(74), engine.Alpha(Hue(zone), 138 + Wave(g.now, 1240, 58)))
-			c.Label("风灯已点亮", x, y - cam.Size(112), 17, 0xffeda8)
+			if (*g).Site() < 0 {
+				c.Label("风灯已点亮", x, y - cam.Size(112), 17, 0xffeda8)
+			}
 		} else {
 			c.Label("靠近点亮风灯", x, y - cam.Size(112), 17, 0xffeda8)
 		}
 	}
 }
 
+// Particles live in world-space cells. The two sides of a border stay visible
+// together and blend spatially, independent of which room owns the player.
 fun Weather(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 	let t = g.now
 	let dungeon = (*g).Instance()
-	let area = if dungeon { 0 } else { g.area }
-	let zone = if area == 0 { 1001 } else { area }
-	let count = if dungeon {
-		55
-	} else if zone == 1004 {
-		150
-	} else {
-		76
-	}
-	var i = 0
-	for i < count {
-		let speed = if zone == 1004 {
-			29
-		} else if dungeon {
-			-20
-		} else {
-			51
+	let firstX = cam.ScreenX(-138) / 52 - 1
+	let lastX = cam.ScreenX(c.w + 138) / 52 + 1
+	let firstY = cam.ScreenY(-152) / 52 - 1
+	let lastY = cam.ScreenY(c.h + 152) / 52 + 1
+	var j = firstY
+	for j <= lastY {
+		var i = firstX
+		for i <= lastX {
+			let seed = (i + 64) * 571 + (j + 64) * 127 + (i + 64) * (j + 64) * 43
+			let ax = 52 * i + seed % 51
+			let ay = 52 * j + seed % 47
+			i += 1
+			let zone = if dungeon { 0 } else { play.Zone(ax, ay) }
+			let snow = zone == 1004
+			let floating = zone == 1003 || dungeon || seed % 9 == 0
+			let count = if snow { 2 } else { 1 }
+			var n = 0
+			for n < count {
+				let k = seed + n * 101
+				let period = if floating {
+					4650
+				} else if snow {
+					2200
+				} else {
+					3270
+				}
+				let f = (t + k * 161) % period * 100 / period
+				let h = if floating { 24 - f / 2 } else { f - 50 }
+				let x = ax + n * 25 + Wave(t + k * 877, 3100 + k % 643, if floating { 7 } else { 13 }) + (if floating { 0 } else { f / 3 })
+				let u = cam.Wx(x)
+				let v = cam.Wy(ay + h)
+				n += 1
+				if u < -14 || v < -14 || u > c.w + 14 || v > c.h + 14 || dungeon && k % 3 != 0 {
+					continue
+				}
+				let fade = math.MinI64(100, math.MinI64(f, 100 - f) * 5)
+				let amount = fade * (147 + Wave(t + k, 1620 + k % 941, 75)) / 100
+				let color = engine.Alpha(if dungeon { 0xffd783 } else { Hue(zone) }, amount)
+				if floating {
+					c.Glow(u, v, 14 + k % 6, color)
+					Star(c, u, v, 2 + k % 3, engine.Alpha(0xffffc5, amount))
+				} else if snow {
+					c.Box(u, v, 2 + k % 3, 2 + k % 3, color)
+					if k % 5 == 0 {
+						Star(c, u, v, 4, color)
+					}
+				} else {
+					let w = 4 + Wave(t + k * 9, 1290, 3)
+					c.Box(u, v, w, 3, color)
+					c.Box(u + w / 2, v - 2, 3, 2, color)
+					if zone == 1002 {
+						c.Box(u - 1, v + 1, w, 2, engine.Alpha(0xff7842, amount))
+					}
+				}
+			}
 		}
-		let offset = (t / 39 + 1321 * i + i * i * 3 + cam.originX / 4) % (c.w + 100)
-		let rise = (t / speed + 979 * i + i * i * 4 + cam.originY / 5) % (c.h + 120)
-		let u = offset - 50 + Wave(i * 51 + t, 2550 + i * 21, 24)
-		let v = rise - 60 + Wave(i * 22 + t, 1900 + i * 40, 14)
-		let amount = 126 + Wave(i * 126 + t, 1840 + i * 10, 98)
-		let color = engine.Alpha(if dungeon { 0xffd783 } else { Hue(zone) }, amount)
-		if zone == 1003 || dungeon || i % 9 == 0 {
-			c.Glow(u, v, 12, color)
-			Star(c, u, v, 2 + i % 3, engine.Alpha(0xffffc5, amount))
-		} else if zone == 1004 {
-			c.Box(u, v, 2 + i % 3, 2 + i % 3, color)
-		} else {
-			c.Box(u, v, 3 + i % 5, 3, color)
-			c.Box(u + 3, v - 2, 3, 2, color)
-		}
-		i += 1
+		j += 1
 	}
 }
 
@@ -194,10 +228,14 @@ pub fun Draw(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 			}
 			Prop(c, cam, g, prop)
 		}
+		Waykeepers(c, cam, g, false)
 	}
 	for k < order.Len() {
 		Actor(c, cam, g, order[k])
 		k += 1
+	}
+	if !dungeon && g.marker {
+		Route(c, cam, g)
 	}
 	// Always keep the controlled hero readable, even underneath a canopy or a hammer.
 	Actor(c, cam, g, g.me)
@@ -210,7 +248,11 @@ pub fun Draw(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 		Tag(c, cam, g, a)
 	}
 	if !dungeon {
+		Waykeepers(c, cam, g, true)
 		Tag(c, cam, g, g.me)
+	}
+	if dungeon {
+		Escape(c, cam, g)
 	}
 	Effects(c, cam, g)
 	if !dungeon {

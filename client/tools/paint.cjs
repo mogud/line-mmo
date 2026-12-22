@@ -296,16 +296,7 @@ function noise(x,y,l) {
  return mix(mix(grid[i&65535],grid[(i+1)&65535],u),mix(grid[(i+256)&65535],grid[(i+257)&65535],u),v);
 }
 function quadrant(x,y){return (x>3000?1:0)+(y>3000?2:0)}
-function trail(x,y){
- let dx=Math.abs(x-3000),dy=Math.abs(y-3000);
- let t=(dy+dx)*.5, sign=(x>3000)===(y>3000)?1:-1;
- let diagonal=Math.abs((dx-dy)*.707+S(t*pi/190)*Math.min(t/9,34)*sign);
- let ring=Math.min(Math.max(dx-572, Math.abs(dy-570+S(dx*pi/190)*45)),
-                   Math.max(dy-572, Math.abs(dx-570+S(dy*pi/285)*56)));
- let outer=Math.min(Math.max(dx-1932, Math.abs(dy-1930+S(dx*pi/386)*61)),Math.max(dy-1932,Math.abs(dx-1930+S(dy*pi/193)*55)));
- let cross=Math.min(Math.abs(dx-S(y/93)*23),Math.abs(dy+S(x/71)*28))+7;
- return Math.min(diagonal,ring+3,outer+1,cross);
-}
+const {trail,pools,shelters,atlas:chart}=require('./cartography.cjs');
 function ground(){
  const w=6304,bg=paint(w,w),im=ctx.createImageData(w,w),pixels=im.data;
  const stone=['#806356','#927058','#997d5f','#a98f66','#bca070','#c9ac79','#d8bb87','#e9d29a','#f3dea6'].map(hex);
@@ -612,7 +603,7 @@ function plaza(x,y,r){
  gem(0,0,23,'#24434b');gem(0,0,19,'#bd9958');gem(0,0,14,'#235862');gem(0,0,10,'#8eebcd');
  ctx.restore();
 }
-function world(sheet){
+function world(){
  const bg=ground();
  const list=[],avoid=[[2811,2880,108],[2965,2780,62],[2744,2856,71],[3100,2775,63]];
  function place(id,x,y){
@@ -639,13 +630,13 @@ function world(sheet){
   place(23,3000+212*a,3000+161*b);
   place(16+z,3000+340*a,3000+220*b);
   for(let m=0;m<8;m++)place(23,x+a*(m-4)*141,y+58*b);
-  for(const [rx,ry] of [[790,1275],[2540,1930],[1510,690],[1930,1030],[510,2360]]){
+  for(const [rx,ry] of pools){
    let u=3000+a*rx,v=3000+b*ry;
    hollow(u,v,106+rand(48),z);
    avoid.push([u,v,160]);
    place(23,u-128,v-22);place(23,u+125,v-22);
   }
-  for(const [rx,ry] of [[560,510],[1440,1390],[2390,2470],[2069,678],[823,1940]]){
+  for(const [rx,ry] of shelters){
    let u=3000+a*rx,v=3000+b*ry;
    avoid.push([u,v,144]);
    place(28+z,u-82,v-29);place(28+z,u+57,v-70);
@@ -670,11 +661,7 @@ function world(sheet){
  // Quantize the entire land once so no visible palette edge
  // coincides with a server seam. Individual 3152px textures fit 4K GPUs.
  writeTerrain(bg.toBuffer('image/png')).catch(e=>{console.error(e);process.exitCode=1});
- for(let [i,x,y] of list)ctx.drawImage(sheet,i%8*128,F(i/8)*144,128,144,x-64,y-128,128,144);
- const map=paint(1200,1200);
- ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
- ctx.drawImage(bg,152,152,6000,6000,0,0,1200,1200);
- save('map',map);
+ chart();
 }
 async function writeTerrain(image){
  const baked=await sharp(image).png({palette:true,effort:2,colours:256,dither:0}).toBuffer();
@@ -683,7 +670,8 @@ async function writeTerrain(image){
    .png({palette:true,colours:256,effort:1,dither:0}).toFile(path.join(dir,'land'+j+'.png'));
  }
 }
-world(props());
+props();
+world();
 
 function vault(){
  const width=820,height=820,cx=410,cy=390;

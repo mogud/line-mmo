@@ -105,3 +105,12 @@ function song(name,battle){
 }
 song('meadow',false);
 song('citadel',true);
+
+sound('critical',.43,()=>{crash(0,191,.5);tone(.018,1620,.22,.33,-400);tone(.04,2770,.31,.16);hiss(.04,.26,.66,.41)});
+sound('camp',1.65,()=>[62,69,73,76].forEach((m,i)=>pluck(i*.12,hz(m),.39,1.13)));
+sound('light',2.42,()=>{
+ for(const [i,m] of [62,69,74,78,81,86].entries()){
+  pluck(i*.145,hz(m),.35,1.48);tone(i*.145,hz(m)*2,.82,.07)
+ }
+ hiss(.04,1.55,.045,.31,.39)
+});

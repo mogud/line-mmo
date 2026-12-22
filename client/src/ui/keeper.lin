@@ -1,0 +1,79 @@
+//! Local waykeepers point out sites. All unlocks and healing come from the server.
+
+import mmo_client.engine
+import mmo_client.game
+import mmo_client.view
+import mmo_shared as play
+import std.strings
+
+fun Greeting(zone: I64) -> String {
+	match zone {
+		1001 => "山泉刚烧开。喝口茶，听风吹过松林吧。"
+		1002 => "别扫掉肩上的枫叶，那是山里捎来的信。"
+		1003 => "夜里过桥，认准灯蛾的光，别跟着水里的倒影走。"
+		_ => "把靴子挪到火边来，雪化了才好赶路。"
+	}
+}
+
+def Hud {
+	pub fun Visit(var self, g: ^game.Session) {
+		if (*g).Site() < 0 { return }
+		self.navigate = false
+		self.Toggle(g, "keeper")
+		(*g).Move(0, 0, false)
+	}
+
+	fun Keeper(var self, c: engine.Canvas, g: ^game.Session) {
+		let site = (*g).Site()
+		if site < 0 {
+			self.panel = ""
+			return
+		}
+		let x = c.w / 2 - 357
+		let y = c.h - 280
+		let zone = 1001 + site / play.SITES_PER_ZONE
+		let light = play.IsLight(site)
+		let hue = view.Hue(zone)
+		Panel(c, x, y, 714, 253)
+		c.Box(x + 24, y + 23, 111, 118, engine.Alpha(hue, 32))
+		c.Border(x + 23, y + 22, 113, 120, COPPER)
+		c.Glow(x + 80, y + 86, 84, engine.Alpha(hue, 96))
+		if light {
+			Token(c, 3, x + 80, y + 77, 95)
+		} else {
+			c.Tile(c.travelers, g.now / 320 % 4 * 48, (zone - 1001) * 48, 48, 48, x + 21, y + 21, 118, 118, engine.WHITE)
+		}
+		let who = if light { "风灯铭文" } else { "守灯人 · " + game.KeeperName(zone) }
+		c.Text(who, x + 157, y + 25, 24, GOLD)
+		c.Right(game.SiteName(site), x + 631, y + 29, 20, hue)
+		if Button(c, x + 655, y + 21, 33, 31, "×", false) {
+			self.panel = ""
+		}
+		let complete = play.LightCount(g.journal) == 4
+		let inscription = if complete { "四境的风都认得你了。从此，金翅灯蛾为你照路。" } else { "群山之外仍有微光。让四座风灯重燃，唤醒金翅灯蛾。" }
+		c.Text(if light { inscription } else { Greeting(zone) }, x + 157, y + 72, 19, IVORY)
+		let tip = if light { "风灯进度   " + play.LightCount(g.journal).ToString() + " / 4     灯蛾会在野外与你同行" } else { "在火边休整可恢复生命，倒下后可在本区就近复活。" }
+		c.Text(tip, x + 157, y + 112, 17, MUTED)
+		c.Box(x + 24, y + 162, 666, 1, 0x3d5258)
+		let local = play.Light(zone)
+		let goal = if !play.Visited(g.journal, local) { local } else { (*g).NextSite(true) }
+		let next = (*g).NextSite(false)
+		let dest = if goal < 0 { next } else { goal }
+		if dest >= 0 {
+			if Button(c, x + 24, y + 182, 225, 46, "前往" + game.SiteName(dest), true) {
+				self.Go(g, dest)
+			}
+		} else {
+			c.Center("四境巡旅已完成", x + 136, y + 192, 19, GOLD)
+		}
+		if Button(c, x + 261, y + 182, 177, 46, "回中央遗迹", false) {
+			self.Go(g, -1)
+		}
+		if Button(c, x + 450, y + 182, 111, 46, "行图", false) {
+			self.Toggle(g, "map")
+		}
+		if Button(c, x + 573, y + 182, 117, 46, "告别", false) {
+			self.panel = ""
+		}
+	}
+}

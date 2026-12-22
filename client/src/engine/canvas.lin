@@ -69,12 +69,15 @@ pub struct Canvas {
 	pub ground: List[raylib.Texture]
 	pub vault: raylib.Texture
 	pub actors: raylib.Texture
+	pub rangers: raylib.Texture
+	pub travelers: raylib.Texture
 	pub props: raylib.Texture
 	pub scenery: List[Prop]
 	pub icons: raylib.Texture
 	pub chart: raylib.Texture
 	pub glow: raylib.Texture
 	pub shade: raylib.Texture
+	pub fps: I64 = 0
 	pub w: I64 = 1280
 	pub h: I64 = 720
 	pub scale: F64 = 1.0
@@ -102,6 +105,8 @@ def Canvas {
 			ground: [rl.LoadTexture("assets/land0.png"), rl.LoadTexture("assets/land1.png"), rl.LoadTexture("assets/land2.png"), rl.LoadTexture("assets/land3.png")]
 			vault: rl.LoadTexture("assets/vault.png")
 			actors: rl.LoadTexture("assets/actors.png")
+			rangers: rl.LoadTexture("assets/rangers.png")
+			travelers: rl.LoadTexture("assets/wayfarers.png")
 			props: rl.LoadTexture("assets/props.png")
 			scenery: ReadProps()
 			icons: rl.LoadTexture("assets/icons.png")
@@ -115,7 +120,7 @@ def Canvas {
 		for t in self.ground {
 			self.rl.UnloadTexture(t)
 		}
-		for t in [self.vault, self.actors, self.props, self.icons, self.chart, self.glow, self.shade] {
+		for t in [self.vault, self.actors, self.rangers, self.travelers, self.props, self.icons, self.chart, self.glow, self.shade] {
 			self.rl.UnloadTexture(t)
 		}
 		self.rl.UnloadFont(self.font)

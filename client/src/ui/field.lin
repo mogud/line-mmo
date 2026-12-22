@@ -13,7 +13,7 @@ fun Tracker(c: engine.Canvas, g: ^game.Session) {
 	c.Text(if g.claimed { "四方风灯" } else { "巡林委托" }, x + 15, y + 9, 21, GOLD)
 	Key(c, x + 193, y + 11, 25, "J")
 	let ready = g.quest >= g.goal
-	let count = if g.claimed { g.beacons.Len().ToString() + " / 4" } else { g.quest.ToString() + " / " + g.goal.ToString() }
+	let count = if g.claimed { play.LightCount(g.journal).ToString() + " / 4" } else { g.quest.ToString() + " / " + g.goal.ToString() }
 	let tip = if g.claimed {
 		"点亮风灯"
 	} else if ready {
@@ -39,6 +39,19 @@ fun MiniMap(c: engine.Canvas, g: ^game.Session) {
 	let u = x + 9
 	let v = y + 41
 	c.Tile(c.chart, left * 1200 / play.WORLD_SIZE, top * 1200 / play.WORLD_SIZE, radius * 2400 / play.WORLD_SIZE, radius * 2400 / play.WORLD_SIZE, u, v, size, size, 0xbed3dc)
+	var j = -1
+	for j < play.SITE_COUNT {
+		let id = j
+		j += 1
+		let wx = if id == -1 { play.CENTER } else { play.SiteX(id) }
+		let wy = if id == -1 { play.CENTER } else { play.SiteY(id) }
+		let sx = u + (wx - left) * size / (radius * 2)
+		let sy = v + (wy - top) * size / (radius * 2)
+		if sx < u + 8 || sx > u + size - 8 || sy < v + 8 || sy > v + size - 19 {
+			continue
+		}
+		Token(c, SiteIcon(g, id), sx, sy, 24)
+	}
 	let px = u + ((*g).X() - left) * size / (2 * radius)
 	let py = v + ((*g).Y() - top) * size / (2 * radius)
 	for a in g.people.Values() {
@@ -64,12 +77,15 @@ fun MiniMap(c: engine.Canvas, g: ^game.Session) {
 	c.Border(u, v, size, size, 0x93815d)
 }
 
-fun Team(c: engine.Canvas, g: ^game.Session) {
+fun Team(c: engine.Canvas, g: ^game.Session, buddy: I64) {
 	let x = 20
 	var y = if (*g).Instance() { 141 } else { 241 }
 	for pid in g.members {
 		if pid == g.pid { continue }
 		c.Box(x, y, 176, 47, engine.Alpha(DARK, 219))
+		if buddy == pid {
+			c.Text("跟随", x + 71, y + 6, 16, GOLD)
+		}
 		c.Text(play.PlayerName(pid), x + 10, y + 4, 18, TEAL)
 		if let .Some(a) = g.people.Get(pid) {
 			Meter(c, x + 11, y + 29, 152, 8, a.raw.hp, a.raw.maxHp, 0x62bc95)
@@ -82,6 +98,27 @@ fun Team(c: engine.Canvas, g: ^game.Session) {
 }
 
 fun Regions(c: engine.Canvas, g: ^game.Session) {
+	let elapsed = g.now - g.discoveredAt
+	if g.discovery >= 0 && elapsed < 2640 {
+		let alpha = math.MinI64(252, (2640 - elapsed) / 2)
+		let x = c.w / 2
+		let y = 26 - math.MaxI64(0, (260 - elapsed) / 13)
+		let light = play.IsLight(g.discovery)
+		let count = play.LightCount(g.journal)
+		let text = if !light {
+			"发现营地     " + (*g).Camps().ToString() + " / 20    ·    休整恢复生命"
+		} else if count == 4 {
+			"四境风灯已点亮    ·    金翅灯蛾同行"
+		} else {
+			"点亮风灯     " + count.ToString() + " / 4    ·    灯蛾同行"
+		}
+		c.Box(x - 182, y, 364, 82, engine.Alpha(DARK, alpha * 8 / 9))
+		c.Box(x - 150, y, 300, 2, engine.Alpha(COPPER, alpha))
+		c.Box(x - 150, y + 80, 300, 2, engine.Alpha(COPPER, alpha))
+		c.Center(game.SiteName(g.discovery), x, y + 9, 29, engine.Alpha(GOLD, alpha))
+		c.Center(text, x, y + 50, 17, engine.Alpha(IVORY, alpha))
+		return
+	}
 	let age = g.now - g.changedAt
 	if !(*g).World() || age > 1930 || g.changedAt == g.boundAt { return }
 	let a = math.MinI64(255, (1930 - age) / 2)
@@ -120,7 +157,7 @@ def Hud {
 				}
 			}
 		}
-		Team(c, g)
+		Team(c, g, if self.navigate { self.buddy } else { 0 })
 		Facts(c, g)
 		if enabled && c.click && c.Over(20, c.h - 51, 259, 33) {
 			self.Toggle(g, "help")
@@ -153,6 +190,12 @@ def Hud {
 				(*g).Challenge()
 			}
 		}
+		if enabled && g.invite == 0 && (*g).Site() >= 0 {
+			let text = if play.IsLight((*g).Site()) { "F    阅读风灯铭文" } else { "F    与守灯人交谈" }
+			if Button(c, c.w / 2 - 126, c.h - 157, 252, 41, text, true) {
+				self.Visit(g)
+			}
+		}
 		if g.invite > 0 {
 			c.Box(c.w / 2 - 197, c.h - 163, 394, 47, engine.Alpha(DARK, 230))
 			c.Center(play.PlayerName(g.inviter) + " 邀请你组队     Y 接受    N 拒绝", c.w / 2, c.h - 152, 20, GOLD)
@@ -160,7 +203,7 @@ def Hud {
 		if g.noticeUntil > g.now {
 			let w = c.Measure(g.notice, 19) + 38
 			let x = c.w / 2 - w / 2
-			let y = if (*g).AtGate() || g.invite > 0 { c.h - 216 } else { c.h - 158 }
+			let y = if (*g).AtGate() || (*g).Site() >= 0 || g.invite > 0 { c.h - 216 } else { c.h - 158 }
 			c.Box(x, y, w, 35, engine.Alpha(0x0e2130, 229))
 			c.Box(x, y, 3, 35, GOLD)
 			c.Center(g.notice, c.w / 2, y + 6, 19, IVORY)
@@ -172,9 +215,19 @@ def Hud {
 			if length > 65.0 {
 				let x = c.w / 2 + engine.Round(vx as F64 * 239.0 / length)
 				let y = c.h / 2 + engine.Round(vy as F64 * 145.0 / length)
-				c.Dot(x, y, 8, DARK)
-				c.Dot(x, y, 5, GOLD)
-				c.Label((length as I64).ToString() + " m", x, y + 13, 18, 0xffecab)
+				let id = play.SiteAt(g.markerX, g.markerY)
+				let name = if self.navigate && self.buddy != 0 {
+					play.PlayerName(self.buddy) + "   "
+				} else if id >= 0 || play.AtGate(g.markerX, g.markerY) {
+					game.SiteName(id) + "   "
+				} else {
+					""
+				}
+				let title = name + (length as I64).ToString() + " m"
+				let w = c.Measure(title, 17) + 18
+				Token(c, 5, x, y, 24)
+				c.Box(x - w / 2, y + 14, w, 26, engine.Alpha(DARK, 211))
+				c.Center(title, x, y + 17, 17, 0xffecab)
 			}
 		}
 		if self.typing {

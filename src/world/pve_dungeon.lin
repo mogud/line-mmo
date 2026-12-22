@@ -234,7 +234,7 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 				players.Set(targetPid, tp)
 				(*p.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
 				if cfg.playable {
-					(*p.drive).Cast(spec.id, curNow)
+					(*p.drive).Cast(spec.id, curNow, targetPid)
 				}
 
 				let evBody = EncodeHealEvent(pid, targetPid, spec.id, tp.hp - prevHp, (*tp.effects).shieldHp, tp.hp)
@@ -258,7 +258,7 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 			}
 			(*p.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
 			if cfg.playable {
-				(*p.drive).Cast(spec.id, curNow)
+				(*p.drive).Cast(spec.id, curNow, cfg.bossId)
 			}
 			*rngSeed += 1
 			let calc = ComputeSkillDamage(p.info.stats.atk, spec.atkPct, bossDef, p.info.stats.critRatePct, *rngSeed)
@@ -279,7 +279,8 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 			checkEnrage()
 
 			let clearedStr = if *bossHp == 0 { "true" } else { "false" }
-			let stateBody = "{\"op\":\"boss_state\",\"dungeonId\":" + cfg.dungeonId.ToString() + ",\"bossId\":" + cfg.bossId.ToString() + ",\"attackerId\":" + pid.ToString() + ",\"skillId\":" + spec.id.ToString() + ",\"dmg\":" + out.hpLost.ToString() + ",\"bossHp\":" + (*bossHp).ToString() + ",\"bossMaxHp\":" + cfg.bossMaxHp.ToString() + ",\"phase\":" + (*bossPhase).ToString() + ",\"cleared\":" + clearedStr + "}"
+			let extra = if cfg.playable { ",\"crit\":" + out.crit.ToString() } else { "" }
+			let stateBody = "{\"op\":\"boss_state\",\"dungeonId\":" + cfg.dungeonId.ToString() + ",\"bossId\":" + cfg.bossId.ToString() + ",\"attackerId\":" + pid.ToString() + ",\"skillId\":" + spec.id.ToString() + ",\"dmg\":" + out.hpLost.ToString() + ",\"bossHp\":" + (*bossHp).ToString() + ",\"bossMaxHp\":" + cfg.bossMaxHp.ToString() + ",\"phase\":" + (*bossPhase).ToString() + ",\"cleared\":" + clearedStr + extra + "}"
 			let others: List[I64] = []
 			for id in playerIds {
 				if id != pid {

@@ -32,9 +32,7 @@ def Session {
 		}
 		if !(*self.client).Input(play.Cast(skill, target)) { return false }
 		if let .Some(a) = self.people.Get(target) {
-			if a.raw.x != self.me.raw.x {
-				(*self.me).facing = if a.raw.x >= self.me.raw.x { 1 } else { -1 }
-			}
+			(*self.me).Turn(a.raw.x - self.me.raw.x, a.raw.y - self.me.raw.y)
 		}
 		if skill != 4 {
 			self.focus = target
@@ -87,9 +85,19 @@ def Session {
 		}
 		let x = (*a).X()
 		let y = (*a).Y()
-		(*a).raw.hp = hp
+		(*a).Damage(hp, self.now)
 		if source == self.pid {
 			self.totalDamage += damage
+			if damage > 0 && a.raw.kind != 0 {
+				if self.now - self.chainAt > 1550 {
+					self.chain = 0
+					self.chainDamage = 0
+				}
+				self.chain += 1
+				self.chainAt = self.now
+				self.bestChain = math.MaxI64(self.chain, self.bestChain)
+				self.chainDamage += damage
+			}
 		}
 		if heal >= 0 {
 			(*a).raw.shield = protocol.OptInt(obj, "shieldHp", 0)
@@ -119,9 +127,24 @@ def Session {
 				}
 			}
 		} else {
-			self.Place(if crit { "crit" } else { "hit" }, x, y - (if a.raw.kind == 9 { 22 } else { 0 }), damage, 680)
+			let mine = source == self.pid
+			self.effects.Push(Effect{
+				kind: if crit {
+					"crit"
+				} else if mine {
+					"hit"
+				} else {
+					"ally"
+				}
+				x: x
+				y: y - (if a.raw.kind == 9 { 22 } else { 0 })
+				at: self.now
+				amount: damage
+				face: if mine { 1 } else { -1 }
+				duration: if crit { 885 } else { 690 }
+			})
 			if source == self.pid {
-				self.Cue("impact")
+				self.Cue(if crit { "critical" } else { "impact" })
 				if self.lastSkill == 2 && self.now - self.skillAt < 160 {
 					self.shake = self.now + 82
 				}
@@ -144,6 +167,9 @@ def Session {
 			self.Place("phase", play.BOSS_X, play.BOSS_Y, 0, 870)
 		} else if op == "boss_aoe_hit" {
 			self.explode = 0
+			if let .Some(boss) = self.people.Get(play.BOSS_ID) {
+				(*boss).swing = self.now
+			}
 			self.shake = self.now + 165
 			self.Place("slam", protocol.OptInt(obj, "cx", self.cx), protocol.OptInt(obj, "cy", self.cy), protocol.OptInt(obj, "radius", 90), 560)
 			var gotHit = false

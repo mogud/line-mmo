@@ -4,24 +4,71 @@ import mmo_client.game
 import mmo_shared as play
 import std.strings
 
+fun Health(c: engine.Canvas, g: ^game.Session, a: ^game.Avatar, x: I64, y: I64, w: I64, h: I64, rage: Bool) {
+	let raw = a.raw
+	let cap = math.MaxI64(1, raw.maxHp)
+	let width = math.ClampI64(w * raw.hp / cap, 0, w)
+	let delayed = math.ClampI64(w * (*a).ChipHealth(g.now) / cap, 0, w)
+	let shade = if rage { 0x994028 } else { 0x863139 }
+	let mid = if rage { 0xe36530 } else { 0xc74244 }
+	let bright = if rage { 0xff9a3f } else { 0xe3554d }
+	c.Box(x - 2, y - 2, w + 4, h + 4, 0x060f17)
+	c.Box(x, y, w, h, 0x364151)
+	c.Box(x, y, delayed, h, 0xffcb6c)
+	c.Box(x, y, width, h, shade)
+	c.Box(x, y, width, h - 3, mid)
+	c.Box(x, y + 1, width, h / 3, bright)
+	c.Box(x, y, width, 2, 0xffac80)
+	if raw.hp * 4 < cap {
+		c.Box(x, y, width, h, engine.Alpha(0xff704d, g.now / 4 % 112))
+	}
+	let segments = if raw.kind == 9 { 10 } else { 4 }
+	var i = 1
+	for i < segments {
+		let u = x + w * i / segments
+		c.Box(u, y, 2, h, engine.Alpha(0x431729, 101))
+		c.Box(u, y, 2, 3, engine.Alpha(IVORY, 121))
+		i += 1
+	}
+	c.Label(raw.hp.ToString() + "   /   " + raw.maxHp.ToString(), x + w / 2, y + (h - 17) / 2, 17, 0xfff6de)
+}
+
 fun Status(c: engine.Canvas, g: ^game.Session) {
 	let a = g.me.raw
-	Panel(c, 20, 18, 287, 92)
-	c.Icon(8, 32, 30, 65)
-	c.Border(31, 29, 67, 67, COPPER)
-	c.Text(play.PlayerName(g.pid), 110, 27, 23, IVORY)
-	c.Text("Lv." + g.level.ToString(), 171, 31, 17, GOLD)
-	c.Right("战力 " + g.power.ToString(), 294, 31, 16, MUTED)
-	Meter(c, 111, 58, 181, 17, a.hp, a.maxHp, 0xc84d48)
-	if a.shield > 0 {
-		c.Box(111, 58, 181 * a.shield / a.maxHp, 4, 0x8cebe5)
+	let row = (g.pid - 10001) % 3
+	Panel(c, 20, 18, 300, 99)
+	c.Box(31, 29, 77, 77, 0x0b1922)
+	c.Border(31, 29, 77, 77, COPPER)
+	c.Tile(c.travelers, 192 + row * 64, 128, 64, 64, 34, 32, 71, 71, engine.WHITE)
+	Token(c, 7, 70, 105, 42)
+	c.Text(play.PlayerName(g.pid), 120, 28, 23, IVORY)
+	c.Text("Lv." + g.level.ToString(), 179, 32, 17, GOLD)
+	c.Right("战力 " + g.power.ToString(), 305, 32, 16, MUTED)
+	Health(c, g, g.me, 120, 60, 184, 20, false)
+	let shield = a.shield > 0
+	if shield {
+		Meter(c, 120, 88, 184, 8, a.shield, a.maxHp, 0x58ced6)
+		c.Box(117, 97, 113, 22, engine.Alpha(0x082031, 241))
+		c.Center("护盾  +" + a.shield.ToString(), 173, 99, 16, TEAL)
+	} else {
+		Meter(c, 120, 90, 184, 7, g.exp, g.level * 100, 0x4abab0)
 	}
-	c.Label(a.hp.ToString() + "  /  " + a.maxHp.ToString(), 201, 57, 16, 0xfff8e4)
-	Meter(c, 111, 84, 181, 6, g.exp, g.level * 100, 0x4abab0)
-	if a.shield > 0 {
-		c.Box(50, 98, 198, 25, engine.Alpha(0x082031, 234))
-		c.Center("护盾  +" + a.shield.ToString(), 149, 100, 17, TEAL)
-	}
+}
+
+fun Combo(c: engine.Canvas, g: ^game.Session) {
+	let age = g.now - g.chainAt
+	if g.chain < 2 || age >= 1550 { return }
+	let alpha = math.MinI64(255, (1550 - age) * 2)
+	let x = c.w - 115
+	let y = if (*g).World() { 268 } else { 136 }
+	let size = 41 + math.MaxI64(0, (148 - age) / 13)
+	let accent = if g.chain >= 10 { 0xff9a56 } else { GOLD }
+	c.Box(x - 84, y, 168, 85, engine.Alpha(0x0d1b28, alpha * 3 / 4))
+	c.Box(x - 84, y, 168, 1, engine.Alpha(COPPER, alpha))
+	c.Box(x - 84, y + 83, 168 * (1550 - age) / 1550, 3, engine.Alpha(accent, alpha))
+	c.Right(g.chain.ToString(), x + 1, y + 26 - size / 2, size, engine.Alpha(accent, alpha))
+	c.Text("连击", x + 13, y + 21, 20, engine.Alpha(IVORY, alpha))
+	c.Center("伤害    " + g.chainDamage.ToString(), x, y + 54, 17, engine.Alpha(IVORY, alpha))
 }
 
 fun Boss(c: engine.Canvas, g: ^game.Session) {
@@ -35,13 +82,21 @@ fun Boss(c: engine.Canvas, g: ^game.Session) {
 	c.Text("遗迹守卫", x - 236, 28, 24, IVORY)
 	c.Text(if rage { "Ⅱ   双重落锤" } else { "Ⅰ   岩石之躯" }, x - 118, 32, 19, if rage { LOW } else { GOLD })
 	c.Right(TimeLabel(g.limit - (*g).Clock()), x + 234, 29, 22, IVORY)
-	Meter(c, x - 234, 61, 468, 17, boss.raw.hp, boss.raw.maxHp, if rage { 0xe26738 } else { 0xb9383e })
-	c.Label(boss.raw.hp.ToString() + "  /  " + boss.raw.maxHp.ToString(), x, 60, 17, 0xfff2d4)
+	Health(c, g, boss, x - 234, 61, 468, 20, rage)
+	for u in [x - 240, x + 239] {
+		Gem(c, u, 71, 8, 0x241922)
+		Gem(c, u, 71, 6, GOLD)
+		Gem(c, u, 71, 4, if rage { 0xf25325 } else { 0x864236 })
+	}
+	Gem(c, x, 85, 5, GOLD)
+	Gem(c, x, 85, 3, 0x452d32)
 	if g.explode > 0 {
 		let remain = math.MaxI64(0, g.explode - (*g).Clock())
-		c.Box(x - 145, 100, 290, 42, engine.Alpha(0x351d20, 233))
-		c.Center("落锤   " + Tenths(remain) + " 秒     离开红圈", x, 107, 21, 0xffdf91)
-		Meter(c, x - 144, 138, 288, 4, g.windup - remain, g.windup, 0xfda34c)
+		let danger = play.DistSq(g.me.raw.x, g.me.raw.y, g.cx, g.cy) <= g.radius * g.radius
+		let color = if danger { 0xffcf78 } else { 0x89ffda }
+		c.Box(x - 166, 101, 332, 44, engine.Alpha(if danger { 0x481f26 } else { 0x0d3439 }, 235))
+		c.Center("落锤   " + Tenths(remain) + " 秒     " + (if danger { "快离开红圈" } else { "已在圈外" }), x, 110, 21, color)
+		Meter(c, x - 165, 141, 330, 4, g.windup - remain, g.windup, color)
 	}
 }
 
@@ -65,6 +120,7 @@ def Hud {
 		let x = c.w / 2 - 196
 		let y = c.h - 104
 		Panel(c, x, y, 392, 90)
+		Token(c, 7, c.w / 2, y + 2, 46)
 		let keys = ["左键", "Q", "E", "R", "空格"]
 		var hover = 0
 		for i in [0, 1, 2, 3, 4] {
@@ -74,13 +130,36 @@ def Hud {
 			let over = enabled && c.Over(u, v, 62, 72)
 			let cd = (*g).Cool(id)
 			let recent = cd > game.Recovery(id) - 135
-			c.Box(u - 1, v - 1, 64, 64, if recent || over { GOLD } else { COPPER })
+			let bright = if i == 0 {
+				0x9de8ea
+			} else if i == 1 {
+				0xff974d
+			} else if i == 2 {
+				0x6bdaf1
+			} else if i == 3 {
+				0x81e5a6
+			} else {
+				0xb997ff
+			}
+			c.Box(u - 2, v - 2, 66, 66, 0x030d1a)
+			c.Box(u - 1, v - 1, 64, 64, if recent || over {
+				GOLD
+			} else if cd > 0 {
+				0x556269
+			} else {
+				COPPER
+			})
 			c.Box(u, v, 62, 62, 0x07131d)
 			c.Icon(i, u + 3, v + 3, 56)
 			if cd > 0 {
 				let h = math.ClampI64(cd * 56 / game.Recovery(id), 1, 56)
-				c.Box(u + 3, v + 3, 56, h, engine.Alpha(0x000817, 192))
+				c.Box(u + 3, v + 3, 56, 56, engine.Alpha(DARK, 115))
+				c.Box(u + 3, v + 3, 56, h, engine.Alpha(0x000817, 186))
+				c.Box(u + 3, v + 2 + h, 56, 2, bright)
 				c.Label(Tenths(cd), u + 31, v + 14, 23, IVORY)
+			} else {
+				c.Box(u + 4, v + 2, 54, 2, bright)
+				c.Glow(u + 31, v + 13, 35, engine.Alpha(bright, 49))
 			}
 			if recent {
 				c.Glow(u + 31, v + 31, 54, engine.Alpha(0xffde73, 117))

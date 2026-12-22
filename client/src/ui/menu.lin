@@ -1,5 +1,6 @@
 import mmo_client.engine
 import mmo_client.game
+import mmo_shared as play
 import std.strings
 
 def Hud {
@@ -11,7 +12,7 @@ def Hud {
 			self.panel = ""
 		}
 		let keys = ["WASD", "左键", "Q   E", "R", "空格", "F", "M", "P", "B   J", "Enter", "F2   F3", "F11"]
-		let labels = ["行走，右键点地移动", "追击，按住或 K 连续普攻", "重击与旋风斩", "治疗自身或指向的队友", "向移动方向闪避落锤", "在遗迹入口发起挑战", "大地图，滚轮调整镜头", "组队，按 Y 接受邀请", "行囊与任务", "世界聊天，Esc 取消输入", "隐藏界面与调试信息", "切换全屏"]
+		let labels = ["行走，右键点地移动", "追击，按住或 K 连续普攻", "重击与旋风斩", "治疗自身或指向的队友", "向移动方向闪避落锤", "问路、读铭文或挑战守卫", "大地图，滚轮调整镜头", "组队与跟随，Y 接受邀请", "行囊与任务", "世界聊天，Esc 取消输入", "隐藏界面与调试信息", "切换全屏"]
 		var i = 0
 		for i < keys.Len() {
 			let u = x + 24 + i / 6 * 327
@@ -53,7 +54,8 @@ def Hud {
 			"小队倒下了"
 		}, x, y - 93, 32, if win { GOLD } else { LOW })
 		let details = "用时 " + TimeLabel(g.serverAt) + "    伤害 " + g.totalDamage.ToString() + "    躲避落锤 " + g.avoided.ToString() + " 次"
-		c.Center(details, x, y - 35, 19, IVORY)
+		c.Center(details, x, y - 43, 19, IVORY)
+		c.Center("最高连击    " + g.bestChain.ToString(), x, y - 14, 17, MUTED)
 		if win {
 			c.Center(if g.credited { "守卫之心 × 1 已入账" } else { "正在确认奖励" }, x, y + 19, 23, TEAL)
 			if g.credited {
@@ -89,7 +91,9 @@ def Hud {
 				c.Box(0, 0, c.w, c.h, engine.Alpha(0x081220, 141))
 				Panel(c, x - 209, y - 94, 418, 188)
 				c.Center("在旅途中倒下了", x, y - 56, 30, IVORY)
-				if Button(c, x - 162, y + 9, 324, 49, "Enter    返回营地复活", true) {
+				let site = play.Sanctuary(g.journal, g.me.raw.x, g.me.raw.y)
+				let place = if site < 0 { "中央遗迹" } else { game.SiteName(site) }
+				if Button(c, x - 162, y + 9, 324, 49, "Enter    在" + place + "复活", true) {
 					(*g).Respawn()
 				}
 			} else {
@@ -102,6 +106,7 @@ def Hud {
 			match self.panel {
 				"bag" => self.Bag(c, g)
 				"map" => self.MapPanel(c, g)
+				"keeper" => self.Keeper(c, g)
 				"party" => self.Party(c, g)
 				"quest" => self.Quest(c, g)
 				"ranks" => self.Ranks(c, g)

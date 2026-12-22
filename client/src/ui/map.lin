@@ -5,83 +5,164 @@ import mmo_client.view
 import mmo_shared as play
 import std.strings
 
-fun MapTitle(c: engine.Canvas, x: I64, y: I64, s: String, hue: I64) {
-	let w = c.Measure(s, 20) + 24
-	c.Box(x - w / 2, y - 5, w, 33, engine.Alpha(DARK, 205))
-	c.Center(s, x, y, 20, hue)
+fun Token(c: engine.Canvas, id: I64, x: I64, y: I64, size: I64) {
+	c.Tile(c.travelers, id * 48, 240, 48, 48, x - size / 2, y - size / 2, size, size, engine.WHITE)
+}
+
+fun SiteIcon(g: ^game.Session, id: I64) -> I64 {
+	if id < 0 { return 4 }
+	(if play.IsLight(id) { 2 } else { 0 }) + (if play.Visited(g.journal, id) { 1 } else { 0 })
+}
+
+fun Dotted(c: engine.Canvas, x: I64, y: I64, u: I64, v: I64, tick: I64) {
+	let n = math.MaxI64(1, math.Sqrt(play.DistSq(x, y, u, v) as F64) as I64 / 10)
+	var i = tick / 49 % 10
+	for i < n * 10 {
+		let a = x + (u - x) * i / (n * 10)
+		let b = y + (v - y) * i / (n * 10)
+		c.Dot(a, b, 3, DARK)
+		c.Dot(a, b, 2, GOLD)
+		i += 10
+	}
+}
+
+fun MapTitle(c: engine.Canvas, x: I64, y: I64, s: String) {
+	let w = c.Measure(s, 20) + 32
+	c.Box(x - w / 2, y - 5, w, 32, engine.Alpha(DARK, 219))
+	c.Box(x - w / 2 + 5, y - 5, w - 10, 1, COPPER)
+	c.Box(x - w / 2 + 5, y + 26, w - 10, 1, COPPER)
+	c.Center(s, x, y, 20, IVORY)
 }
 
 def Hud {
+	pub fun Go(var self, g: ^game.Session, id: I64) {
+		if id < 0 {
+			self.Mark(g, play.CENTER, play.CENTER, true)
+		} else {
+			self.Mark(g, play.SiteX(id), play.SiteY(id) + (if play.IsLight(id) { 45 } else { 22 }), true)
+		}
+		(*g).Cue("ui")
+	}
+
 	fun MapPanel(var self, c: engine.Canvas, g: ^game.Session) {
-		let x = c.w / 2 - 451
-		let y = c.h / 2 - 307
-		Panel(c, x, y, 902, 614)
-		let u = x + 21
+		let x = c.w / 2 - 483
+		let y = c.h / 2 - 322
+		Panel(c, x, y, 966, 644)
+		let u = x + 22
 		let v = y + 22
-		let w = 568
-		c.Tile(c.chart, 0, 0, 1200, 1200, u, v, w, w, 0xe1e3de)
-		c.Border(u - 1, v - 1, w + 2, w + 2, COPPER)
-		for z in [1001, 1002, 1003, 1004] {
-			let sx = u + game.BeaconX(z) * w / play.WORLD_SIZE
-			let sy = v + game.BeaconY(z) * w / play.WORLD_SIZE
-			let tint = view.Hue(z)
-			MapTitle(c, sx, if z < 1003 { sy - 65 } else { sy + 28 }, play.ZoneName(z), tint)
-			c.Ring(sx, sy - 12, 16, 2, if g.beacons.Has(z) { GOLD } else { IVORY })
-			if g.beacons.Has(z) {
-				c.Glow(sx, sy - 12, 32, tint)
-			}
-		}
-		MapTitle(c, u + w / 2, v + w / 2 - 59, "风灯遗迹", GOLD)
-		for a in g.people.Values() {
-			if a.raw.id == g.pid || a.raw.hp <= 0 { continue }
-			let px = u + w * a.raw.x / play.WORLD_SIZE
-			let py = v + w * a.raw.y / play.WORLD_SIZE
-			let friendly = a.raw.kind == 0
-			c.Dot(px, py, if friendly { 6 } else { 4 }, DARK)
-			c.Dot(px, py, if friendly { 4 } else { 3 }, if friendly { TEAL } else { LOW })
-		}
+		let w = 600
+		c.Tile(c.chart, 0, 0, 1200, 1200, u, v, w, w, 0xeceadf)
+		c.Border(u - 2, v - 2, w + 4, w + 4, COPPER)
 		let px = u + w * (*g).X() / play.WORLD_SIZE
 		let py = v + w * (*g).Y() / play.WORLD_SIZE
 		if g.marker {
 			let tx = u + g.markerX * w / play.WORLD_SIZE
 			let ty = v + g.markerY * w / play.WORLD_SIZE
-			c.Line(px, py, tx, ty, 0xffdb73)
-			c.Dot(tx, ty, 9, DARK)
-			c.Dot(tx, ty, 6, GOLD)
+			Dotted(c, px, py, tx, ty, g.now)
+			Token(c, 5, tx, ty, 29)
 		}
-		c.Dot(px, py, 9, DARK)
-		c.Dot(px, py, 7, 0xffffff)
-		c.Dot(px, py, 4, 0x20c7ad)
-		let r = x + 612
-		c.Text("四境行图", r, y + 29, 32, GOLD)
-		if Button(c, x + 846, y + 24, 35, 34, "×", false) {
+		for z in [1001, 1002, 1003, 1004] {
+			let sx = u + (if z % 2 == 1 { 164 } else { 436 })
+			MapTitle(c, sx, if z < 1003 { v + 25 } else { v + w - 45 }, play.ZoneName(z))
+		}
+		var hover = -2
+		var id = -1
+		for id < play.SITE_COUNT {
+			let sx = u + (if id < 0 { 300 } else { play.SiteX(id) / 10 })
+			let sy = v + (if id < 0 { 300 } else { play.SiteY(id) / 10 })
+			let major = id < 0 || play.IsLight(id)
+			let size = if major { 45 } else { 32 }
+			let over = c.Over(sx - size / 2, sy - size / 2, size, size)
+			if over {
+				hover = id
+				c.Glow(sx, sy, 45, GOLD)
+			}
+			Token(c, SiteIcon(g, id), sx, sy, size + (if over { 6 } else { 0 }))
+			id += 1
+		}
+		for a in g.people.Values() {
+			if a.raw.id == g.pid || a.raw.kind != 0 || a.raw.hp <= 0 { continue }
+			let ax = u + a.raw.x / 10
+			let ay = v + a.raw.y / 10
+			let ally = (*g).Grouped(a.raw.id)
+			c.Dot(ax, ay, if ally { 8 } else { 6 }, DARK)
+			c.Dot(ax, ay, if ally { 6 } else { 4 }, 0x80bcff)
+			if ally && play.DistSq(ax, ay, px, py) > 25 * 25 {
+				c.Label(play.PlayerName(a.raw.id), math.ClampI64(ax, u + 24, u + w - 24), if ay > v + 37 { ay - 31 } else { ay + 9 }, 17, 0xbaeaff)
+			}
+		}
+		c.Ring(px, py, 11 + g.now / 140 % 5, 2, TEAL)
+		Token(c, 6, px, py, 24)
+		let r = x + 648
+		let width = 295
+		c.Text("四境行图", r, y + 26, 32, GOLD)
+		if Button(c, x + 908, y + 23, 35, 34, "×", false) {
 			self.panel = ""
 		}
-		c.Text(play.ZoneName(g.area) + "   " + (*g).X().ToString() + " , " + (*g).Y().ToString(), r, y + 78, 19, MUTED)
-		c.Box(r, y + 117, 260, 1, 0x405559)
-		c.Text("风灯足迹", r, y + 136, 22, IVORY)
-		c.Right(g.beacons.Len().ToString() + " / 4", x + 863, y + 138, 19, TEAL)
+		c.Text(play.ZoneName(g.area) + "     " + (*g).X().ToString() + " , " + (*g).Y().ToString(), r, y + 70, 18, MUTED)
+		c.Box(r, y + 104, width, 1, 0x405559)
+		c.Text("风灯巡旅", r, y + 123, 22, IVORY)
+		let lights = play.LightCount(g.journal)
+		c.Right(lights.ToString() + " / 4", r + width, y + 125, 19, TEAL)
 		for i in [0, 1, 2, 3] {
 			let z = 1001 + i
-			let ry = y + 173 + i * 48
-			if Button(c, r, ry, 257, 39, play.ZoneName(z) + "     " + (if g.beacons.Has(z) { "已点亮" } else { "前往" }), false) {
-				self.Mark(g, game.BeaconX(z), game.BeaconY(z), true)
+			let ry = y + 158 + i * 46
+			let target = play.Light(z)
+			let found = play.Visited(g.journal, target)
+			let over = c.Over(r, ry, width, 40)
+			c.Box(r, ry, width, 40, if over { 0x3a5656 } else { 0x1a303c })
+			c.Box(r, ry, 3, 40, view.Hue(z))
+			Token(c, if found { 3 } else { 2 }, r + 25, ry + 20, 33)
+			c.Text(game.SiteName(target), r + 50, ry + 9, 19, IVORY)
+			c.Right(if found { "已点亮" } else { "前往" }, r + width - 14, ry + 11, 17, if found { GOLD } else { TEAL })
+			if over && c.click {
+				self.Go(g, target)
 			}
-			c.Icon(10 + i, r + 8, ry + 6, 27)
 		}
-		if Button(c, r, y + 379, 257, 44, "前往中央遗迹", true) {
-			self.Mark(g, play.CENTER, play.CENTER, true)
+		let prize = if lights == 0 {
+			"点亮第一盏风灯，灯蛾将随你同行"
+		} else if lights < 4 {
+			"灯蛾同行中，集齐四盏将化作金色"
+		} else {
+			"四境风灯已亮，金翅灯蛾与你同行"
 		}
-		c.Text("左键标记位置", r, y + 457, 18, IVORY)
-		c.Text("右键或选择地标自动行走", r, y + 486, 18, IVORY)
-		c.Text("方向键可随时接管", r, y + 515, 17, MUTED)
-		let gx = math.ClampI64((c.mx - u) * play.WORLD_SIZE / w, 0, play.WORLD_SIZE - 1)
-		let gy = math.ClampI64((c.my - v) * play.WORLD_SIZE / w, 0, play.WORLD_SIZE - 1)
+		c.Text(prize, r, y + 353, 17, GOLD)
+		c.Box(r, y + 388, width, 1, 0x405559)
+		c.Text("沿途营地", r, y + 404, 21, IVORY)
+		c.Right((*g).Camps().ToString() + " / 20", r + width, y + 407, 19, TEAL)
+		let next = (*g).NextSite(false)
+		if next >= 0 {
+			if Button(c, r, y + 441, width, 43, "探索最近营地    " + game.SiteName(next), false) {
+				self.Go(g, next)
+			}
+		} else {
+			c.Center("沿途营地已全部发现", r + width / 2, y + 451, 20, GOLD)
+		}
+		if Button(c, r, y + 495, width, 45, "前往中央遗迹", true) {
+			self.Go(g, -1)
+		}
+		c.Text("点选地标自动行走，方向键接管", r, y + 566, 17, IVORY)
+		c.Text("空地左键标记，右键前往", r, y + 595, 17, MUTED)
 		if c.Over(u, v, w, w) {
-			c.Text(gx.ToString() + " , " + gy.ToString(), r, y + 554, 19, GOLD)
-			c.Ring(c.mx, c.my, 8, 2, GOLD)
-			if c.click || c.rl.IsMouseButtonPressed(1) {
-				self.Mark(g, gx, gy, !c.click)
+			let gx = (c.mx - u) * 10
+			let gy = (c.my - v) * 10
+			if hover >= -1 {
+				let title = game.SiteName(hover) + (if hover < 0 {
+					"   挑战"
+				} else if play.Visited(g.journal, hover) {
+					"   已发现"
+				} else {
+					"   探索"
+				})
+				MapTitle(c, math.ClampI64(c.mx, u + 100, u + w - 100), if c.my > v + 64 { c.my - 54 } else { c.my + 29 }, title)
+				if c.click || c.rl.IsMouseButtonPressed(1) {
+					self.Go(g, hover)
+				}
+			} else {
+				c.Ring(c.mx, c.my, 8, 2, GOLD)
+				if c.click || c.rl.IsMouseButtonPressed(1) {
+					self.Mark(g, gx, gy, !c.click)
+				}
 			}
 		}
 	}
@@ -108,8 +189,8 @@ def Hud {
 		}
 		c.Box(x + 26, y + 262, 436, 1, 0x425258)
 		c.Text("点亮四境风灯", x + 26, y + 283, 23, IVORY)
-		c.Right(g.beacons.Len().ToString() + " / 4", x + 461, y + 287, 20, TEAL)
-		c.Text("沿路靠近水晶，记录本次旅途的足迹。", x + 26, y + 325, 18, MUTED)
+		c.Right(play.LightCount(g.journal).ToString() + " / 4", x + 461, y + 287, 20, TEAL)
+		c.Text("营地可休整，点亮第一盏风灯获得灯蛾。", x + 26, y + 325, 18, MUTED)
 		if (*g).World() && Button(c, x + 26, y + 372, 436, 46, "M    打开世界地图", true) {
 			self.Toggle(g, "map")
 		}

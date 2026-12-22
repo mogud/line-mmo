@@ -13,6 +13,10 @@ struct Drive {
 	skill: I64 = 0
 	castAt: I64 = 0
 	transit: Bool = false
+	journal: I64 = 0
+	target: I64 = 0
+	sheltered: Bool = false
+	restAt: I64 = 0
 }
 
 def Drive {
@@ -40,7 +44,12 @@ def Drive {
 		.Ok(.())
 	}
 
-	fun Cast(var self, skill: I64, now: I64) {
+	fun Cast(var self, skill: I64, now: I64, target: I64) {
+		self.target = target
+		if skill != SKILL_HEAL_SHIELD {
+			self.sheltered = false
+			self.restAt = now + 3000
+		}
 		self.skill = skill
 		self.castAt = now
 		self.lockUntil = now + (if skill == SKILL_BASIC { 320 } else { 425 })
@@ -59,6 +68,8 @@ def Drive {
 			dash: self.motion.boost
 			skill: self.skill
 			castAt: self.castAt
+			journal: self.journal
+			target: self.target
 		}
 	}
 
@@ -88,16 +99,23 @@ struct Crossing {
 struct FieldState {
 	frames: Map[I64, List[play.Actor]]
 	crossings: Map[I64, Crossing]
+	journals: Map[I64, I64]
 }
 
 pub struct PlayField {
 	state: Mutex[FieldState]
+	allies: (I64, I64) -> List[I64]
 }
 
 def PlayField {
 	pub fun New() -> PlayField {
+		PlayField.WithParty((_, _) => [])
+	}
+
+	pub fun WithParty(allies: (I64, I64) -> List[I64]) -> PlayField {
 		PlayField{
-			state: Mutex[FieldState].New(FieldState{ frames: [:]; crossings: [:] })
+			allies: allies
+			state: Mutex[FieldState].New(FieldState{ frames: [:]; crossings: [:]; journals: [:] })
 		}
 	}
 
@@ -124,6 +142,7 @@ def PlayField {
 
 	fun Restore(self, pid: I64, room: I64, now: I64, drive: ^Drive, effects: ^StatusEffects) {
 		self.state.With((st) => {
+			(*drive).journal = st.journals.Get(pid) ?? 0
 			if let .Some(cross) = st.crossings.Get(pid) {
 				_ = st.crossings.Delete(pid)
 				if cross.room != room { return }
@@ -137,6 +156,27 @@ def PlayField {
 				}
 			}
 		})
+	}
+
+	// Only server-integrated coordinates may unlock a site. The journal lives
+	// on this desktop server, never in a client assertion or a saved character.
+	fun Rest(self, p: ZonePlayer, now: I64) -> I64 {
+		let d = p.drive
+		let id = play.SiteAt(p.x, p.y)
+		if id < 0 {
+			(*d).sheltered = false
+			return p.hp
+		}
+		if !play.Visited(d.journal, id) {
+			self.state.With((st) => {
+				(*d).journal = (st.journals.Get(p.playerId) ?? 0) | 1 << id
+				st.journals.Set(p.playerId, d.journal)
+			})
+		}
+		if now < d.restAt { return p.hp }
+		(*d).sheltered = true
+		(*d).restAt = now + 900
+		math.MinI64(p.stats.maxHp, p.hp + math.MaxI64(1, p.stats.maxHp / 6))
 	}
 
 	fun Publish(self, room: I64, players: Map[I64, ZonePlayer], monsters: Map[I64, LiveMonster]) {
@@ -163,7 +203,11 @@ def PlayField {
 
 	// The camera extends beyond the server's ghost band. Copy the neighboring
 	// frames too, deduplicating real actors during the overlap of two ticks.
-	fun Nearby(self, pid: I64, room: I64, x: I64, y: I64) -> String {
+	fun Nearby(self, player: ZonePlayer, room: I64) -> String {
+		// Read party membership outside the field lock. Positions outside the
+		// usual view distance are only sent to current members of this party.
+		let pid = player.playerId
+		let allies = self.allies(player.realmId, pid)
 		let groups: List[List[play.Actor]] = []
 		self.state.With((st) => {
 			if let .Some(group) = st.frames.Get(room) {
@@ -181,8 +225,16 @@ def PlayField {
 		for group in groups {
 			for a in group {
 				if a.id == pid && a.room != room { continue }
-				if math.AbsI64(a.x - x) > 490 || math.AbsI64(a.y - y) > 340 || seen.Has(a.id) {
-					continue
+				if seen.Has(a.id) { continue }
+				if math.AbsI64(a.x - player.x) > 490 || math.AbsI64(a.y - player.y) > 340 {
+					if a.kind != 0 { continue }
+					var teammate = false
+					for other in allies {
+						if other == a.id {
+							teammate = true
+						}
+					}
+					if !teammate { continue }
 				}
 				seen.Set(a.id, true)
 				rows.Push(a.Encode())

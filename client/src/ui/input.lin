@@ -14,6 +14,7 @@ pub struct Hud {
 	pub debug: Bool = false
 	pub minimal: Bool = false
 	pub navigate: Bool = false
+	pub buddy: I64 = 0
 	pub typing: Bool = false
 	pub typed: List[String]
 	pub item: I64 = 0
@@ -56,8 +57,93 @@ def Hud {
 		self.destX = x
 		self.destY = y
 		self.navigate = walk
+		self.buddy = 0
 		self.chase = 0
 		self.panel = ""
+	}
+
+	pub fun Track(var self, g: ^game.Session, id: I64) {
+		if !(*g).World() || id == g.pid || !(*g).Grouped(id) { return }
+		let stop = self.navigate && self.buddy == id
+		self.buddy = if stop { 0 } else { id }
+		self.navigate = !stop
+		self.chase = 0
+		self.panel = ""
+		(*g).marker = false
+		(*g).Alert(if stop { "已停止跟随" } else { "跟随 " + play.PlayerName(id) + "    方向键接管" })
+	}
+
+	fun Locate(var self, g: ^game.Session) -> Bool {
+		if (*g).Grouped(self.buddy) && (*g).World() {
+			if let .Some(friend) = g.people.Get(self.buddy) {
+				self.destX = friend.raw.x
+				self.destY = friend.raw.y
+				(*g).marker = play.DistSq((*g).X(), (*g).Y(), self.destX, self.destY) > 108 * 108
+				(*g).markerX = self.destX
+				(*g).markerY = self.destY
+				return true
+			}
+		}
+		self.buddy = 0
+		self.navigate = false
+		(*g).marker = false
+		(*g).Alert("队友离开了，已停止跟随")
+		false
+	}
+
+	pub fun Follow(var self, g: ^game.Session) {
+		var dx = 0
+		var dy = 0
+		if self.navigate || self.chase != 0 {
+			let paired = self.navigate && self.buddy > 0
+			if paired && !self.Locate(g) {
+				(*g).Move(0, 0, false)
+				return
+			}
+			let tracking = self.chase != 0
+			var sameRoom = true
+			if tracking {
+				if let .Some(a) = g.people.Get(self.chase) {
+					sameRoom = a.raw.room == g.scene
+					self.destX = a.raw.x
+					self.destY = a.raw.y
+					if a.raw.hp <= 0 {
+						self.chase = 0
+					}
+				} else {
+					self.chase = 0
+				}
+			}
+			if tracking && self.chase == 0 {
+				(*g).Move(0, 0, false)
+				return
+			}
+			let stop = if paired {
+				if play.SiteAt(self.destX, self.destY) >= 0 || play.AtGate(self.destX, self.destY) {
+					19
+				} else {
+					41
+				}
+			} else if tracking && sameRoom {
+				45
+			} else {
+				7
+			}
+			if play.DistSq((*g).X(), (*g).Y(), self.destX, self.destY) > stop * stop {
+				dx = self.destX - (*g).X()
+				dy = self.destY - (*g).Y()
+				// The network clamps components to 1000. Scale both together to
+				// preserve the bearing even on a trip across the whole map.
+				let biggest = math.MaxI64(math.AbsI64(dx), math.AbsI64(dy))
+				if biggest > 1000 {
+					dx = dx * 1000 / biggest
+					dy = dy * 1000 / biggest
+				}
+			} else if !paired {
+				self.navigate = false
+			}
+		}
+		(*g).Move(dx, dy, false)
 	}
 
 	fun Muted(var self) {
@@ -95,13 +181,13 @@ def Hud {
 	fun Hovered(self, c: engine.Canvas, g: ^game.Session) -> Bool {
 		if self.panel != "" { return true }
 		if self.minimal { return false }
-		if c.Over(c.w / 2 - 205, c.h - 118, 410, 118) || c.Over(0, 0, 303, 200) || c.Over(c.w - 297, c.h - 95, 297, 95) {
+		if c.Over(c.w / 2 - 205, c.h - 118, 410, 118) || c.Over(0, 0, 326, 224) || c.Over(c.w - 297, c.h - 95, 297, 95) {
 			return true
 		}
 		if c.Over(0, c.h - 100, 280, 100) || c.Over(c.w - 222, 0, 222, 248) {
 			return true
 		}
-		(*g).AtGate() && c.Over(c.w / 2 - 159, c.h - 168, 318, 50)
+		((*g).AtGate() || (*g).Site() >= 0) && c.Over(c.w / 2 - 159, c.h - 168, 318, 50)
 	}
 
 	fun Keys(var self, c: engine.Canvas, g: ^game.Session) {
@@ -114,6 +200,9 @@ def Hud {
 			} else if self.navigate || self.chase != 0 {
 				self.navigate = false
 				self.chase = 0
+				(*g).marker = false
+			} else if g.marker {
+				(*g).marker = false
 			} else {
 				self.Toggle(g, "help")
 			}
@@ -172,15 +261,37 @@ def Hud {
 		}
 	}
 
+	// On a shared keyboard, switching to the leader must release manual
+	// steering and combat. Only a deliberately selected party follow persists.
+	pub fun Background(var self, g: ^game.Session) {
+		self.chase = 0
+		if self.navigate && self.buddy > 0 && (*g).Ready() && (*g).World() {
+			if self.panel == "" && !self.typing {
+				self.Follow(g)
+			} else {
+				(*g).Move(0, 0, false)
+			}
+			return
+		}
+		self.navigate = false
+		(*g).Move(0, 0, false)
+	}
+
 	pub fun Input(var self, c: engine.Canvas, cam: ^view.Camera, g: ^game.Session) {
 		let rl = c.rl
+		if self.buddy > 0 && !self.navigate {
+			self.buddy = 0
+			(*g).marker = false
+		}
 		if !(unsafe engine.Focused()) {
-			self.navigate = false
-			self.chase = 0
-			(*g).Move(0, 0, false)
+			self.Background(g)
 			return
 		}
 		if g.disconnected {
+			self.panel = ""
+			self.navigate = false
+			self.chase = 0
+			self.typing = false
 			if rl.IsKeyPressed(raylib.KEY_ENTER) {
 				self.retry = true
 			}
@@ -220,11 +331,17 @@ def Hud {
 			return
 		}
 		self.Keys(c, g)
+		if rl.IsKeyPressed(raylib.KEY_F) && (self.panel == "" || self.panel == "keeper") && !self.typing && (*g).Site() >= 0 {
+			self.Visit(g)
+			return
+		}
 		if self.panel != "" || self.typing {
 			(*g).Move(0, 0, false)
 			return
 		}
 		if rl.IsKeyPressed(raylib.KEY_F) && (*g).World() {
+			self.navigate = false
+			self.chase = 0
 			(*g).Challenge()
 		}
 		let wheel = rl.MouseWheelMove()
@@ -250,10 +367,12 @@ def Hud {
 		let over = self.Hovered(c, g)
 		let aim = (*cam).Facing(g, c.mx, c.my)
 		if !over && rl.IsMouseButtonPressed(raylib.MOUSE_BUTTON_RIGHT) {
+			(*g).marker = false
 			let edge = if (*g).World() { play.WORLD_SIZE - 1 } else { play.DUNGEON_EDGE }
 			self.destX = math.ClampI64((*cam).ScreenX(c.mx), 0, edge)
 			self.destY = math.ClampI64((*cam).ScreenY(c.my), 0, edge)
 			self.navigate = true
+			self.buddy = 0
 			self.chase = 0
 			(*g).Place("move", self.destX, self.destY, 0, 490)
 		}
@@ -272,29 +391,10 @@ def Hud {
 			self.navigate = false
 		}
 		if self.navigate || self.chase != 0 {
-			let tracking = self.chase != 0
-			var sameRoom = true
-			if tracking {
-				if let .Some(a) = g.people.Get(self.chase) {
-					sameRoom = a.raw.room == g.scene
-					self.destX = a.raw.x
-					self.destY = a.raw.y
-					if a.raw.hp <= 0 {
-						self.chase = 0
-					}
-				} else {
-					self.chase = 0
-				}
-			}
-			let stop = if tracking && sameRoom { 45 } else { 6 }
-			if play.DistSq((*g).X(), (*g).Y(), self.destX, self.destY) > stop * stop {
-				dx = self.destX - (*g).X()
-				dy = self.destY - (*g).Y()
-			} else {
-				self.navigate = false
-			}
+			self.Follow(g)
+		} else {
+			(*g).Move(dx, dy, dash)
 		}
-		(*g).Move(dx, dy, dash)
 		var skill = 0
 		if rl.IsKeyPressed(raylib.KEY_Q) {
 			skill = 2
