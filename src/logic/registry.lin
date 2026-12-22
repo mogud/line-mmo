@@ -81,11 +81,11 @@ fun AdvanceActiveQuests(qs: domain.QuestState, delta: I64) -> domain.QuestState 
 fun EncodeLeaderboardReply(lb: domain.Leaderboard, sortBy: String, limit: I64) -> String {
 	let byLevel = sortBy == "level"
 	let sorted = domain.SortLeaderboardEntries(lb.entries, byLevel, limit)
-	let arr: List[^json.JsonValue] = []
+	let arr: List[json.JsonValue] = []
 	for e in sorted {
 		arr.Push(domain.EncodeLeaderboardEntry(e))
 	}
-	json.JsonValue.Obj([protocol.JInt("realmId", lb.realmId), protocol.JStr("sortBy", if byLevel { "level" } else { "power" }), protocol.JInt("count", sorted.Len()), protocol.JVal("entries", box json.JsonValue.Arr(arr))]).Stringify()
+	protocol.JObj([protocol.JInt("realmId", lb.realmId), protocol.JStr("sortBy", if byLevel { "level" } else { "power" }), protocol.JInt("count", sorted.Len()), protocol.JVal("entries", json.JsonValue.Arr(arr))]).Stringify()
 }
 
 /// Builds a `core.LogicRegistry` bound to a specific logical `realmId` (`shardId`)
@@ -110,8 +110,6 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 	let bagCodec = domain.BagCodec()
 	let questCodec = domain.QuestStateCodec()
 	let mailboxCodec = domain.PlayerMailBoxCodec()
-	let realmMailCodec = domain.MailFeedCodec(domain.KIND_REALM_MAIL)
-	let globalMailCodec = domain.MailFeedCodec(domain.KIND_GLOBAL_MAIL)
 
 	var reg = core.LogicRegistry.New()
 
@@ -135,7 +133,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 			acc.selectedRealmId = targetRealm
 			try ctx.Save(accountCodec, actorId, acc)
 			hub.SetSelectedRealm(actorId, targetRealm)
-			.Ok(json.JsonValue.Obj([protocol.JInt("playerId", actorId), protocol.JInt("selectedRealmId", targetRealm)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("playerId", actorId), protocol.JInt("selectedRealmId", targetRealm)]).Stringify())
 		}
 	})
 
@@ -246,7 +244,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 			ch.zoneId = zoneId
 			try ctx.Save(charCodec, rk, ch)
 			hub.SetOnline(realmId, actorId, ch.name, ch.zoneId)
-			.Ok(json.JsonValue.Obj([protocol.JInt("playerId", actorId), protocol.JInt("zoneId", zoneId)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("playerId", actorId), protocol.JInt("zoneId", zoneId)]).Stringify())
 		}
 	})
 
@@ -313,7 +311,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 			try ctx.Save(bagCodec, rk, bag1)
 			try ctx.Save(charCodec, rk, ch)
 			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
-			.Ok(json.JsonValue.Obj([protocol.JInt("itemId", itemId), protocol.JInt("remainingKinds", bag1.items.Len()), protocol.JInt("power", ch.power)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("itemId", itemId), protocol.JInt("remainingKinds", bag1.items.Len()), protocol.JInt("power", ch.power)]).Stringify())
 		}
 	})
 
@@ -349,7 +347,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 			}
 			qs.quests.Push(tmpl)
 			try ctx.Save(questCodec, rk, qs)
-			.Ok(json.JsonValue.Obj([protocol.JInt("questId", questId), protocol.JStr("title", tmpl.title)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("questId", questId), protocol.JStr("title", tmpl.title)]).Stringify())
 		}
 	})
 
@@ -399,7 +397,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 			}
 			qs.quests = nextQuests
 			try ctx.Save(questCodec, rk, qs)
-			.Ok(json.JsonValue.Obj([protocol.JInt("questId", questId), protocol.JInt("progress", finalProg), protocol.JBool("completed", isComp)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("questId", questId), protocol.JInt("progress", finalProg), protocol.JBool("completed", isComp)]).Stringify())
 		}
 	})
 
@@ -455,7 +453,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 			try ctx.Save(charCodec, rk, ch)
 			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
 			if play.Region(questId + 900) {
-				return .Ok(json.JsonValue.Obj([protocol.JInt("questId", questId), protocol.JInt("power", ch.power)]).Stringify())
+				return .Ok(protocol.JObj([protocol.JInt("questId", questId), protocol.JInt("power", ch.power)]).Stringify())
 			}
 			.Ok(EncodeCharacterJson(ch))
 		}
@@ -500,7 +498,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 			if pulled > 0 {
 				try ctx.Save(mailboxCodec, rk, mb)
 			}
-			.Ok(json.JsonValue.Obj([protocol.JInt("pulled", pulled), protocol.JInt("totalMails", mb.mails.Len()), protocol.JInt("lastRealmMailId", mb.lastRealmMailId), protocol.JInt("lastGlobalMailId", mb.lastGlobalMailId)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("pulled", pulled), protocol.JInt("totalMails", mb.mails.Len()), protocol.JInt("lastRealmMailId", mb.lastRealmMailId), protocol.JInt("lastGlobalMailId", mb.lastGlobalMailId)]).Stringify())
 		}
 	})
 
@@ -575,7 +573,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
 			}
 			let delivered = hub.SendPrivate(realmId, actorId, ch.name, targetId, message)
-			.Ok(json.JsonValue.Obj([protocol.JBool("delivered", delivered), protocol.JInt("targetPlayerId", targetId)]).Stringify())
+			.Ok(protocol.JObj([protocol.JBool("delivered", delivered), protocol.JInt("targetPlayerId", targetId)]).Stringify())
 		}
 	})
 
@@ -594,7 +592,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
 			}
 			let count = hub.SendZone(realmId, ch.zoneId, actorId, ch.name, message)
-			.Ok(json.JsonValue.Obj([protocol.JInt("delivered", count), protocol.JInt("zoneId", ch.zoneId)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("delivered", count), protocol.JInt("zoneId", ch.zoneId)]).Stringify())
 		}
 	})
 
@@ -613,7 +611,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
 			}
 			let count = hub.SendWorld(realmId, actorId, ch.name, message)
-			.Ok(json.JsonValue.Obj([protocol.JInt("delivered", count), protocol.JInt("realmId", realmId)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("delivered", count), protocol.JInt("realmId", realmId)]).Stringify())
 		}
 	})
 
@@ -626,11 +624,11 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 		participants: (_actorId, _payload) => .Ok([])
 		handle: (_ctx, actorId, _payload) => {
 			let selectedRealm = hub.GetSelectedRealm(actorId)
-			let arr: List[^json.JsonValue] = []
+			let arr: List[json.JsonValue] = []
 			for r in domain.DefaultRealms() {
-				arr.Push(box json.JsonValue.Obj([protocol.JInt("realmId", r.realmId), protocol.JStr("name", r.name), protocol.JStr("status", r.status)]))
+				arr.Push(protocol.JObj([protocol.JInt("realmId", r.realmId), protocol.JStr("name", r.name), protocol.JStr("status", r.status)]))
 			}
-			.Ok(json.JsonValue.Obj([protocol.JInt("selectedRealmId", selectedRealm), protocol.JVal("realms", box json.JsonValue.Arr(arr))]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("selectedRealmId", selectedRealm), protocol.JVal("realms", json.JsonValue.Arr(arr))]).Stringify())
 		}
 	})
 
@@ -769,7 +767,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 		handle: (_ctx, actorId, _payload) => {
 			match try hub.LeaveParty(realmId, actorId) {
 				.Some(p) => .Ok(domain.EncodePartyJson(p))
-				.None => .Ok(json.JsonValue.Obj([protocol.JBool("disbanded", true)]).Stringify())
+				.None => .Ok(protocol.JObj([protocol.JBool("disbanded", true)]).Stringify())
 			}
 		}
 	})
@@ -791,7 +789,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 		handle: (_ctx, actorId, _payload) => {
 			match hub.GetPlayerParty(realmId, actorId) {
 				.Some(p) => .Ok(domain.EncodePartyJson(p))
-				.None => .Ok(json.JsonValue.Obj([protocol.JBool("inParty", false)]).Stringify())
+				.None => .Ok(protocol.JObj([protocol.JBool("inParty", false)]).Stringify())
 			}
 		}
 	})
@@ -828,8 +826,8 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 				}
 			}
 			match try mm.EnqueuePve(members, minPlayers) {
-				.Some(mf) => .Ok(json.JsonValue.Obj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
-				.None => .Ok(json.JsonValue.Obj([protocol.JBool("matched", false), protocol.JStr("mode", "pve")]).Stringify())
+				.Some(mf) => .Ok(protocol.JObj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
+				.None => .Ok(protocol.JObj([protocol.JBool("matched", false), protocol.JStr("mode", "pve")]).Stringify())
 			}
 		}
 	})
@@ -839,7 +837,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
 		handle: (_ctx, actorId, _payload) => {
 			let ok = mm.CancelPve(realmId, actorId)
-			.Ok(json.JsonValue.Obj([protocol.JBool("cancelled", ok)]).Stringify())
+			.Ok(protocol.JObj([protocol.JBool("cancelled", ok)]).Stringify())
 		}
 	})
 
@@ -854,8 +852,8 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 			let obj = try protocol.ParseObject(payload)
 			let mode = try protocol.ReqStr(obj, "mode")
 			match try mm.EnqueuePvp(mode, realmId, actorId) {
-				.Some(mf) => .Ok(json.JsonValue.Obj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
-				.None => .Ok(json.JsonValue.Obj([protocol.JBool("matched", false), protocol.JStr("mode", mode)]).Stringify())
+				.Some(mf) => .Ok(protocol.JObj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
+				.None => .Ok(protocol.JObj([protocol.JBool("matched", false), protocol.JStr("mode", mode)]).Stringify())
 			}
 		}
 	})
@@ -865,7 +863,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 		participants: (actorId, _payload) => .Ok([try domain.CharacterKey(realmId, actorId)])
 		handle: (_ctx, actorId, _payload) => {
 			let ok = mm.CancelPvp(realmId, actorId)
-			.Ok(json.JsonValue.Obj([protocol.JBool("cancelled", ok)]).Stringify())
+			.Ok(protocol.JObj([protocol.JBool("cancelled", ok)]).Stringify())
 		}
 	})
 
@@ -874,7 +872,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 		participants: (_actorId, _payload) => .Ok([])
 		handle: (_ctx, actorId, _payload) => {
 			let st = mm.GetStatus(realmId, actorId)
-			.Ok(json.JsonValue.Obj([protocol.JBool("queued", st.queued), protocol.JStr("mode", st.mode), protocol.JInt("queueSize", st.queueSize)]).Stringify())
+			.Ok(protocol.JObj([protocol.JBool("queued", st.queued), protocol.JStr("mode", st.mode), protocol.JInt("queueSize", st.queueSize)]).Stringify())
 		}
 	})
 
@@ -896,7 +894,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 				.None => "Player-" + actorId.ToString()
 			}
 			let delivered = hub.SendPrivate(realmId, actorId, name, targetId, message)
-			.Ok(json.JsonValue.Obj([protocol.JBool("delivered", delivered), protocol.JInt("targetPlayerId", targetId)]).Stringify())
+			.Ok(protocol.JObj([protocol.JBool("delivered", delivered), protocol.JInt("targetPlayerId", targetId)]).Stringify())
 		}
 	})
 
@@ -915,7 +913,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 				name = m.charName
 			}
 			let count = hub.SendZone(realmId, zoneId, actorId, name, message)
-			.Ok(json.JsonValue.Obj([protocol.JInt("delivered", count), protocol.JInt("zoneId", zoneId)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("delivered", count), protocol.JInt("zoneId", zoneId)]).Stringify())
 		}
 	})
 
@@ -932,7 +930,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 				.None => "Player-" + actorId.ToString()
 			}
 			let count = hub.SendWorld(realmId, actorId, name, message)
-			.Ok(json.JsonValue.Obj([protocol.JInt("delivered", count), protocol.JInt("realmId", realmId)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("delivered", count), protocol.JInt("realmId", realmId)]).Stringify())
 		}
 	})
 
@@ -977,7 +975,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 		handle: (actorId, _payload) => {
 			match try hub.LeaveParty(realmId, actorId) {
 				.Some(p) => .Ok(domain.EncodePartyJson(p))
-				.None => .Ok(json.JsonValue.Obj([protocol.JBool("disbanded", true)]).Stringify())
+				.None => .Ok(protocol.JObj([protocol.JBool("disbanded", true)]).Stringify())
 			}
 		}
 	})
@@ -1015,8 +1013,8 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 				}
 			}
 			match try mm.EnqueuePve(members, minPlayers) {
-				.Some(mf) => .Ok(json.JsonValue.Obj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
-				.None => .Ok(json.JsonValue.Obj([protocol.JBool("matched", false), protocol.JStr("mode", "pve")]).Stringify())
+				.Some(mf) => .Ok(protocol.JObj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
+				.None => .Ok(protocol.JObj([protocol.JBool("matched", false), protocol.JStr("mode", "pve")]).Stringify())
 			}
 		}
 	})
@@ -1025,7 +1023,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 		name: protocol.CMD_MATCH_PVE_CANCEL
 		handle: (actorId, _payload) => {
 			let ok = mm.CancelPve(realmId, actorId)
-			.Ok(json.JsonValue.Obj([protocol.JBool("cancelled", ok)]).Stringify())
+			.Ok(protocol.JObj([protocol.JBool("cancelled", ok)]).Stringify())
 		}
 	})
 
@@ -1035,8 +1033,8 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 			let obj = try protocol.ParseObject(payload)
 			let mode = try protocol.ReqStr(obj, "mode")
 			match try mm.EnqueuePvp(mode, realmId, actorId) {
-				.Some(mf) => .Ok(json.JsonValue.Obj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
-				.None => .Ok(json.JsonValue.Obj([protocol.JBool("matched", false), protocol.JStr("mode", mode)]).Stringify())
+				.Some(mf) => .Ok(protocol.JObj([protocol.JBool("matched", true), protocol.JInt("matchId", mf.matchId), protocol.JStr("mode", mf.mode), protocol.JInt("playerCount", mf.players.Len())]).Stringify())
+				.None => .Ok(protocol.JObj([protocol.JBool("matched", false), protocol.JStr("mode", mode)]).Stringify())
 			}
 		}
 	})
@@ -1045,7 +1043,7 @@ pub fun BuildRealmRegistry(realmId: I64, hub: ChatHub, mm: Matchmaker, playable:
 		name: protocol.CMD_MATCH_PVP_CANCEL
 		handle: (actorId, _payload) => {
 			let ok = mm.CancelPvp(realmId, actorId)
-			.Ok(json.JsonValue.Obj([protocol.JBool("cancelled", ok)]).Stringify())
+			.Ok(protocol.JObj([protocol.JBool("cancelled", ok)]).Stringify())
 		}
 	})
 

@@ -124,7 +124,10 @@ def Ritual {
 	}
 
 	pub fun Read(obj: json.JsonValue) -> Ritual {
-		let a = Numbers(*obj.Get("ritual"))
+		let a = match obj.Get("ritual") {
+			.Some(v) => Numbers(v)
+			.None => return Ritual.Idle()
+		}
 		if a.Len() != 5 || a[0] <= 0 { return Ritual.Idle() }
 		for i in [1, 2, 3] {
 			if a[i] < 0 || a[i] > KINDLE_MS { return Ritual.Idle() }

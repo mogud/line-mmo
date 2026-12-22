@@ -237,14 +237,14 @@ fun PartyMemberIds(p: domain.PartyInfo) -> List[I64] {
 fun EncodePartyPush(action: String, party: ?domain.PartyInfo, partyId: I64) -> String {
 	match party {
 		.Some(p) => {
-			let membersArr: List[^json.JsonValue] = []
+			let membersArr: List[json.JsonValue] = []
 			for m in p.members {
-				membersArr.Push(box json.JsonValue.Obj([protocol.JInt("realmId", m.realmId), protocol.JInt("playerId", m.playerId), protocol.JStr("name", m.name)]))
+				membersArr.Push(protocol.JObj([protocol.JInt("realmId", m.realmId), protocol.JInt("playerId", m.playerId), protocol.JStr("name", m.name)]))
 			}
-			json.JsonValue.Obj([protocol.JStr("action", action), protocol.JInt("partyId", p.partyId), protocol.JInt("realmId", p.realmId), protocol.JInt("leaderId", p.leaderId), protocol.JVal("members", box json.JsonValue.Arr(membersArr))]).Stringify()
+			protocol.JObj([protocol.JStr("action", action), protocol.JInt("partyId", p.partyId), protocol.JInt("realmId", p.realmId), protocol.JInt("leaderId", p.leaderId), protocol.JVal("members", json.JsonValue.Arr(membersArr))]).Stringify()
 		}
 		.None => {
-			json.JsonValue.Obj([protocol.JStr("action", action), protocol.JInt("partyId", partyId)]).Stringify()
+			protocol.JObj([protocol.JStr("action", action), protocol.JInt("partyId", partyId)]).Stringify()
 		}
 	}
 }

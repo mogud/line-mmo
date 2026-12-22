@@ -75,7 +75,7 @@ pub fun Numbers(value: json.JsonValue) -> List[I64] {
 	let nums: List[I64] = []
 	if let .Arr(values) = value {
 		for v in values {
-			match *v {
+			match v {
 				.Int(n) => nums.Push(n)
 				_ => return []
 			}
@@ -86,9 +86,9 @@ pub fun Numbers(value: json.JsonValue) -> List[I64] {
 
 pub fun Actors(obj: json.JsonValue) -> List[Actor] {
 	let views: List[Actor] = []
-	if let .Arr(rows) = *obj.Get("actors") {
+	if let .Some(rows) = obj.GetArr("actors") {
 		for v in rows {
-			if let .Some(actor) = Actor.Decode(*v) {
+			if let .Some(actor) = Actor.Decode(v) {
 				views.Push(actor)
 			}
 		}

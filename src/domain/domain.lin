@@ -403,8 +403,8 @@ fun CloneIntList(src: List[I64]) -> List[I64] {
 	out
 }
 
-fun EncodeBagItem(it: BagItem) -> ^json.JsonValue {
-	box json.JsonValue.Obj([protocol.JInt("itemId", it.itemId), protocol.JStr("name", it.name), protocol.JInt("count", it.count), protocol.JInt("powerBonus", it.powerBonus)])
+fun EncodeBagItem(it: BagItem) -> json.JsonValue {
+	protocol.JObj([protocol.JInt("itemId", it.itemId), protocol.JStr("name", it.name), protocol.JInt("count", it.count), protocol.JInt("powerBonus", it.powerBonus)])
 }
 
 fun DecodeBagItem(v: json.JsonValue) -> BagItem ! core.Error {
@@ -416,8 +416,8 @@ fun DecodeBagItem(v: json.JsonValue) -> BagItem ! core.Error {
 	})
 }
 
-fun EncodeQuestEntry(q: QuestEntry) -> ^json.JsonValue {
-	box json.JsonValue.Obj([protocol.JInt("questId", q.questId), protocol.JStr("title", q.title), protocol.JInt("targetCount", q.targetCount), protocol.JInt("progress", q.progress), protocol.JBool("completed", q.completed), protocol.JBool("rewarded", q.rewarded), protocol.JInt("rewardExp", q.rewardExp), protocol.JInt("rewardGold", q.rewardGold), protocol.JInt("rewardItemId", q.rewardItemId), protocol.JStr("rewardItemName", q.rewardItemName), protocol.JInt("rewardItemCount", q.rewardItemCount), protocol.JInt("rewardItemPower", q.rewardItemPower)])
+fun EncodeQuestEntry(q: QuestEntry) -> json.JsonValue {
+	protocol.JObj([protocol.JInt("questId", q.questId), protocol.JStr("title", q.title), protocol.JInt("targetCount", q.targetCount), protocol.JInt("progress", q.progress), protocol.JBool("completed", q.completed), protocol.JBool("rewarded", q.rewarded), protocol.JInt("rewardExp", q.rewardExp), protocol.JInt("rewardGold", q.rewardGold), protocol.JInt("rewardItemId", q.rewardItemId), protocol.JStr("rewardItemName", q.rewardItemName), protocol.JInt("rewardItemCount", q.rewardItemCount), protocol.JInt("rewardItemPower", q.rewardItemPower)])
 }
 
 fun DecodeQuestEntry(v: json.JsonValue) -> QuestEntry ! core.Error {
@@ -437,8 +437,8 @@ fun DecodeQuestEntry(v: json.JsonValue) -> QuestEntry ! core.Error {
 	})
 }
 
-fun EncodeMailItem(m: MailItem) -> ^json.JsonValue {
-	box json.JsonValue.Obj([protocol.JInt("mailId", m.mailId), protocol.JStr("scope", m.scope), protocol.JStr("title", m.title), protocol.JStr("content", m.content), protocol.JInt("gold", m.gold), protocol.JInt("itemId", m.itemId), protocol.JStr("itemName", m.itemName), protocol.JInt("itemCount", m.itemCount), protocol.JInt("itemPowerBonus", m.itemPowerBonus), protocol.JBool("claimed", m.claimed)])
+fun EncodeMailItem(m: MailItem) -> json.JsonValue {
+	protocol.JObj([protocol.JInt("mailId", m.mailId), protocol.JStr("scope", m.scope), protocol.JStr("title", m.title), protocol.JStr("content", m.content), protocol.JInt("gold", m.gold), protocol.JInt("itemId", m.itemId), protocol.JStr("itemName", m.itemName), protocol.JInt("itemCount", m.itemCount), protocol.JInt("itemPowerBonus", m.itemPowerBonus), protocol.JBool("claimed", m.claimed)])
 }
 
 fun DecodeMailItem(v: json.JsonValue) -> MailItem ! core.Error {
@@ -456,8 +456,8 @@ fun DecodeMailItem(v: json.JsonValue) -> MailItem ! core.Error {
 	})
 }
 
-pub fun EncodeLeaderboardEntry(e: LeaderboardEntry) -> ^json.JsonValue {
-	box json.JsonValue.Obj([protocol.JInt("realmId", e.realmId), protocol.JInt("playerId", e.playerId), protocol.JStr("name", e.name), protocol.JStr("job", e.job), protocol.JInt("level", e.level), protocol.JInt("power", e.power)])
+pub fun EncodeLeaderboardEntry(e: LeaderboardEntry) -> json.JsonValue {
+	protocol.JObj([protocol.JInt("realmId", e.realmId), protocol.JInt("playerId", e.playerId), protocol.JStr("name", e.name), protocol.JStr("job", e.job), protocol.JInt("level", e.level), protocol.JInt("power", e.power)])
 }
 
 fun DecodeLeaderboardEntry(v: json.JsonValue) -> LeaderboardEntry ! core.Error {
@@ -476,7 +476,7 @@ fun DecodeLeaderboardEntry(v: json.JsonValue) -> LeaderboardEntry ! core.Error {
 pub fun AccountCodec() -> core.EntityCodec[Account] {
 	core.EntityCodec[Account]{
 		kind: KIND_ACCOUNT
-		encode: (a) => { .Ok(json.JsonValue.Obj([protocol.JInt("playerId", a.playerId), protocol.JInt("selectedRealmId", a.selectedRealmId), protocol.JVal("realms", protocol.IntListJson(a.realms))]).Stringify()) }
+		encode: (a) => { .Ok(protocol.JObj([protocol.JInt("playerId", a.playerId), protocol.JInt("selectedRealmId", a.selectedRealmId), protocol.JVal("realms", protocol.IntListJson(a.realms))]).Stringify()) }
 		decode: (raw) => {
 			let obj = try protocol.ParseObject(raw)
 			.Ok(Account{
@@ -494,17 +494,17 @@ pub fun AccountCodec() -> core.EntityCodec[Account] {
 }
 
 pub fun EncodePartyJson(p: PartyInfo) -> String {
-	let membersArr: List[^json.JsonValue] = []
+	let membersArr: List[json.JsonValue] = []
 	for m in p.members {
-		membersArr.Push(box json.JsonValue.Obj([protocol.JInt("realmId", m.realmId), protocol.JInt("playerId", m.playerId), protocol.JStr("name", m.name)]))
+		membersArr.Push(protocol.JObj([protocol.JInt("realmId", m.realmId), protocol.JInt("playerId", m.playerId), protocol.JStr("name", m.name)]))
 	}
-	json.JsonValue.Obj([protocol.JInt("partyId", p.partyId), protocol.JInt("realmId", p.realmId), protocol.JInt("leaderId", p.leaderId), protocol.JVal("members", box json.JsonValue.Arr(membersArr)), protocol.JVal("invitedIds", protocol.IntListJson(p.invitedIds))]).Stringify()
+	protocol.JObj([protocol.JInt("partyId", p.partyId), protocol.JInt("realmId", p.realmId), protocol.JInt("leaderId", p.leaderId), protocol.JVal("members", json.JsonValue.Arr(membersArr)), protocol.JVal("invitedIds", protocol.IntListJson(p.invitedIds))]).Stringify()
 }
 
 pub fun CharacterCodec() -> core.EntityCodec[Character] {
 	core.EntityCodec[Character]{
 		kind: KIND_CHARACTER
-		encode: (c) => { .Ok(json.JsonValue.Obj([protocol.JInt("playerId", c.playerId), protocol.JInt("realmId", c.realmId), protocol.JStr("name", c.name), protocol.JStr("job", c.job), protocol.JInt("level", c.level), protocol.JInt("exp", c.exp), protocol.JInt("gold", c.gold), protocol.JInt("power", c.power), protocol.JInt("zoneId", c.zoneId), protocol.JInt("arenaRating", c.arenaRating)]).Stringify()) }
+		encode: (c) => { .Ok(protocol.JObj([protocol.JInt("playerId", c.playerId), protocol.JInt("realmId", c.realmId), protocol.JStr("name", c.name), protocol.JStr("job", c.job), protocol.JInt("level", c.level), protocol.JInt("exp", c.exp), protocol.JInt("gold", c.gold), protocol.JInt("power", c.power), protocol.JInt("zoneId", c.zoneId), protocol.JInt("arenaRating", c.arenaRating)]).Stringify()) }
 		decode: (raw) => {
 			let obj = try protocol.ParseObject(raw)
 			.Ok(Character{
@@ -528,22 +528,22 @@ pub fun BagCodec() -> core.EntityCodec[Bag] {
 	core.EntityCodec[Bag]{
 		kind: KIND_BAG
 		encode: (b) => {
-			let arr: List[^json.JsonValue] = []
+			let arr: List[json.JsonValue] = []
 			for it in b.items {
 				arr.Push(EncodeBagItem(it))
 			}
-			.Ok(json.JsonValue.Obj([protocol.JVal("items", box json.JsonValue.Arr(arr))]).Stringify())
+			.Ok(protocol.JObj([protocol.JVal("items", json.JsonValue.Arr(arr))]).Stringify())
 		}
 		decode: (raw) => {
 			let obj = try protocol.ParseObject(raw)
 			let items: List[BagItem] = []
-			match *obj.Get("items") {
-				.Arr(vals) => {
+			match obj.GetArr("items") {
+				.Some(vals) => {
 					for v in vals {
-						items.Push(try DecodeBagItem(*v))
+						items.Push(try DecodeBagItem(v))
 					}
 				}
-				_ => return .Err(core.Error.Invalid("json-field", "missing items array"))
+				.None => return .Err(core.Error.Invalid("json-field", "missing items array"))
 			}
 			.Ok(Bag{ items: items })
 		}
@@ -561,22 +561,22 @@ pub fun QuestStateCodec() -> core.EntityCodec[QuestState] {
 	core.EntityCodec[QuestState]{
 		kind: KIND_QUESTS
 		encode: (qs) => {
-			let arr: List[^json.JsonValue] = []
+			let arr: List[json.JsonValue] = []
 			for q in qs.quests {
 				arr.Push(EncodeQuestEntry(q))
 			}
-			.Ok(json.JsonValue.Obj([protocol.JVal("quests", box json.JsonValue.Arr(arr))]).Stringify())
+			.Ok(protocol.JObj([protocol.JVal("quests", json.JsonValue.Arr(arr))]).Stringify())
 		}
 		decode: (raw) => {
 			let obj = try protocol.ParseObject(raw)
 			let quests: List[QuestEntry] = []
-			match *obj.Get("quests") {
-				.Arr(vals) => {
+			match obj.GetArr("quests") {
+				.Some(vals) => {
 					for v in vals {
-						quests.Push(try DecodeQuestEntry(*v))
+						quests.Push(try DecodeQuestEntry(v))
 					}
 				}
-				_ => return .Err(core.Error.Invalid("json-field", "missing quests array"))
+				.None => return .Err(core.Error.Invalid("json-field", "missing quests array"))
 			}
 			.Ok(QuestState{ quests: quests })
 		}
@@ -594,22 +594,22 @@ pub fun PlayerMailBoxCodec() -> core.EntityCodec[PlayerMailBox] {
 	core.EntityCodec[PlayerMailBox]{
 		kind: KIND_MAILBOX
 		encode: (mb) => {
-			let arr: List[^json.JsonValue] = []
+			let arr: List[json.JsonValue] = []
 			for m in mb.mails {
 				arr.Push(EncodeMailItem(m))
 			}
-			.Ok(json.JsonValue.Obj([protocol.JInt("lastRealmMailId", mb.lastRealmMailId), protocol.JInt("lastGlobalMailId", mb.lastGlobalMailId), protocol.JInt("nextLocalMailId", mb.nextLocalMailId), protocol.JVal("mails", box json.JsonValue.Arr(arr))]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("lastRealmMailId", mb.lastRealmMailId), protocol.JInt("lastGlobalMailId", mb.lastGlobalMailId), protocol.JInt("nextLocalMailId", mb.nextLocalMailId), protocol.JVal("mails", json.JsonValue.Arr(arr))]).Stringify())
 		}
 		decode: (raw) => {
 			let obj = try protocol.ParseObject(raw)
 			let mails: List[MailItem] = []
-			match *obj.Get("mails") {
-				.Arr(vals) => {
+			match obj.GetArr("mails") {
+				.Some(vals) => {
 					for v in vals {
-						mails.Push(try DecodeMailItem(*v))
+						mails.Push(try DecodeMailItem(v))
 					}
 				}
-				_ => return .Err(core.Error.Invalid("json-field", "missing mails array"))
+				.None => return .Err(core.Error.Invalid("json-field", "missing mails array"))
 			}
 			.Ok(PlayerMailBox{
 				lastRealmMailId: try protocol.ReqInt(obj, "lastRealmMailId")
@@ -637,22 +637,22 @@ pub fun MailFeedCodec(kind: String) -> core.EntityCodec[MailFeed] {
 	core.EntityCodec[MailFeed]{
 		kind: kind
 		encode: (mf) => {
-			let arr: List[^json.JsonValue] = []
+			let arr: List[json.JsonValue] = []
 			for m in mf.mails {
 				arr.Push(EncodeMailItem(m))
 			}
-			.Ok(json.JsonValue.Obj([protocol.JInt("nextMailId", mf.nextMailId), protocol.JVal("mails", box json.JsonValue.Arr(arr))]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("nextMailId", mf.nextMailId), protocol.JVal("mails", json.JsonValue.Arr(arr))]).Stringify())
 		}
 		decode: (raw) => {
 			let obj = try protocol.ParseObject(raw)
 			let mails: List[MailItem] = []
-			match *obj.Get("mails") {
-				.Arr(vals) => {
+			match obj.GetArr("mails") {
+				.Some(vals) => {
 					for v in vals {
-						mails.Push(try DecodeMailItem(*v))
+						mails.Push(try DecodeMailItem(v))
 					}
 				}
-				_ => return .Err(core.Error.Invalid("json-field", "missing mails array"))
+				.None => return .Err(core.Error.Invalid("json-field", "missing mails array"))
 			}
 			.Ok(MailFeed{ nextMailId: try protocol.ReqInt(obj, "nextMailId"); mails: mails })
 		}
@@ -670,22 +670,22 @@ pub fun LeaderboardCodec(kind: String) -> core.EntityCodec[Leaderboard] {
 	core.EntityCodec[Leaderboard]{
 		kind: kind
 		encode: (lb) => {
-			let arr: List[^json.JsonValue] = []
+			let arr: List[json.JsonValue] = []
 			for e in lb.entries {
 				arr.Push(EncodeLeaderboardEntry(e))
 			}
-			.Ok(json.JsonValue.Obj([protocol.JInt("realmId", lb.realmId), protocol.JVal("entries", box json.JsonValue.Arr(arr))]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("realmId", lb.realmId), protocol.JVal("entries", json.JsonValue.Arr(arr))]).Stringify())
 		}
 		decode: (raw) => {
 			let obj = try protocol.ParseObject(raw)
 			let entries: List[LeaderboardEntry] = []
-			match *obj.Get("entries") {
-				.Arr(vals) => {
+			match obj.GetArr("entries") {
+				.Some(vals) => {
 					for v in vals {
-						entries.Push(try DecodeLeaderboardEntry(*v))
+						entries.Push(try DecodeLeaderboardEntry(v))
 					}
 				}
-				_ => return .Err(core.Error.Invalid("json-field", "missing entries array"))
+				.None => return .Err(core.Error.Invalid("json-field", "missing entries array"))
 			}
 			.Ok(Leaderboard{ realmId: try protocol.ReqInt(obj, "realmId"); entries: entries })
 		}

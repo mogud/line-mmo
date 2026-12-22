@@ -24,7 +24,7 @@ fun ProgressKeys(pid: I64) -> List[core.EntityKey] ! core.Error {
 
 def Progress {
 	fun Encode(self) -> String {
-		"{\"format\":" + SAVE_VERSION.ToString() + ",\"revision\":" + self.revision.ToString() + ",\"journal\":" + self.journal.ToString() + ",\"entities\":[" + String.Join(self.rows, ",") + "]}"
+		"{\"format\":" + SAVE_VERSION.ToString() + ",\"revision\":" + self.revision.ToString() + ",\"journal\":" + self.journal.ToString() + ",\"entities\":[" + String.Join(self.rows.AsSlice(), ",") + "]}"
 	}
 
 	fun Same(self, other: Progress) -> Bool {
@@ -48,9 +48,9 @@ def Progress {
 			return .Err(core.Error.Invalid("save-header", "bad generation or journal"))
 		}
 		let rows: List[String] = []
-		if let .Arr(entries) = *root.Get("entities") {
+		if let .Some(entries) = root.GetArr("entities") {
 			for entry in entries {
-				rows.Push((*entry).Stringify())
+				rows.Push(entry.Stringify())
 			}
 		}
 		if rows.Len() != 5 {
@@ -145,7 +145,13 @@ def LocalArchive {
 			recovered: [:]
 			errors: [:]
 		}
-		let usable = fs.EnsureDir(dir).Ok() != .None && fs.IsDirectory(dir)
+		let usable = match fs.EnsureDir(dir) {
+			.Ok(_) => match fs.Stat(dir) {
+				.Ok(info) => info.isDir
+				.Err(_) => false
+			}
+			.Err(_) => false
+		}
 		for slot in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
 			let pid = 10000 + slot
 			if !usable {

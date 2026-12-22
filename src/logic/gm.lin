@@ -51,7 +51,7 @@ fun WithGmCommands(base: core.LogicRegistry, realmId: I64, hub: ChatHub) -> core
 			try ctx.Save(bagCodec, rk, bag1)
 			try ctx.Save(charCodec, rk, ch)
 			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
-			.Ok(json.JsonValue.Obj([protocol.JInt("targetPlayerId", targetId), protocol.JInt("itemId", itemId), protocol.JInt("power", ch.power)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("targetPlayerId", targetId), protocol.JInt("itemId", itemId), protocol.JInt("power", ch.power)]).Stringify())
 		}
 	})
 
@@ -95,7 +95,7 @@ fun WithGmCommands(base: core.LogicRegistry, realmId: I64, hub: ChatHub) -> core
 				claimed: false
 			})
 			try ctx.Save(mailboxCodec, rk, mb)
-			.Ok(json.JsonValue.Obj([protocol.JInt("mailId", mailId), protocol.JStr("scope", "personal")]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("mailId", mailId), protocol.JStr("scope", "personal")]).Stringify())
 		}
 	})
 
@@ -136,7 +136,7 @@ fun WithGmCommands(base: core.LogicRegistry, realmId: I64, hub: ChatHub) -> core
 			feed.mails.Push(item)
 			try ctx.Save(realmMailCodec, realmId, feed)
 			hub.RecordRealmMail(realmId, item)
-			.Ok(json.JsonValue.Obj([protocol.JInt("mailId", mailId), protocol.JStr("scope", "realm"), protocol.JInt("realmId", realmId)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("mailId", mailId), protocol.JStr("scope", "realm"), protocol.JInt("realmId", realmId)]).Stringify())
 		}
 	})
 
@@ -177,7 +177,7 @@ fun WithGmCommands(base: core.LogicRegistry, realmId: I64, hub: ChatHub) -> core
 			feed.mails.Push(item)
 			try ctx.Save(globalMailCodec, domain.GLOBAL_ID, feed)
 			hub.RecordGlobalMail(item)
-			.Ok(json.JsonValue.Obj([protocol.JInt("mailId", mailId), protocol.JStr("scope", "global")]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("mailId", mailId), protocol.JStr("scope", "global")]).Stringify())
 		}
 	})
 

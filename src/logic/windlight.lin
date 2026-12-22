@@ -83,7 +83,7 @@ fun WithWindlights(base: core.LogicRegistry, realmId: I64, hub: ChatHub) -> core
 			try ctx.Save(bagCodec, rk, bag)
 			try ctx.Save(charCodec, rk, ch)
 			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
-			.Ok(json.JsonValue.Obj([protocol.JInt("zone", zone), protocol.JInt("power", ch.power), protocol.JInt("gold", ch.gold)]).Stringify())
+			.Ok(protocol.JObj([protocol.JInt("zone", zone), protocol.JInt("power", ch.power), protocol.JInt("gold", ch.gold)]).Stringify())
 		}
 	})
 	.Ok(reg)

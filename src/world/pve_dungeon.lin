@@ -101,7 +101,7 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 		for id in playerIds {
 			rows.Push("\"" + id.ToString() + "\":[" + (damage.Get(id) ?? 0).ToString() + "," + (dodges.Get(id) ?? 0).ToString() + "]")
 		}
-		",\"elapsed\":" + (*nowMs).ToString() + ",\"scores\":{" + String.Join(rows, ",") + "}"
+		",\"elapsed\":" + (*nowMs).ToString() + ",\"scores\":{" + String.Join(rows.AsSlice(), ",") + "}"
 	}
 
 	let pickTopThreat: () -> I64 = () => {
@@ -149,7 +149,7 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 		rows.Push(boss.Encode())
 		let deadline = if *aoePending { *aoeExplodeAtMs } else { 0 }
 		let extra = ",\"phase\":" + (*bossPhase).ToString() + ",\"cx\":" + (*aoeCx).ToString() + ",\"cy\":" + (*aoeCy).ToString() + ",\"radius\":" + BOSS_AOE_RADIUS.ToString() + ",\"explodeAtMs\":" + deadline.ToString() + ",\"windup\":" + windup.ToString() + ",\"limit\":" + cfg.maxDurationMs.ToString()
-		(*p.drive).Snapshot(*nowMs, p.effects, String.Join(rows, ","), extra)
+		(*p.drive).Snapshot(*nowMs, p.effects, String.Join(rows.AsSlice(), ","), extra)
 	}
 
 	let hooks = core.RoomHooks{

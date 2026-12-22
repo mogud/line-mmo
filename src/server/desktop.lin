@@ -88,7 +88,7 @@ def DesktopServer {
 			return
 		}
 		// Never reuse a command receipt across reconnects.
-		let body = json.JsonValue.Obj([protocol.JStr("gatewayAddr", self.cluster.GatewayAddr(1)), protocol.JStr("token", token), protocol.JStr("storage", storage), protocol.JInt("base", serial * 1000000)]).Stringify()
+		let body = protocol.JObj([protocol.JStr("gatewayAddr", self.cluster.GatewayAddr(1)), protocol.JStr("token", token), protocol.JStr("storage", storage), protocol.JInt("base", serial * 1000000)]).Stringify()
 		_ = conn.WriteFrame(core.Frame{ kind: "guest"; id: pid; body: body })
 	}
 

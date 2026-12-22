@@ -327,7 +327,7 @@ def PlayField {
 				rows.Push(a.Encode())
 			}
 		}
-		String.Join(rows, ",")
+		String.Join(rows.AsSlice(), ",")
 	}
 }
 

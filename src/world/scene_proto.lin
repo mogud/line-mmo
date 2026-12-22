@@ -84,7 +84,10 @@ fun ParseJsonObj(raw: String) -> json.JsonValue ! core.Error {
 	if raw.Len() == 0 {
 		return .Err(core.Error.Invalid("json-empty", "expected JSON object"))
 	}
-	let v = *json.JsonValue.Parse(raw)
+	let v = match json.JsonValue.Parse(raw) {
+		.Ok(parsed) => parsed
+		.Err(e) => return .Err(core.Error.Invalid("json-parse", e.ToString()))
+	}
 	match v {
 		.Obj(_) => .Ok(v)
 		_ => .Err(core.Error.Invalid("json-object", "expected JSON object"))
@@ -92,17 +95,11 @@ fun ParseJsonObj(raw: String) -> json.JsonValue ! core.Error {
 }
 
 fun JsonGetStr(obj: json.JsonValue, key: String) -> String {
-	match *obj.Get(key) {
-		.Str(s) => s
-		_ => ""
-	}
+	obj.GetStr(key) ?? ""
 }
 
 fun JsonGetI64(obj: json.JsonValue, key: String, fallback: I64) -> I64 {
-	match *obj.Get(key) {
-		.Int(n) => n
-		_ => fallback
-	}
+	obj.GetInt(key) ?? fallback
 }
 
 pub fun EncodeMoveInput(x: I64, y: I64) -> String {

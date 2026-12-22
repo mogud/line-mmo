@@ -81,7 +81,7 @@ def ClusterConfig {
 	}
 
 	pub fun FromEnv() -> ClusterConfig ! core.Error {
-		let backendRaw = runtime.EnvString("MMO_BACKEND", "memory").ToLower()
+		let backendRaw = runtime.EnvString("MMO_BACKEND", "memory").ToAsciiLower()
 		let mode: BackendMode = if backendRaw == "mongo_redis" || backendRaw == "mongo+redis" {
 			.MongoRedis
 		} else if backendRaw == "memory" {
