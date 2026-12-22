@@ -16,6 +16,7 @@ fun Main() {
 	var tour = false
 	var bench = false
 	var record = false
+	var muted = false
 	var width = 1280
 	var height = 720
 	for arg in os.Args() {
@@ -27,6 +28,9 @@ fun Main() {
 		}
 		if arg == "--smoke" {
 			smoke = true
+		}
+		if arg == "--mute" {
+			muted = true
 		}
 		if arg == "--tour" {
 			tour = true
@@ -75,7 +79,7 @@ fun Main() {
 	defer {
 		sound.Close()
 	}
-	if smoke || tour {
+	if smoke || tour || muted {
 		unsafe engine.MasterVolume(0.0)
 	}
 	var g = game.Session.New(port, slot)
@@ -84,6 +88,7 @@ fun Main() {
 	}
 	let cam = box view.Camera{}
 	let hud = box ui.Hud.New()
+	(*hud).muted = muted
 	var route = Tour{ record: record }
 	var video = engine.Recorder.New(record)
 	defer {

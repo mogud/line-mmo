@@ -29,7 +29,7 @@ UI 打开时服务器仍在推进。四盏风灯是本次客户端会话的探�
 .\dist\Player2.cmd
 ```
 
-开发时可分别在终端启动 `.\dist\StonewardServer.exe --port=17410` 和 `.\dist\Stoneward.exe --port=17410 --slot=1`。客户端支持 `--width=1280 --height=720`。源码改动后先退出对应程序，单独重编客户端可用 `.\build-game.ps1 -ClientOnly`。
+开发时可分别在终端启动 `.\dist\StonewardServer.exe --port=17410` 和 `.\dist\Stoneward.exe --port=17410 --slot=1`。客户端支持 `--width=1280 --height=720`。双开时可用 `.\dist\Stoneward.exe --slot=2 --mute` 让第二个窗口静音，按 V 可恢复。源码改动后先退出对应程序，单独重编客户端可用 `.\build-game.ps1 -ClientOnly`。
 
 ### 无窗口测试
 
@@ -59,6 +59,16 @@ lin test -v -f TestSession ./client/src/game --race --no-cache
 
 Windows 版 Raylib 将原生 GLFW 编进了 `raylib.dll`。游戏不依赖独立的 `lin-community/glfw` 包。修饰键释放时的窗口归属检查和[非图形回归测试](../../raylib/scripts/tests/win32_poll.c) 由 `lin-community/raylib` 维护。客户端优先使用与引擎原生导入相同的 `raylib.dll`，避免全局 `LIN_RAYLIB_LIB` 指向另一份运行库。保留压缩包内的 DLL，系统中单独安装的 Raylib 可能没有此修复。
 
-在官方 5.5 MSVC x64 DLL 的一次本机转储中，异常代码为 `0xc0000005`，模块偏移 `0xAF941`。事件轮询获取的对象与该进程 GLFW 窗口链表的头对象不同，访问出错处对应左 Shift 状态。每个客户端只开一扇游戏窗口。该偏移只适用于当时使用的官方 DLL。修正版的查找逻辑及 DLL 加载已做非图形验证，桌面焦点切换还需复验。
+在官方 5.5 MSVC x64 DLL 的一次本机转储中，异常代码为 `0xc0000005`，模块偏移 `0xAF941`。事件轮询获取的对象与该进程 GLFW 窗口链表的头对象不同，访问出错处对应左 Shift 状态。每个客户端只开一扇游戏窗口。该偏移只适用于当时使用的官方 DLL。
 
-复验时保持两位玩家在线，交替切换焦点，尝试移动时切走、打开面板后切回、邀请和接受，再共同进入副本。确认后台角色停步，两个进程都保持运行，最后分别回到世界。单次通关或动态库符号检查无法代替此项。
+在具备图形设备的 Windows 会话中，从仓库根目录运行[双开测试](tools/test-focus.ps1)。脚本解压两份最新试玩包，使用临时回环端口启动独立内存服。[测试程序](tools/focus_win32.c) 在独立桌面中让两个客户端共享输入队列，交替切换焦点。每次都读取双方的活动窗口和键盘焦点，确认后台客户端确实看到了另一个进程的窗口，并检查双方响应。测试不会切换用户当前的桌面。
+
+```powershell
+.\build-game.ps1 -Zip
+.\client\tools\test-focus.ps1
+.\client\tools\test-focus.ps1 -StressSeconds 132
+```
+
+默认模式切换 40 次，然后检查两位玩家各自完成四次跨区交接、通关和奖励入账。指定 `-StressSeconds` 时，两个普通客户端静音运行到指定时长，持续切换焦点，最后检查它们能否正常退出。日志和巡游截图保存在 `.lin/focus-check`。两种模式共用目录，请依次执行。
+
+双人协作可另行验证。移动时切走，确认后台角色停步，再试打开面板后切回。用 P 邀请、Y 接受，由队长在石门按 F。双方按 F3 确认进入同一副本，通关后对照两份结算的伤害总和与首领最大生命值，最后分别按 Enter 返回大世界。
