@@ -198,17 +198,18 @@ fun TestSessionLootPartyAndQuest(t: ^testing.Test) {
 	t.Equal(g.quest, 1)
 	t.Equal(g.exp, 42)
 	t.Equal(g.gold, goldBefore + 16)
-	t.Assert(WaitFor(g, () => !g.people.Has(target), 1100), "defeated monster still visible")
+	t.Assert(PairUntil(g, b, () => !g.people.Has(target) && !b.people.Has(target), 1100), "defeated monster still visible")
 	if !Approach(g, play.START_X, play.START_Y, 2600) {
 		t.Fail("return to road")
 		return
 	}
-	t.Assert(PairUntil(g, b, () => {
-		if let .Some(mob) = g.people.Get(target) {
-			return mob.raw.hp == initialMob.maxHp && mob.raw.x == initialMob.x && mob.raw.y == initialMob.y && b.people.Has(target)
+	let atSpawn = (s: ^Session) => {
+		if let .Some(mob) = s.people.Get(target) {
+			return mob.raw.hp == initialMob.maxHp && mob.raw.x == initialMob.x && mob.raw.y == initialMob.y
 		}
-		return false
-	}, 15000), "monster must respawn at full health on both clients")
+		false
+	}
+	t.Assert(PairUntil(g, b, () => atSpawn(g) && atSpawn(b), 15000), "monster must respawn at full health on both clients")
 	t.Equal(g.kills, 1)
 	t.Equal(g.gold, goldBefore + 16)
 }

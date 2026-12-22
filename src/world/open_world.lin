@@ -143,6 +143,8 @@ struct LiveMonster {
 	aiState: I64
 	targetPlayerId: I64
 	nextAttackMs: I64
+	// Playable zones reserve one snapshot interval after respawn so
+	// clients see the full-health spawn before automatic pursuit.
 	nextScanMs: I64
 	respawnAtMs: I64
 	threat: Map[I64, I64]
@@ -911,6 +913,7 @@ def OpenWorldZone {
 								m.y = m.cfg.y
 								if playable {
 									m.pursuit = Pursuit.New(m.x, m.y)
+									m.nextScanMs = elapsedMs + play.SNAPSHOT_MS
 								}
 								m.hp = m.cfg.maxHp
 								m.targetPlayerId = 0

@@ -1,0 +1,79 @@
+@file:When(BuildTarget.IS_TEST)
+
+import line_mmo.protocol
+import mmo_shared as play
+import std.testing
+
+// Tick a real zone with a player inside the monster's detection radius.
+// The respawn is deliberately one tick after the previous network snapshot.
+@Test
+fun TestPlayRespawnBeforePursuit(t: ^testing.Test) {
+	let mob = PlaySpawns(1001)[7]
+	let frames: List[play.Actor] = []
+	let zone = OpenWorldZone.New(OpenWorldZoneConfig{
+		roomId: 1001
+		field: .Some(PlayField.New())
+		minX: 0
+		maxX: play.CENTER
+		minY: 0
+		maxY: play.CENTER
+		tickMs: 20
+		monsters: []
+		onMonsterKill: (_) => {}
+		onZoneEnter: .None
+		issueHandoffTicket: (_, _, _) => .Ok("")
+		handoffFn: (_, _, _, _) => false
+		pushFn: (_, kind, body) => {
+			if kind != play.SNAPSHOT { return }
+			if let .Ok(snapshot) = protocol.ParseObject(body) {
+				for row in play.Actors(snapshot) {
+					if row.id == mob.id {
+						frames.Push(row)
+					}
+				}
+			}
+		}
+	})
+	var stats = CombatStatsFromPower(1, 100)
+	stats.atk = 500
+	zone.PrepareEntryWithStats(10001, 1, mob.x + 62, mob.y, stats.maxHp, stats)
+	var room = match zone.BuildRoomEngine() {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let epoch = match room.Bind(10001) {
+		.Ok(entry) => entry.epoch
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = room.Step(20)
+	if let .Err(e) = room.Input(10001, epoch, 1, play.Cast(1, mob.id)) {
+		t.Fail(e.ToString())
+		return
+	}
+	var elapsed = 0
+	for elapsed < mob.respawnMs - 20 {
+		_ = room.Step(20)
+		elapsed += 20
+	}
+	t.Equal(frames.Len(), 1, "monster should disappear until respawn")
+	let first = (mob.respawnMs + play.SNAPSHOT_MS - 1) / play.SNAPSHOT_MS * play.SNAPSHOT_MS
+	for elapsed < first {
+		_ = room.Step(20)
+		elapsed += 20
+	}
+	t.Equal(frames.Len(), 2)
+	t.Equal(frames[1].hp, mob.maxHp)
+	t.Equal(frames[1].x, mob.x, "first frame must precede pursuit")
+	t.Equal(frames[1].y, mob.y)
+	for elapsed < first + 2 * play.SNAPSHOT_MS {
+		_ = room.Step(20)
+		elapsed += 20
+	}
+	t.Assert(frames.Len() == 4 && frames[3].target == 10001 && frames[3].x > mob.x, "pursuit should resume")
+}
