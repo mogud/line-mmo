@@ -4,6 +4,25 @@ import mmo_shared as play
 import std.json
 import std.strings
 
+// A bleed tick may arrive alongside a direct hit. Assign each number a
+// stable position when received, keeping the two players on opposite sides.
+fun DamageLane(effects: List[Effect], now: I64, x: I64, y: I64, side: I64) -> I64 {
+	var used = 0
+	for effect in effects {
+		if side != effect.face || now - effect.at >= 510 { continue }
+		if effect.kind != "hit" && effect.kind != "crit" && effect.kind != "ally" {
+			continue
+		}
+		if play.DistSq(x, y, effect.x, effect.y) < 39 * 39 {
+			used = used | 1 << effect.lane
+		}
+	}
+	for lane in [0, 1, 2, 3] {
+		if used & 1 << lane == 0 { return lane }
+	}
+	4
+}
+
 def Session {
 	// Holding primary attack opportunistically targets nearby enemies. A
 	// player under the pointer can instead receive a deliberately aimed heal.
@@ -128,6 +147,8 @@ def Session {
 			}
 		} else {
 			let mine = source == self.pid
+			let side = if mine { 1 } else { -1 }
+			let top = y - (if a.raw.kind == 9 { 22 } else { 0 })
 			self.effects.Push(Effect{
 				kind: if crit {
 					"crit"
@@ -137,10 +158,11 @@ def Session {
 					"ally"
 				}
 				x: x
-				y: y - (if a.raw.kind == 9 { 22 } else { 0 })
+				y: top
 				at: self.now
 				amount: damage
-				face: if mine { 1 } else { -1 }
+				face: side
+				lane: DamageLane(self.effects, self.now, x, top, side)
 				duration: if crit { 885 } else { 690 }
 			})
 			if source == self.pid {
@@ -156,6 +178,8 @@ def Session {
 		let op = protocol.OptStr(obj, "op", kind)
 		if op == "combat_event" {
 			self.Combat(obj, protocol.OptInt(obj, "actorId", 0), protocol.OptInt(obj, "targetId", 0))
+		} else if op == play.ELITE_HIT {
+			self.EliteImpact(obj)
 		} else if op == "boss_state" {
 			self.Combat(obj, protocol.OptInt(obj, "attackerId", 0), play.BOSS_ID)
 		} else if op == "boss_aoe_warn" {

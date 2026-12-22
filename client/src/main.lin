@@ -19,6 +19,7 @@ fun Main() {
 	var team = false
 	var journey = false
 	var circuit = false
+	var hunt = 0
 	var muted = false
 	var width = 1280
 	var height = 720
@@ -40,6 +41,10 @@ fun Main() {
 			tour = true
 		}
 		if arg == "--tour" {
+			tour = true
+		}
+		if arg == "--hunt" || arg.StartsWith("--hunt=") {
+			hunt = if arg == "--hunt" { 1 } else { math.ClampI64(I64.Parse(arg.Slice(7, arg.Len())) ?? 1, 1, 4) }
 			tour = true
 		}
 		if arg == "--journey" || arg == "--circuit" {
@@ -105,6 +110,7 @@ fun Main() {
 	let hud = box ui.Hud.New()
 	(*hud).muted = muted
 	var route = Tour{
+		hunt: hunt
 		team: team
 		record: record
 		journey: journey
@@ -201,6 +207,12 @@ fun Main() {
 		if tour {
 			route.Observe(g, *cam, *c)
 			if route.complete {
+				if hunt > 0 {
+					if g.lootItem != 300 + hunt || g.lootCount != 2 || g.fieldDodges == 0 || g.interrupts == 0 {
+						os.Exit(2)
+					}
+					break
+				}
 				if !g.success || !g.credited || g.crossings < (if team { 1 } else { 4 }) || circuit && play.LightCount(g.journal) != 4 || team && g.members.Len() != 2 {
 					os.Exit(2)
 				}

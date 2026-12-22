@@ -1,0 +1,87 @@
+//! Desktop field combat. Each zone owns its attacks and publishes pending
+//! impact positions in ordinary snapshots, including to late arrivals.
+import mmo_shared as play
+import std.strings
+
+def LiveMonster {
+	fun BeginBurst(var self, zone: I64, target: ZonePlayer, now: I64) -> Bool {
+		if self.cfg.maxHp != play.ELITE_HP || now < self.nextBurst || self.burstAt > 0 {
+			return false
+		}
+		let spec = play.EliteSkill.ForZone(zone)
+		let reach = if spec.aimed { 88 } else { spec.radius - 6 }
+		if !InRange(self.x, self.y, target.x, target.y, reach) || !play.ClearLine(self.x, self.y, target.x, target.y, false) {
+			return false
+		}
+		let cx = if spec.aimed { target.x } else { self.x }
+		let cy = if spec.aimed { target.y } else { self.y }
+		// A room can only hit its own players. Keep the whole warning
+		// inside the same zone to avoid invisible cross-host hits.
+		if play.Zone(cx - spec.radius, cy - spec.radius) != zone || play.Zone(cx + spec.radius, cy + spec.radius) != zone {
+			return false
+		}
+		self.burstX = cx
+		self.burstY = cy
+		self.burstAt = now + spec.windup
+		self.nextBurst = self.burstAt + spec.recovery
+		true
+	}
+
+	fun ResolveBurst(var self, zone: I64, push: (List[I64], String, String) -> Unit, players: Map[I64, ZonePlayer], now: I64) {
+		if self.burstAt == 0 || self.burstAt > now || self.hp <= 0 { return }
+		let spec = play.EliteSkill.ForZone(zone)
+		let viewers: List[I64] = []
+		let hits: List[I64] = []
+		let events: List[String] = []
+		let deaths: List[I64] = []
+		for p in players.Values() {
+			if p.drive.transit { continue }
+			if InRange(self.burstX, self.burstY, p.x, p.y, 600) {
+				viewers.Push(p.playerId)
+			}
+			if p.hp <= 0 || p.drive.sheltered || !spec.Covers(self.burstX, self.burstY, p.x, p.y) {
+				continue
+			}
+			let amount = ComputeSkillDamage(self.cfg.atk, spec.atkPct, p.stats.defense, 0, 0)
+			let out = ApplyDamage(p.hp, p.effects, amount.amount, false, now)
+			var victim = p
+			victim.hp = out.remainingHp
+			players.Set(p.playerId, victim)
+			hits.Push(p.playerId)
+			events.Push(EncodeCombatEvent(self.cfg.id, p.playerId, play.ELITE_SKILL_ID, out.hpLost, false, out.absorbed, out.remainingHp))
+			if out.killed {
+				_ = self.threat.Delete(p.playerId)
+				deaths.Push(p.playerId)
+			}
+		}
+		if viewers.Len() > 0 {
+			let body = "{\"op\":\"" + play.ELITE_HIT + "\",\"actorId\":" + self.cfg.id.ToString() + ",\"at\":" + self.burstAt.ToString() + ",\"cx\":" + self.burstX.ToString() + ",\"cy\":" + self.burstY.ToString() + ",\"hits\":" + EncodeIntListJson(hits) + "}"
+			push(viewers, play.ELITE_HIT, body)
+			for e in events {
+				push(viewers, "combat_event", e)
+			}
+			for pid in deaths {
+				push(viewers, "player_dead", EncodePlayerDead(pid, self.cfg.id))
+			}
+		}
+		self.burstAt = 0
+		self.nextAttackMs = now + MONSTER_ATTACK_CD_MS
+	}
+}
+
+def PlayField {
+	// The killer already receives the ordinary reward. Include present,
+	// living party members once, including a healer with no outgoing damage.
+	fun ShareElite(self, players: Map[I64, ZonePlayer], realm: I64, killer: I64, x: I64, y: I64) -> List[I64] {
+		let recipients: List[I64] = []
+		for id in self.allies(realm, killer) {
+			if id == killer || ListContainsI64(recipients, id) { continue }
+			if let .Some(p) = players.Get(id) {
+				if p.realmId == realm && !p.drive.transit && p.hp > 0 && InRange(x, y, p.x, p.y, play.ELITE_SHARE_RANGE) {
+					recipients.Push(id)
+				}
+			}
+		}
+		recipients
+	}
+}

@@ -1,0 +1,24 @@
+@file:When(BuildTarget.IS_TEST)
+
+import mmo_shared as play
+import std.testing
+
+@Test
+fun TestEliteDodgeDirection(t: ^testing.Test) {
+	let x = play.SiteX(1) - 82
+	let y = play.SiteY(1) - 9
+	let skill = play.EliteSkill.ForZone(1001)
+	// The nearest edge would be behind the lodge wall.
+	if let .Some(p) = FieldExit(x, y, x, y + 43, skill) {
+		t.Assert(play.ClearLine(x, y, p.x, p.y, false), "escape points through the house")
+		t.Assert(!skill.Covers(x, y + 43, p.x, p.y), "escape ends in danger")
+	} else {
+		t.Fail("expected a side exit")
+	}
+	let ring = play.EliteSkill.ForZone(1003)
+	if let .Some(p) = FieldExit(3040, 3000, 3000, 3000, ring) {
+		t.Assert(play.DistSq(3000, 3000, p.x, p.y) < ring.inner * ring.inner, "the nearest safe zone is inside")
+	} else {
+		t.Fail("missing inner exit")
+	}
+}

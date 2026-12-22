@@ -133,6 +133,10 @@ enum GhostOp {
 struct LiveMonster {
 	cfg: MonsterSpawn
 	pursuit: Pursuit
+	burstAt: I64 = 0
+	burstX: I64 = 0
+	burstY: I64 = 0
+	nextBurst: I64 = 0
 	x: I64
 	y: I64
 	hp: I64
@@ -389,6 +393,8 @@ def OpenWorldZone {
 			var deadM = m
 			deadM.hp = 0
 			deadM.aiState = AI_DEAD
+			deadM.burstAt = 0
+			deadM.nextBurst = 0
 			deadM.targetPlayerId = 0
 			deadM.respawnAtMs = elapsed + deadM.cfg.respawnMs
 			let emptyThreat: Map[I64, I64] = [:]
@@ -420,6 +426,16 @@ def OpenWorldZone {
 			}
 			let onKill = self.cfg.onMonsterKill
 			_ = spawn { onKill(killEv) }
+			if let .Some(field) = self.cfg.field {
+				if deadM.cfg.maxHp == play.ELITE_HP {
+					for pid in field.ShareElite(players, killerRealm, killerId, deadM.x, deadM.y) {
+						var ally = killEv
+						ally.playerId = pid
+						let reward = ally
+						_ = spawn { onKill(reward) }
+					}
+				}
+			}
 		}
 
 		let pickTopThreatTarget: (LiveMonster) -> I64 = (m) => {
@@ -781,6 +797,10 @@ def OpenWorldZone {
 				um.hp = out.remainingHp
 				if spec.stunMs > 0 {
 					(*um.effects).ApplyStun(curNow + spec.stunMs)
+					if um.burstAt > 0 {
+						um.burstAt = 0
+						um.nextBurst = curNow + 2300
+					}
 				}
 				if spec.bleedTicks > 0 {
 					let bleedPerTick = zp.stats.atk * spec.bleedAtkPct / 100
@@ -916,6 +936,8 @@ def OpenWorldZone {
 						}
 
 						if m.aiState == AI_LEASH {
+							m.burstAt = 0
+							m.nextBurst = 0
 							m.x = m.cfg.x
 							m.y = m.cfg.y
 							if playable {
@@ -971,6 +993,13 @@ def OpenWorldZone {
 							continue
 						}
 
+						if m.burstAt > 0 {
+							if elapsedMs >= m.burstAt {
+								m.ResolveBurst(self.cfg.roomId, self.cfg.pushFn, players, elapsedMs)
+								monsters.Set(mid, m)
+							}
+							continue
+						}
 						let topTarget = pickTopThreatTarget(m)
 						if topTarget == 0 {
 							m.aiState = AI_LEASH
@@ -992,6 +1021,10 @@ def OpenWorldZone {
 							continue
 						}
 
+						if playable && m.BeginBurst(self.cfg.roomId, targetP, elapsedMs) {
+							monsters.Set(mid, m)
+							continue
+						}
 						if InRange(m.x, m.y, targetP.x, targetP.y, MONSTER_MELEE_RANGE) && (!playable || play.ClearLine(m.x, m.y, targetP.x, targetP.y, false)) {
 							if elapsedMs >= m.nextAttackMs {
 								m.nextAttackMs = elapsedMs + MONSTER_ATTACK_CD_MS

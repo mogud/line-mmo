@@ -59,8 +59,9 @@ fun Combo(c: engine.Canvas, g: ^game.Session) {
 	let age = g.now - g.chainAt
 	if g.chain < 2 || age >= 1550 { return }
 	let alpha = math.MinI64(255, (1550 - age) * 2)
-	let x = c.w - 115
-	let y = if (*g).World() { 268 } else { 136 }
+	// Reserve the slot below the minimap for navigation and suggestions.
+	let x = c.w - 111
+	let y = if (*g).World() { 322 } else { 136 }
 	let size = 41 + math.MaxI64(0, (148 - age) / 13)
 	let accent = if g.chain >= 10 { 0xff9a56 } else { GOLD }
 	c.Box(x - 84, y, 168, 85, engine.Alpha(0x0d1b28, alpha * 3 / 4))
@@ -104,7 +105,7 @@ fun SkillTip(c: engine.Canvas, x: I64, id: I64) {
 	let y = c.h - 212
 	let line = match id {
 		1 => "按住连续挥剑，点击怪物可追击"
-		2 => "重击目标，附加眩晕与持续流血"
+		2 => "打断精英蓄力，附加眩晕与流血"
 		3 => "旋转挥剑，攻击身边的所有敌人"
 		4 => "恢复生命并获得护盾，可指向队友"
 		_ => "朝移动或面朝方向冲刺，仍会受伤"

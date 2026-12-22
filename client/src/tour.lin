@@ -16,6 +16,9 @@ struct Tour {
 	team: Bool = false
 	journey: Bool = false
 	circuit: Bool = false
+	hunt: I64 = 0
+	firstDodge: I64 = 0
+	firstInterrupt: I64 = 0
 	leg: I64 = 0
 	stop: I64 = 0
 	pathShot: Bool = false
@@ -219,6 +222,10 @@ def Tour {
 			self.ready = true
 		}
 		let age = g.now - self.since
+		if self.hunt > 0 {
+			self.Patrol(g, hud)
+			return
+		}
 		if self.team && self.step < 10 {
 			self.Team(g, hud)
 			return

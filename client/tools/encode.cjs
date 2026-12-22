@@ -1,10 +1,10 @@
 // Optional local tour export. Run from line-mmo after Stoneward.exe --record.
-// node client/tools/encode.cjs [path-to-ffmpeg]
+// node client/tools/encode.cjs [path-to-ffmpeg] [unpacked-game-directory]
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
 const {spawnSync} = require('node:child_process');
-const root=path.resolve(__dirname,'../../dist');
+const root=process.argv[3] ? path.resolve(process.argv[3]) : path.resolve(__dirname,'../../dist');
 const capture=path.join(root,'capture');
 const rate=24000;
 const rows=fs.readFileSync(path.join(capture,'track.txt'),'utf8').trim().split(/\r?\n/).map(row=>row.split(' '));

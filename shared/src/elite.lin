@@ -1,0 +1,67 @@
+//! Elite attacks use a single locked circle or annulus. The room and the
+//! client use the same radii, timings and terrain test, in world units.
+
+pub const ELITE_HIT: String = "play.elite.hit"
+pub const ELITE_SKILL_ID: I64 = 6
+pub const ELITE_HP: I64 = 370
+pub const ELITE_SHARE_RANGE: I64 = 180
+
+pub struct EliteSkill {
+	pub radius: I64
+	pub inner: I64 = 0
+	pub windup: I64
+	pub recovery: I64
+	pub atkPct: I64
+	pub aimed: Bool = false
+}
+
+def EliteSkill {
+	pub fun ForZone(zone: I64) -> EliteSkill {
+		match zone {
+			1001 => EliteSkill{
+				radius: 76
+				windup: 1180
+				recovery: 3200
+				atkPct: 155
+			}
+			1002 => EliteSkill{
+				radius: 47
+				windup: 810
+				recovery: 2550
+				atkPct: 135
+				aimed: true
+			}
+			1003 => EliteSkill{
+				radius: 102
+				inner: 32
+				windup: 1360
+				recovery: 3350
+				atkPct: 175
+			}
+			_ => EliteSkill{
+				radius: 89
+				windup: 1600
+				recovery: 3850
+				atkPct: 195
+				aimed: true
+			}
+		}
+	}
+
+	pub fun Covers(self, cx: I64, cy: I64, x: I64, y: I64) -> Bool {
+		let d = DistSq(cx, cy, x, y)
+		d >= self.inner * self.inner && d <= self.radius * self.radius && ClearLine(cx, cy, x, y, false)
+	}
+}
+
+// The first patrol in each region can be reached from the quest panel.
+// Mirror its spawn about the center of the map just like ordinary wildlife.
+pub fun ElitePost(zone: I64) -> Point {
+	let x = if zone == 1002 || zone == 1004 { CENTER + 423 } else { CENTER - 424 }
+	let y = if zone >= 1003 { CENTER + 485 } else { CENTER - 486 }
+	WalkablePoint(x, y)
+}
+
+pub fun EliteId(zone: I64) -> I64 {
+	5005 + (zone - 1001) * 100
+}

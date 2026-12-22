@@ -87,23 +87,30 @@ fun Escape(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 	let y = (*g).Y()
 	if play.DistSq(x, y, g.cx, g.cy) > g.radius * g.radius { return }
 	let exit = WayOut.Find(x, y, g.cx, g.cy, g.radius)
+	EscapeArrow(c, cam, x, y, exit, g.now)
+}
+
+fun EscapeArrow(c: engine.Canvas, cam: Camera, x: I64, y: I64, exit: WayOut, now: I64) {
 	let vx = exit.x - x
 	let vy = exit.y - y
+	if vx == 0 && vy == 0 { return }
 	let d = math.Sqrt((vx * vx + vy * vy) as F64)
 	let tx = cam.Wx(x)
 	let ty = cam.Wy(y)
 	let dx = engine.Round(vx as F64 * 100.0 / d)
 	let dy = engine.Round(vy as F64 * 100.0 / d)
 	for j in [0, 1, 2] {
-		let n = 39 + j * 14 + g.now / 20 % 14
+		let n = 39 + j * 14 + now / 20 % 14
 		let u = tx + dx * n / 100
 		let v = ty + dy * n / 100
-		for side in [-1, 1] {
-			let a = u + (side * dy - dx) / 11
-			let b = v - (side * dx + dy) / 11
-			c.Line(u, v + 2, a, b + 2, 0x561a22)
-			c.Line(u, v, a, b, 0xfff8ae)
-			c.Line(u, v + 1, a, b + 1, 0xffdf65)
+		for width in [7, 4] {
+			let color = if width == 7 { 0x481928 } else { 0xfff4aa }
+			c.Dot(u, v, width / 2, color)
+			for side in [-1, 1] {
+				let a = u + (side * dy - dx) / 11
+				let b = v - (side * dx + dy) / 11
+				c.Stroke(u, v, a, b, width, color)
+			}
 		}
 	}
 }
@@ -153,6 +160,10 @@ fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 			}
 			continue
 		}
+		if k == "burst" {
+			Burst(c, cam, x, y, e.amount, f)
+			continue
+		}
 		if k == "slam" || k == "phase" {
 			let r = if k == "slam" { cam.Size(e.amount) } else { cam.Size(94) }
 			let color = 0xff8d42
@@ -190,6 +201,12 @@ fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 			for d in [1, 2, 3, 4, 5] {
 				Star(c, x + Wave(d * 119, 600, 39), y - 19 - f + d * 3, 5, engine.Alpha(color, alpha))
 			}
+		} else if k == "interrupt" {
+			color = 0xffdf84
+			label = "打断"
+			size = 25
+			dx = 46
+			dy = cam.Size(62) + f / 2
 		} else if k == "dodge" {
 			color = 0x9fffd5
 			label = "已闪避"
@@ -207,12 +224,13 @@ fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 		} else {
 			let strong = k == "crit"
 			if (*g).Instance() {
-				dx = e.face * (97 + e.amount % 4 * 13 + f / 3)
+				dx = e.face * (105 + e.lane * 77 + f / 3)
 				dy = cam.Size(22) + f * (180 - f) / 92
 			} else {
-				dx = e.face * (47 + f / 2)
+				dx = e.face * (57 + e.lane * 65 + f / 2)
 				dy = cam.Size(58) + f * (180 - f) / 96
 			}
+			dy += e.lane % 2 * 16
 			size += math.MaxI64(0, 7 - age / 20)
 			if strong {
 				color = 0xffb449

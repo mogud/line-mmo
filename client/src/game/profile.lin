@@ -210,7 +210,15 @@ def Session {
 			self.kills += 1
 			let item = protocol.OptInt(obj, "dropItemId", 0)
 			let count = protocol.OptInt(obj, "dropQty", 1)
-			self.Alert(ItemName(item) + " × " + count.ToString() + "     经验 +" + exp.ToString() + "     金币 +" + gold.ToString())
+			if count > 1 && self.World() {
+				self.lootUntil = self.now + 3900
+				self.lootItem = item
+				self.lootCount = count
+				self.lootGold = gold
+				self.lootExp = exp
+			} else {
+				self.Alert(ItemName(item) + " × " + count.ToString() + "     经验 +" + exp.ToString() + "     金币 +" + gold.ToString())
+			}
 			self.Cue("loot")
 		}
 		self.Refresh()

@@ -1,0 +1,45 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.testing
+
+@Test
+fun TestEliteRadiiAndWire(t: ^testing.Test) {
+	let x = CENTER - 125
+	let y = CENTER - 120
+	for zone in [1001, 1002, 1003, 1004] {
+		let skill = EliteSkill.ForZone(zone)
+		t.Assert(skill.Covers(x, y, x + skill.radius, y), "outer edge inclusive")
+		t.Assert(!skill.Covers(x, y, x + skill.radius + 1, y), "one step clear")
+		t.Equal(skill.Covers(x, y, x, y), skill.inner == 0)
+		t.Assert(skill.Covers(x, y, x + skill.inner, y), "inner edge inclusive")
+		let a = Actor{
+			id: EliteId(zone)
+			kind: zone - 1000
+			room: zone
+			x: x
+			y: y
+			hp: ELITE_HP
+			maxHp: ELITE_HP
+			burstAt: 3000 + skill.windup
+			burstX: x
+			burstY: y
+		}
+		let decoded = match Actor.Decode(*json.JsonValue.Parse(a.Encode())) {
+			.Some(row) => row
+			.None => {
+				t.Fail("missing telegraph")
+				return
+			}
+		}
+		t.Equal(decoded.burstX, x)
+		t.Equal(decoded.burstY, y)
+		t.Equal(decoded.burstAt, a.burstAt)
+		t.Equal(decoded.journal, 0)
+		t.Equal(Zone(ElitePost(zone).x, ElitePost(zone).y), zone)
+	}
+	let skill = EliteSkill.ForZone(1001)
+	let wall = SiteX(1) - 82
+	let roof = SiteY(1) - 42
+	t.Assert(!skill.Covers(wall, roof + 26, wall, roof - 26), "the lodge blocks the shockwave")
+}

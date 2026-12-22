@@ -1,0 +1,27 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestDamageTextSeparation(t: ^testing.Test) {
+	let effects = [Effect{
+		kind: "hit"
+		x: 400
+		y: 360
+		at: 150
+		duration: 690
+	}]
+	t.Equal(DamageLane(effects, 160, 401, 363, 1), 1)
+	t.Equal(DamageLane(effects, 160, 401, 363, -1), 0)
+	effects.Push(Effect{
+		kind: "crit"
+		x: 401
+		y: 361
+		at: 160
+		duration: 885
+		lane: 1
+	})
+	t.Equal(DamageLane(effects, 170, 401, 363, 1), 2)
+	t.Equal(DamageLane(effects, 170, 600, 363, 1), 0)
+	t.Equal(DamageLane(effects, 660, 401, 363, 1), 0)
+}

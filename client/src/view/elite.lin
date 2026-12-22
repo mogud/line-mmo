@@ -1,0 +1,112 @@
+//! The outer edge is fixed. A moving line shows time to impact. The
+//! marsh's inner circle stays empty and is a valid escape destination.
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_shared as play
+import std.strings
+
+fun FieldWarnings(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	for a in g.people.Values() {
+		let row = a.raw
+		if row.room != g.scene || row.burstAt <= 0 || row.hp <= 0 { continue }
+		let spec = play.EliteSkill.ForZone(row.room)
+		let left = math.ClampI64(row.burstAt - (*g).Clock(), 0, spec.windup)
+		let x = cam.Wx(row.burstX)
+		let y = cam.Wy(row.burstY)
+		let r = cam.Size(spec.radius)
+		let inner = cam.Size(spec.inner)
+		let width = r - inner
+		let fraction = 100 - left * 100 / spec.windup
+		let accent = if left < 260 { 0xfff6a5 } else { 0xff9558 }
+		c.Ring(x, y, r, width, engine.Alpha(0xe53422, 61 + fraction / 2))
+		c.Ring(x, y, r, 10, 0x772639)
+		c.Ring(x, y, r, 3, accent)
+		if inner > 0 {
+			c.Ring(x, y, inner + 4, 4, 0x8ef4d0)
+		} else {
+			Star(c, x, y, 10, 0xffe484)
+		}
+		c.Ring(x, y, inner + width * left / spec.windup, 3, engine.Alpha(0xffedd3, 222))
+		for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+			let angle = i * 30 - 90
+			let color = if i * 100 < fraction * 12 { 0xffdf71 } else { 0xfd5426 }
+			c.Arc(x, y, r - 3, 6, angle + 3, angle + 27, color)
+			let u = x + Wave(i, 12, r - 16)
+			let v = y + Wave(i + 3, 12, r - 16)
+			Star(c, u, v, 4, accent)
+		}
+	}
+}
+
+// Search both lips of a ring and reject escapes that would cross a wall.
+fun FieldExit(x: I64, y: I64, cx: I64, cy: I64, spec: play.EliteSkill) -> ?WayOut {
+	var best: ?WayOut = .None
+	var distance = 1000000
+	for r in [spec.radius + 10, spec.inner - 9] {
+		if r <= 0 { continue }
+		var k = 0
+		for k < 24 {
+			let u = cx + Wave(k, 24, r)
+			let v = cy + Wave(k + 6, 24, r)
+			k += 1
+			let d = play.DistSq(x, y, u, v)
+			if d >= distance || !play.ClearLine(x, y, u, v, false) { continue }
+			distance = d
+			best = .Some(WayOut{ x: u; y: v })
+		}
+	}
+	best
+}
+
+fun FieldEscape(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	if (*g).Dead() { return }
+	let x = (*g).X()
+	let y = (*g).Y()
+	var earliest = 0
+	var exit: ?WayOut = .None
+	for a in g.people.Values() {
+		let row = a.raw
+		if row.room != g.scene || row.burstAt <= 0 || row.hp <= 0 { continue }
+		let spec = play.EliteSkill.ForZone(row.room)
+		let left = math.ClampI64(row.burstAt - (*g).Clock(), 0, spec.windup)
+		let tenths = (left + 99) / 100
+		let title = game.EliteName(row.room) + "   " + (tenths / 10).ToString() + "." + (tenths % 10).ToString() + " 秒"
+		let u = cam.Wx((*a).X())
+		let v = cam.Wy((*a).Y()) - cam.Size(69) - 37
+		let w = c.Measure(title, 18) + 24
+		c.Box(u - w / 2, v - 4, w, 29, engine.Alpha(0x321424, 228))
+		c.Box(u - w / 2, v + 22, w * (spec.windup - left) / spec.windup, 3, 0xff8541)
+		c.Center(title, u, v, 18, 0xffdf92)
+		if earliest > 0 && row.burstAt >= earliest { continue }
+		if !spec.Covers(row.burstX, row.burstY, x, y) { continue }
+		earliest = row.burstAt
+		exit = FieldExit(x, y, row.burstX, row.burstY, spec)
+	}
+	if let .Some(p) = exit {
+		EscapeArrow(c, cam, x, y, p, g.now)
+	}
+}
+
+fun Burst(c: engine.Canvas, cam: Camera, x: I64, y: I64, zone: I64, f: I64) {
+	let spec = play.EliteSkill.ForZone(zone)
+	let r = cam.Size(spec.radius)
+	let inner = cam.Size(spec.inner)
+	let reach = inner + (r - inner) * math.MinI64(100, f * 3) / 100
+	let color = Hue(zone)
+	let alpha = 238 - f * 2
+	c.Ring(x, y, r, r - inner, engine.Alpha(color, math.MaxI64(0, 142 - f * 3)))
+	c.Ring(x, y, reach, 8, engine.Alpha(color, alpha))
+	c.Ring(x, y, reach - 6, 3, engine.Alpha(engine.WHITE, alpha))
+	var i = 0
+	for i < 20 {
+		let radius = inner + (r - inner) * (i * 13 % 50 + 49) / 100
+		let tx = x + Wave(i, 20, radius)
+		let ty = y + Wave(i + 5, 20, radius)
+		let height = f * (100 - f) * (16 + i % 4 * 7) / 1000
+		let lean = if zone == 1002 || zone == 1004 { height / 3 } else { Wave(i, 20, 9) }
+		c.Stroke(tx, ty, tx + lean, ty - height, 5, engine.Alpha(color, alpha))
+		Star(c, tx + lean, ty - height, 4 + i % 4, engine.Alpha(0xffffd9, alpha))
+		i += 1
+	}
+}

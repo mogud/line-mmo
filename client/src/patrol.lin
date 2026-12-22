@@ -1,0 +1,97 @@
+//! Native playthrough of one regional patrol. Travel from the usual spawn
+//! via the camp, dodge the first cast and interrupt the next one with Q.
+import mmo_client.game
+import mmo_client.ui
+import mmo_shared as play
+import std.strings
+
+def Tour {
+	fun Patrol(var self, g: ^game.Session, hud: ^ui.Hud) {
+		let zone = 1000 + self.hunt
+		let id = play.EliteId(zone)
+		let camp = play.Light(zone) + 1
+		let age = g.now - self.since
+		let retreat = if zone % 2 == 1 { -1 } else { 1 }
+		match self.step {
+			0 => {
+				if age < 1150 { return }
+				(*hud).Go(g, camp)
+				self.Next(g, "depart")
+			}
+			1 => {
+				(*hud).Follow(g)
+				if hud.navigate || (*g).Site() != camp { return }
+				self.Next(g, "camp")
+			}
+			2 => {
+				if age < 1100 || g.me.raw.hp < g.me.raw.maxHp { return }
+				(*hud).Toggle(g, "quest")
+				self.Next(g, "patrol")
+			}
+			3 => {
+				if age < 1710 { return }
+				self.firstDodge = g.fieldDodges
+				self.firstInterrupt = g.interrupts
+				(*hud).Hunt(g)
+				self.Next(g, "")
+			}
+			4 => {
+				(*hud).Follow(g)
+				if hud.navigate { return }
+				if let .Some(m) = g.people.Get(id) {
+					let left = m.raw.burstAt - (*g).Clock()
+					if left > 0 && left < 690 {
+						self.Next(g, "threat")
+					}
+				}
+			}
+			5 => {
+				if let .Some(m) = g.people.Get(id) {
+					if m.raw.burstAt - (*g).Clock() > 465 { return }
+					(*g).Move(retreat, 0, true)
+					self.Next(g, "")
+				}
+			}
+			6 => {
+				(*g).Move(if age < 345 { retreat } else { 0 }, 0, false)
+				if g.fieldDodges > self.firstDodge {
+					self.Next(g, "evade")
+				}
+			}
+			7 => {
+				if age < 760 { return }
+				(*hud).Hunt(g)
+				self.Next(g, "")
+			}
+			8 => {
+				(*hud).Follow(g)
+				if hud.navigate { return }
+				if let .Some(m) = g.people.Get(id) {
+					if m.raw.burstAt > (*g).Clock() && (*g).Cast(2, id, true) {
+						self.Next(g, "")
+					}
+				}
+			}
+			9 => {
+				if g.interrupts > self.firstInterrupt {
+					self.Next(g, "interrupt")
+				}
+			}
+			10 => {
+				if g.lootItem == 300 + self.hunt {
+					self.Next(g, "")
+					return
+				}
+				if (*g).Cast(2, id, false) || (*g).Cast(3, id, false) { return }
+				_ = (*g).Cast(1, id, false)
+			}
+			11 => {
+				if age < 360 || g.quest < 1 { return }
+				Println("hunt zone " + zone.ToString() + " dodged " + (g.fieldDodges - self.firstDodge).ToString() + " interrupted " + (g.interrupts - self.firstInterrupt).ToString() + " item " + g.lootItem.ToString() + " qty " + g.lootCount.ToString() + " quest " + g.quest.ToString())
+				self.step = 19
+				self.Next(g, "result")
+			}
+			_ => {}
+		}
+	}
+}

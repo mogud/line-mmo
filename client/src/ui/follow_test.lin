@@ -8,6 +8,10 @@ import std.testing
 import std.time
 
 fun RunParty(sessions: List[^game.Session], huds: List[^Hud], limit: I64, done: () -> Bool) -> Bool {
+	RunFieldTeam(sessions, huds, true, limit, done)
+}
+
+fun RunFieldTeam(sessions: List[^game.Session], huds: List[^Hud], background: Bool, limit: I64, done: () -> Bool) -> Bool {
 	let start = time.NowNanos()
 	for time.ElapsedNanos(start) < limit * 1000000 {
 		time.SleepMillis(17)
@@ -18,7 +22,7 @@ fun RunParty(sessions: List[^game.Session], huds: List[^Hud], limit: I64, done: 
 			(*g).Pump(now)
 			if g.disconnected { return false }
 			if (*g).Ready() {
-				if i == 0 {
+				if i == 0 || !background {
 					(*huds[i]).Follow(g)
 				} else {
 					(*huds[i]).Background(g)

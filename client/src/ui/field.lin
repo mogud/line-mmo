@@ -102,6 +102,19 @@ fun Team(c: engine.Canvas, g: ^game.Session, buddy: I64) {
 }
 
 fun Regions(c: engine.Canvas, g: ^game.Session) {
+	if g.lootUntil > g.now {
+		let x = c.w / 2 - 186
+		let y = 26 - math.MaxI64(0, (g.lootUntil - g.now - 3660) / 12)
+		Panel(c, x, y, 372, 94)
+		c.Glow(x + 51, y + 48, 50, engine.Alpha(GOLD, 94))
+		c.Icon(game.IconFor(g.lootItem), x + 23, y + 19, 56)
+		c.Text(game.ItemName(g.lootItem) + " × " + g.lootCount.ToString(), x + 92, y + 16, 22, GOLD)
+		c.Right("精英掉落", x + 346, y + 19, 17, TEAL)
+		c.Text("经验 +" + g.lootExp.ToString() + "   金币 +" + g.lootGold.ToString(), x + 92, y + 55, 17, IVORY)
+		let progress = if g.claimed { "已交付" } else { "委托 " + g.quest.ToString() + "/" + g.goal.ToString() }
+		c.Right(progress, x + 346, y + 54, 17, IVORY)
+		return
+	}
 	let elapsed = g.now - g.discoveredAt
 	if g.discovery >= 0 && elapsed < 2640 {
 		let alpha = math.MinI64(252, (2640 - elapsed) / 2)
@@ -159,6 +172,9 @@ def Hud {
 	}
 
 	fun Destination(self, g: ^game.Session) -> String {
+		if self.navigate && self.hunt != 0 {
+			return "精英" + view.MonsterName(self.hunt - 1000)
+		}
 		if self.navigate && self.buddy != 0 { return play.PlayerName(self.buddy) }
 		let id = play.SiteAt(g.markerX, g.markerY)
 		if id >= 0 || play.AtGate(g.markerX, g.markerY) { return game.SiteName(id) }

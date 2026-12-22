@@ -1,0 +1,133 @@
+@file:When(BuildTarget.IS_TEST)
+
+import line_mmo.server
+import mmo_client.game
+import mmo_shared as play
+import std.strings
+import std.testing
+
+fun Leaves(g: ^game.Session) -> I64 {
+	for item in g.items {
+		if item.id == 301 { return item.count }
+	}
+	0
+}
+
+@Test
+fun TestEliteCooperation(t: ^testing.Test) {
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let a = game.Session.New(app.Port(), 1)
+	let b = game.Session.New(app.Port(), 2)
+	let c = game.Session.New(app.Port(), 3)
+	defer {
+		(*a).Close()
+		(*b).Close()
+		(*c).Close()
+	}
+	let lead = box Hud.New()
+	let ally = box Hud.New()
+	let other = box Hud.New()
+	let team = [a, b, c]
+	let huds = [lead, ally, other]
+	let wait = (ms: I64, done: () -> Bool) => RunFieldTeam(team, huds, false, ms, done)
+	if !wait(4500, () => a.items.Len() > 0 && b.items.Len() > 0 && c.items.Len() > 0 && a.people.Has(b.pid)) {
+		t.Fail("login " + a.error + b.error + c.error)
+		return
+	}
+	(*a).Invite(b.pid)
+	t.Assert(wait(1800, () => b.invite > 0), "invite")
+	(*b).Join()
+	t.Assert(wait(2000, () => (*a).Grouped(b.pid) && (*b).Grouped(a.pid)), "team")
+	let goldA = a.gold
+	let goldB = b.gold
+	let goldC = c.gold
+	(*lead).Go(a, 1)
+	(*ally).Go(b, 1)
+	(*other).Go(c, 1)
+	if !wait(9300, () => !lead.navigate && !ally.navigate && !other.navigate && a.me.raw.hp == a.me.raw.maxHp && b.me.raw.hp == b.me.raw.maxHp) {
+		t.Fail("rest before hunt " + a.notice + b.notice)
+		return
+	}
+	let id = play.EliteId(1001)
+	let spec = play.EliteSkill.ForZone(1001)
+	(*lead).Hunt(a)
+	(*ally).Hunt(b)
+	if !wait(3000, () => {
+		if let .Some(m) = a.people.Get(id) {
+			if let .Some(n) = b.people.Get(id) {
+				return !lead.navigate && !ally.navigate && m.raw.burstAt > (*a).Clock() + 400 && m.raw.burstAt == n.raw.burstAt && spec.Covers(m.raw.burstX, m.raw.burstY, a.me.raw.x, a.me.raw.y) && spec.Covers(n.raw.burstX, n.raw.burstY, b.me.raw.x, b.me.raw.y)
+			}
+		}
+		false
+	}) {
+		t.Fail("both players must see the same locked warning " + a.notice + b.notice)
+		return
+	}
+	let hpA = a.me.raw.hp
+	let hpB = b.me.raw.hp
+	(*b).Move(-1, 0, true)
+	if !wait(1950, () => a.fieldHits == 1 && b.fieldDodges == 1 && a.me.raw.hp < hpA) {
+		t.Fail("in/out mismatch hits=" + a.fieldHits.ToString() + " dodges=" + b.fieldDodges.ToString() + " health=" + a.me.raw.hp.ToString() + "/" + b.me.raw.hp.ToString())
+		return
+	}
+	t.Equal(b.me.raw.hp, hpB)
+	t.Equal(b.fieldHits, 0)
+	t.Equal(a.fieldDodges, 0)
+	t.Assert((*a).Cast(4, a.pid, true), "heal")
+	// Stay in melee until the second windup, then use the ordinary heavy
+	// strike to cancel it. Both clients must see the interruption.
+	if !wait(4500, () => {
+		if let .Some(m) = a.people.Get(id) {
+			if m.raw.burstAt > (*a).Clock() + 400 { return (*a).Cast(2, id, true) }
+		}
+		false
+	}) || !wait(1100, () => a.interrupts == 1 && b.interrupts == 1) {
+		t.Fail("heavy strike did not cancel the next cast " + a.notice)
+		return
+	}
+	if !wait(9000, () => {
+		if !a.people.Has(id) {
+			return a.kills == 1 && b.kills == 1 && Leaves(a) == 2 && Leaves(b) == 2 && a.quest == 1 && b.quest == 1
+		}
+		if (*a).Cast(2, id, false) || (*a).Cast(3, id, false) { return false }
+		_ = (*a).Cast(1, id, false)
+		false
+	}) {
+		t.Fail("party reward " + a.kills.ToString() + "/" + b.kills.ToString() + " hp=" + a.me.raw.hp.ToString() + " " + a.notice + b.notice)
+		return
+	}
+	t.Assert(a.lootUntil > a.now && b.lootUntil > b.now, "missing loot cards")
+	t.Equal(a.gold, goldA + 55)
+	t.Equal(b.gold, goldB + 55)
+	t.Equal(a.exp, 95)
+	t.Equal(b.exp, 95)
+	t.Equal(a.fieldHits, 1)
+	(*lead).Mark(a, play.CENTER + 74, play.SiteY(1), true)
+	t.Assert(wait(6200, () => !lead.navigate && a.scene == 1002), "cross east")
+	(*lead).Go(a, 1)
+	t.Assert(wait(7300, () => !lead.navigate && (*a).Site() == 1 && a.scene == 1001), "return west")
+	(*a).Refresh()
+	(*b).Refresh()
+	(*c).Refresh()
+	let until = a.now + 480
+	_ = wait(1200, () => a.now > until)
+	t.Assert(!a.people.Has(id) && !b.people.Has(id), "early respawn after handoff")
+	for g in [a, b] {
+		t.Equal(Leaves(g), 2)
+		t.Equal(g.kills, 1)
+		t.Equal(g.quest, 1)
+	}
+	t.Equal(c.gold, goldC)
+	t.Equal(c.quest, 0)
+	t.Equal(Leaves(c), 0)
+	Println("Elite health " + hpA.ToString() + " / " + hpB.ToString() + " hits 1 dodge 1 interrupt 1 materials 2/2/0")
+}

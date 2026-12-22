@@ -1,0 +1,63 @@
+import line_mmo.protocol
+import mmo_shared as play
+import std.json
+
+pub fun EliteName(zone: I64) -> String {
+	match zone {
+		1001 => "荆棘震荡"
+		1002 => "飞火"
+		1003 => "夜潮"
+		_ => "冰瀑"
+	}
+}
+
+def Session {
+	// A nearby player may learn of a cast partway through its windup.
+	// Track exposure per caster so two overlapping attacks remain distinct.
+	fun EliteUpdate(var self, a: ^Avatar, row: play.Actor, known: Bool) {
+		if row.burstAt > 0 {
+			let spec = play.EliteSkill.ForZone(row.room)
+			if (!known || row.burstAt != a.raw.burstAt) && play.DistSq(self.X(), self.Y(), row.burstX, row.burstY) < 180 * 180 {
+				self.Cue("warning")
+			}
+			if spec.Covers(row.burstX, row.burstY, self.X(), self.Y()) {
+				(*a).threatenedAt = row.burstAt
+			}
+		} else if known && a.raw.burstAt > self.serverAt && row.hp > 0 {
+			self.interrupts += 1
+			self.Place("interrupt", row.x, row.y, 0, 770)
+		}
+	}
+
+	fun EliteImpact(var self, obj: json.JsonValue) {
+		if !self.World() { return }
+		let id = protocol.OptInt(obj, "actorId", 0)
+		let at = protocol.OptInt(obj, "at", 0)
+		let a = match self.people.Get(id) {
+			.Some(mob) => mob
+			.None => return
+		}
+		if a.raw.room != self.scene || at <= a.resolvedAt || a.raw.burstAt > at {
+			return
+		}
+		(*a).resolvedAt = at
+		(*a).raw.burstAt = 0
+		(*a).swing = self.now
+		let x = protocol.OptInt(obj, "cx", a.raw.x)
+		let y = protocol.OptInt(obj, "cy", a.raw.y)
+		self.Place("burst", x, y, self.scene, 520)
+		if play.DistSq(self.X(), self.Y(), x, y) < 215 * 215 {
+			self.Cue("slam")
+		}
+		for pid in play.Numbers(*obj.Get("hits")) {
+			if pid == self.pid {
+				self.fieldHits += 1
+				return
+			}
+		}
+		if a.threatenedAt == at && !self.Dead() && !play.EliteSkill.ForZone(self.scene).Covers(x, y, self.X(), self.Y()) {
+			self.fieldDodges += 1
+			self.Place("dodge", self.X(), self.Y(), 0, 660)
+		}
+	}
+}

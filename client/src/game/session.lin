@@ -22,6 +22,8 @@ pub struct Avatar {
 	pub flash: I64 = 0
 	pub swing: I64 = 0
 	pub action: I64 = 0
+	threatenedAt: I64 = 0
+	resolvedAt: I64 = 0
 }
 
 def Avatar {
@@ -168,6 +170,7 @@ pub struct Effect {
 	pub duration: I64
 	pub amount: I64 = 0
 	pub face: I64 = 1
+	pub lane: I64 = 0
 	pub label: String = ""
 }
 
@@ -206,6 +209,9 @@ pub struct Session {
 	pub bestChain: I64 = 0
 	pub chainDamage: I64 = 0
 	pub avoided: I64 = 0
+	pub fieldDodges: I64 = 0
+	pub fieldHits: I64 = 0
+	pub interrupts: I64 = 0
 	pub people: Map[I64, ^Avatar]
 	pub me: ^Avatar
 	pub predicted: play.Motion
@@ -232,6 +238,11 @@ pub struct Session {
 	pub goal: I64 = 5
 	pub claimed: Bool = false
 	pub kills: I64 = 0
+	pub lootUntil: I64 = 0
+	pub lootItem: I64 = 0
+	pub lootCount: I64 = 0
+	pub lootGold: I64 = 0
+	pub lootExp: I64 = 0
 	pub party: I64 = 0
 	pub leader: I64 = 0
 	pub members: List[I64]
@@ -367,6 +378,7 @@ def Session {
 	pub fun Place(self, what: String, x: I64, y: I64, amount: I64, ms: I64) {
 		self.effects.Push(Effect{
 			kind: what
+			lane: if what == "hit" { DamageLane(self.effects, self.now, x, y, 1) } else { 0 }
 			x: x
 			y: y
 			at: self.now

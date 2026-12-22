@@ -216,6 +216,9 @@ def PlayField {
 				hp: m.hp
 				maxHp: m.cfg.maxHp
 				target: m.targetPlayerId
+				burstAt: m.burstAt
+				burstX: m.burstX
+				burstY: m.burstY
 			})
 		}
 		self.state.With((st) => { st.frames.Set(room, rows) })
@@ -292,13 +295,13 @@ pub fun PlaySpawns(zone: I64) -> List[MonsterSpawn] {
 	for offset in offsets {
 		let x = if zone == ZONE_NE_ROOM_ID || zone == ZONE_SE_ROOM_ID { play.CENTER + offset.x - 1 } else { play.CENTER - offset.x }
 		let y = if zone == ZONE_SW_ROOM_ID || zone == ZONE_SE_ROOM_ID { play.CENTER + offset.y - 1 } else { play.CENTER - offset.y }
-		let at = play.WalkablePoint(x, y)
+		let at = if i == 4 { play.ElitePost(zone) } else { play.WalkablePoint(x, y) }
 		let elite = i == 4 || i == 10 || i >= 17 && i % 7 == 0
 		list.Push(MonsterSpawn{
 			id: 5000 + (zone - 1001) * 100 + i + 1
 			x: at.x
 			y: at.y
-			maxHp: if elite { 370 } else { 145 + 18 * (i % 3) }
+			maxHp: if elite { play.ELITE_HP } else { 145 + 18 * (i % 3) }
 			atk: if elite { 45 } else { 27 + i % 4 }
 			defense: if elite { 10 } else { 5 }
 			exp: if elite { 95 } else { 42 }

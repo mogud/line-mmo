@@ -196,12 +196,7 @@ pub fun Draw(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 		if math.AbsI64(cam.centerX - play.CENTER) < 560 && math.AbsI64(cam.centerY - play.CENTER) < 420 {
 			Portal(c, cam, g)
 		}
-		if g.marker {
-			let x = cam.Wx(g.markerX)
-			let y = cam.Wy(g.markerY)
-			c.Ring(x, y, 24 + Wave(g.now, 1160, 8), 2, 0xffdf91)
-			Star(c, x, y - 24, 11, 0xffde77)
-		}
+		FieldWarnings(c, cam, g)
 	}
 	let order: List[^game.Avatar] = []
 	for a in g.people.Values() {
@@ -255,6 +250,8 @@ pub fun Draw(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 	}
 	if dungeon {
 		Escape(c, cam, g)
+	} else {
+		FieldEscape(c, cam, g)
 	}
 	Effects(c, cam, g)
 	if !dungeon {

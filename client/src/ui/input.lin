@@ -24,6 +24,7 @@ pub struct Hud {
 	destX: I64 = 0
 	destY: I64 = 0
 	chase: I64 = 0
+	hunt: I64 = 0
 }
 
 def Hud {
@@ -53,6 +54,7 @@ def Hud {
 	}
 
 	fun CancelWalk(var self, g: ^game.Session) {
+		self.hunt = 0
 		if self.navigate {
 			(*g).marker = false
 		}
@@ -62,6 +64,7 @@ def Hud {
 	}
 
 	pub fun Mark(var self, g: ^game.Session, x: I64, y: I64, walk: Bool) {
+		self.hunt = 0
 		let goal = play.WalkablePoint(x, y)
 		(*g).marker = true
 		(*g).markerX = goal.x
@@ -79,9 +82,7 @@ def Hud {
 	}
 
 	fun NoPath(var self, g: ^game.Session) {
-		self.navigate = false
-		self.buddy = 0
-		self.chase = 0
+		self.CancelWalk(g)
 		(*g).marker = false
 		(*g).Move(0, 0, false)
 		(*g).Alert("这里走不到，请选择附近的空地")
@@ -89,6 +90,7 @@ def Hud {
 
 	pub fun Track(var self, g: ^game.Session, id: I64) {
 		if !(*g).World() || id == g.pid || !(*g).Grouped(id) { return }
+		self.hunt = 0
 		let stop = self.navigate && self.buddy == id
 		self.buddy = if stop { 0 } else { id }
 		self.navigate = !stop
@@ -121,6 +123,21 @@ def Hud {
 		var dx = 0
 		var dy = 0
 		if self.navigate || self.chase != 0 {
+			if self.navigate && self.hunt != 0 {
+				if let .Some(a) = g.people.Get(play.EliteId(self.hunt)) {
+					if a.raw.hp > 0 && play.DistSq((*g).X(), (*g).Y(), a.raw.x, a.raw.y) <= 46 * 46 && play.ClearLine((*g).X(), (*g).Y(), a.raw.x, a.raw.y, false) {
+						(*g).focus = a.raw.id
+						self.CancelWalk(g)
+						(*g).Move(0, 0, false)
+						return
+					}
+				} else if play.DistSq((*g).X(), (*g).Y(), self.destX, self.destY) < 65 * 65 {
+					self.CancelWalk(g)
+					(*g).Move(0, 0, false)
+					(*g).Alert("精英暂时离开了巡逻点，请稍后再来")
+					return
+				}
+			}
 			let paired = self.navigate && self.buddy > 0
 			if paired && !self.Locate(g) {
 				(*g).Move(0, 0, false)

@@ -122,6 +122,7 @@ def Session {
 				self.credited = false
 				self.prizeExp = 0
 				self.prizeGold = 0
+				self.lootUntil = 0
 				self.Cue("enter")
 			}
 		}
@@ -162,6 +163,9 @@ def Session {
 				(*a).x = self.predicted.x
 				(*a).y = self.predicted.y
 			} else {
+				if self.World() && row.kind > 0 && row.room == room && row.maxHp == play.ELITE_HP {
+					self.EliteUpdate(a, row, !bound && self.people.Has(row.id))
+				}
 				(*a).Sync(row, self.now)
 				if row.kind == 0 && a.swing == self.now && row.target != row.id {
 					if let .Some(victim) = self.people.Get(row.target) {
