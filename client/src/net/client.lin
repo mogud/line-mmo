@@ -154,6 +154,7 @@ fun Connect(q: Channel[Packet], gen: I64, id: I64, body: String) {
 
 pub struct Client {
 	pub pid: I64
+	pub storage: String = "memory"
 	pub room: I64 = 0
 	pub seq: I64 = 0
 	pub ready: Bool = false
@@ -251,6 +252,7 @@ def Client {
 					self.logic = .Some(link)
 					if let .Ok(obj) = protocol.ParseObject(m.body) {
 						self.id = protocol.OptInt(obj, "base", 0)
+						self.storage = protocol.OptStr(obj, "storage", "memory")
 					}
 				}
 				link.Start(self.inbox, packet.generation)

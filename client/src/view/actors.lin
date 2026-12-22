@@ -41,40 +41,32 @@ fun Hero(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar, row: 
 	let t = g.now + a.raw.id * 103
 	var face = a.facing
 	var dir = a.direction
-	var frame = if a.walking { 4 + (a.step / 7.5) as I64 % 8 } else { t / 300 % 4 }
 	let dash = if me { g.predicted.boost } else { a.raw.dash }
+	let frame = (*a).Pose(g.now, dash)
 	if a.raw.hp <= 0 {
-		frame = 31
 		dir = 2
 	} else if dash > 0 {
-		frame = 30
 		let amount = if dir == 1 || dir == 3 { 8 } else { 11 }
+		let light = BladeColor(a.raw.runes, 0x88baff)
+		DashWake(c, cam, a, x, y, dash, light)
 		for i in [3, 2, 1] {
 			let off = cam.Size(amount * i)
 			let u = off * (*a).ForwardX()
 			let v = off * (*a).ForwardY()
-			Ranger(c, x - u, y - v, cam.scale, row, dir, frame, face, engine.Alpha(0x88baff, 167 - i * 38))
+			Ranger(c, x - u, y - v, cam.scale, row, dir, frame, face, engine.Alpha(light, 167 - i * 38))
 		}
-	} else if (*a).Busy(g.now) {
-		if a.action == 1 {
-			frame = 12 + math.MinI64(5, age / 52)
-		} else if a.action == 2 {
-			frame = 18 + math.MinI64(5, age / 70)
-		} else if a.action == 3 {
-			let turn = (age / 26 + (if face > 0 { dir } else { 8 - dir })) % 8
-			dir = if turn > 4 { 8 - turn } else { turn }
-			face = if turn > 4 { -1 } else { 1 }
-			frame = 24 + age / 52 % 2
-		} else {
-			frame = 26 + age / 140
-		}
-	} else if a.flash > g.now {
-		frame = 29
+	} else if (*a).Busy(g.now) && a.action == 3 {
+		let turn = (age / 26 + (if face > 0 { dir } else { 8 - dir })) % 8
+		dir = if turn > 4 { 8 - turn } else { turn }
+		face = if turn > 4 { -1 } else { 1 }
 	}
 	if a.raw.hp > 0 && a.raw.journal > 0 {
 		Companion(c, cam, a, x, y, t)
 	}
 	Ranger(c, x, y, cam.scale, row, dir, frame, face, tint)
+	if a.raw.hp > 0 && a.raw.runes != 0 {
+		Inlay(c, cam, x, y, a.raw.runes, dir, frame, face, t)
+	}
 }
 
 fun Skill(c: engine.Canvas, cam: Camera, x: I64, y: I64, a: ^game.Avatar, age: I64) {
@@ -85,7 +77,7 @@ fun Skill(c: engine.Canvas, cam: Camera, x: I64, y: I64, a: ^game.Avatar, age: I
 		let ms = if heavy { 410 } else { 308 }
 		if age >= ms { return }
 		let angle = 90 - 45 * a.direction
-		let color = if heavy { 0xffa136 } else { 0x7adfff }
+		let color = if heavy { 0xffa136 } else { BladeColor(a.raw.runes, 0x7adfff) }
 		let f = age * 100 / ms
 		if f < 30 {
 			if heavy {
@@ -101,7 +93,7 @@ fun Skill(c: engine.Canvas, cam: Camera, x: I64, y: I64, a: ^game.Avatar, age: I
 		let left = a.facing < 0
 		// Draw the trail from its translucent tapered tail towards the blade.
 		for i in [4, 3, 2, 1, 0] {
-			let end = tip - i * 23
+			let end = if a.backhand { angle * 2 - tip + 25 + i * 23 } else { tip - i * 23 }
 			let u = if left { 180 - end } else { end - 25 }
 			let v = if left { 205 - end } else { end }
 			let w = cam.Size((if heavy { 13 } else { 9 }) - i * 2)
@@ -111,6 +103,7 @@ fun Skill(c: engine.Canvas, cam: Camera, x: I64, y: I64, a: ^game.Avatar, age: I
 		}
 	} else if action == 3 {
 		let opacity = math.MinI64(233, (420 - age) * 2)
+		Windblades(c, cam, x, y, age, a.raw.runes, opacity)
 		for d in [0, 120, 240] {
 			let r = cam.Size(36 + age * 59 / 420)
 			let ang = d - age * 2
@@ -168,8 +161,7 @@ fun Actor(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar) {
 		c.Arc(x, y, cam.Size(19), 2, 14, 166, engine.Alpha(0xa5fff1, 138))
 	}
 	if a.raw.shield > 0 {
-		c.Ring(x, y - cam.Size(17), cam.Size(26), 3, engine.Alpha(0x72ffe4, 185))
-		c.Dot(x, y - cam.Size(17), cam.Size(26), engine.Alpha(0x4bfcc0, 50))
+		Ward(c, cam, x, y, t)
 	}
 	if boss {
 		if g.explode > 0 {

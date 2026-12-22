@@ -1,0 +1,117 @@
+@file:When(BuildTarget.IS_TEST)
+
+import mmo_shared as play
+import std.testing
+
+@Test
+fun TestWindlightRoom(t: ^testing.Test) {
+	for zone in [1001, 1002, 1003, 1004] {
+		var event = Windlight.New(zone)
+		let lamp = play.Light(zone)
+		let starter = Hunter(1, play.SiteX(lamp), play.SiteY(lamp))
+		let outsider = Hunter(6, play.START_X, play.START_Y)
+		if let .Ok(_) = event.Start(outsider, 20) {
+			t.Fail("started from afar")
+		}
+		if let .Err(e) = event.Start(starter, 20) {
+			t.Fail(e.ToString())
+		}
+		let people: Map[I64, ZonePlayer] = [:]
+		people.Set(1, starter)
+		let first = play.Ember(zone, 0)
+		let second = play.Ember(zone, 1)
+		let third = play.Ember(zone, 2)
+		people.Set(2, Hunter(2, first.x, first.y))
+		people.Set(3, Hunter(3, first.x, first.y))
+		var now = 20
+		for now < 620 {
+			now += 20
+			event.Step(people, now, 20, .None)
+		}
+		t.Equal(event.state.charge[0], 600)
+		if let .Err(e) = event.Start(starter, now) {
+			t.Fail(e.ToString())
+		}
+		t.Equal(event.state.endAt, 20 + play.RITUAL_MS)
+		people.Set(2, Hunter(2, second.x, second.y))
+		people.Set(3, Hunter(3, third.x, third.y))
+		people.Set(4, Hunter(4, second.x, second.y))
+		for now < 1100 {
+			now += 20
+			event.Step(people, now, 20, .None)
+		}
+		t.Equal(event.state.charge[0], 0)
+		t.Assert(event.Helped(Hunter(4, second.x, second.y)), "earned participation time")
+		people.Set(4, Hunter(4, outsider.x, outsider.y))
+		people.Set(5, Hunter(5, first.x, first.y))
+		let rewards: List[I64] = []
+		let grant: ?((I64, I64, I64) -> Unit) = .Some((rid, pid, region) => {
+			t.Assert(rid == 1 && region == zone && pid >= 2 && pid <= 5 && pid != 4, "no idle or distant reward")
+			rewards.Push(pid)
+		})
+		for now < 3600 {
+			now += 20
+			event.Step(people, now, 20, grant)
+		}
+		t.Equal(rewards.Len(), 3)
+		t.Equal(event.state.Lit(), 3)
+		let field = PlayField.New()
+		var guarded = people.Get(2) ?? starter
+		t.Assert(guarded.drive.sheltered && guarded.drive.emberWard == 2, "reward can be reviewed at the fire")
+		t.Assert(!starter.drive.sheltered && !(people.Get(4) ?? starter).drive.sheltered, "only participants on the fire are protected")
+		guarded.hp = 50
+		t.Equal(field.Rest(guarded, now + 900), 50)
+		t.Equal(guarded.drive.journal, 0)
+		(*guarded.drive).Cast(SKILL_BASIC, now + 1000, 5005)
+		t.Assert(!guarded.drive.sheltered && guarded.drive.emberWard == 0, "attacking breaks protection")
+		t.Equal(field.Rest(guarded, now + 4000), 50)
+		t.Assert(!guarded.drive.sheltered, "standing still cannot restore a broken ward")
+		var leaving = people.Get(3) ?? starter
+		t.Equal(leaving.drive.emberWard, 3)
+		leaving.x += play.EMBER_RADIUS + 1
+		_ = field.Rest(leaving, now + 200)
+		t.Assert(!leaving.drive.sheltered && leaving.drive.emberWard == 0, "leaving breaks protection")
+		if let .Ok(_) = event.Start(starter, now) {
+			t.Fail("cooldown skipped")
+		}
+		now = event.state.endAt + play.RITUAL_REST_MS
+		event.Step(people, now, 20, grant)
+		t.Equal(event.Snapshot(starter), "")
+		t.Equal((people.Get(5) ?? starter).drive.emberWard, 1)
+		if let .Err(e) = event.Start(starter, now) {
+			t.Fail(e.ToString())
+		}
+		event.Step(people, now + play.RITUAL_MS, 20, grant)
+		t.Equal(rewards.Len(), 3)
+		t.Assert(!event.state.Active(now + play.RITUAL_MS) && !event.Helped(starter), "timeout resets contributions")
+	}
+}
+
+@Test
+fun TestWindlightEquipment(t: ^testing.Test) {
+	let field = PlayField.New()
+	let players: Map[I64, ZonePlayer] = [:]
+	let p = Hunter(12, 1120, 1140)
+	players.Set(12, p)
+	var fresh = CombatStatsFromPower(2, 210)
+	fresh.runes = 1
+	field.Equip(2, 12, fresh)
+	field.ApplyEquipment(players)
+	t.Equal((players.Get(12) ?? p).stats.runes, 0)
+	field.Equip(1, 12, fresh)
+	(*p.drive).transit = true
+	field.ApplyEquipment(players)
+	t.Equal((players.Get(12) ?? p).stats.runes, 0)
+	(*p.drive).transit = false
+	field.ApplyEquipment(players)
+	let equipped = players.Get(12) ?? p
+	t.Equal(equipped.stats.atk, 57)
+	t.Equal(equipped.stats.runes, 1)
+	t.Equal(equipped.hp, p.hp)
+	fresh.runes = 3
+	field.Equip(1, 12, fresh)
+	fresh.runes = 1
+	field.Equip(1, 12, fresh)
+	field.ApplyEquipment(players)
+	t.Equal((players.Get(12) ?? p).stats.runes, 3)
+}

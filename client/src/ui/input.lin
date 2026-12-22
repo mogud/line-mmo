@@ -18,6 +18,7 @@ pub struct Hud {
 	pub typing: Bool = false
 	pub typed: List[String]
 	pub item: I64 = 0
+	pub selection: I64 = 1001
 	pub hover: I64 = 0
 	pub hoveredAt: I64 = 0
 	pub lastRoom: I64 = 0
@@ -25,6 +26,7 @@ pub struct Hud {
 	destY: I64 = 0
 	chase: I64 = 0
 	hunt: I64 = 0
+	ember: I64 = -1
 }
 
 def Hud {
@@ -41,7 +43,10 @@ def Hud {
 		if self.panel == "help" {
 			self.CancelWalk(g)
 		}
-		if self.panel == "bag" {
+		if self.panel == "bag" || self.panel == "forge" || self.panel == "quest" {
+			if (*g).World() {
+				self.selection = g.scene
+			}
 			(*g).Refresh()
 		}
 		if self.panel == "ranks" {
@@ -55,6 +60,7 @@ def Hud {
 
 	fun CancelWalk(var self, g: ^game.Session) {
 		self.hunt = 0
+		self.ember = -1
 		if self.navigate {
 			(*g).marker = false
 		}
@@ -65,6 +71,7 @@ def Hud {
 
 	pub fun Mark(var self, g: ^game.Session, x: I64, y: I64, walk: Bool) {
 		self.hunt = 0
+		self.ember = -1
 		let goal = play.WalkablePoint(x, y)
 		(*g).marker = true
 		(*g).markerX = goal.x
@@ -91,6 +98,7 @@ def Hud {
 	pub fun Track(var self, g: ^game.Session, id: I64) {
 		if !(*g).World() || id == g.pid || !(*g).Grouped(id) { return }
 		self.hunt = 0
+		self.ember = -1
 		let stop = self.navigate && self.buddy == id
 		self.buddy = if stop { 0 } else { id }
 		self.navigate = !stop
@@ -122,6 +130,14 @@ def Hud {
 	pub fun Follow(var self, g: ^game.Session) {
 		var dx = 0
 		var dy = 0
+		// A fellow traveler may finish this ember while we are en route.
+		if self.navigate && self.ember >= 0 {
+			if !(*g).Gathering() {
+				self.CancelWalk(g)
+			} else if g.ritual.charge[self.ember] == play.KINDLE_MS {
+				self.Tend(g, (*g).NextEmber())
+			}
+		}
 		if self.navigate || self.chase != 0 {
 			if self.navigate && self.hunt != 0 {
 				if let .Some(a) = g.people.Get(play.EliteId(self.hunt)) {
@@ -238,7 +254,7 @@ def Hud {
 		if c.Over(c.w / 2 - 205, c.h - 118, 410, 118) || c.Over(0, 0, 326, 224) || c.Over(c.w - 297, c.h - 95, 297, 95) {
 			return true
 		}
-		if c.Over(0, c.h - 100, 280, 100) || c.Over(c.w - 222, 0, 222, 248) {
+		if c.Over(0, c.h - 100, 297, 100) || c.Over(c.w - 222, 0, 222, 248) {
 			return true
 		}
 		if c.Over(c.w - 202, 243, 182, 65) && (*g).World() && (g.marker || self.Suggestion(g) >= 0) {
@@ -297,6 +313,9 @@ def Hud {
 		}
 		if rl.IsKeyPressed(raylib.KEY_J) {
 			self.Toggle(g, "quest")
+		}
+		if rl.IsKeyPressed(raylib.KEY_G) && (*g).World() {
+			self.Toggle(g, "forge")
 		}
 		if rl.IsKeyPressed(raylib.KEY_M) && (*g).World() {
 			self.Toggle(g, "map")
@@ -392,6 +411,9 @@ def Hud {
 		if self.panel != "" || self.typing {
 			(*g).Move(0, 0, false)
 			return
+		}
+		if rl.IsKeyPressed(raylib.KEY_T) && (*g).Gathering() {
+			self.Tend(g, (*g).NextEmber())
 		}
 		if rl.IsKeyPressed(raylib.KEY_F) && (*g).World() {
 			self.CancelWalk(g)

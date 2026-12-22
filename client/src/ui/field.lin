@@ -10,6 +10,39 @@ fun Tracker(c: engine.Canvas, g: ^game.Session) {
 	let y = 134
 	c.Box(x, y, 233, 82, engine.Alpha(0x081824, 182))
 	c.Box(x, y, 3, 82, 0xd9af60)
+	if (*g).Gathering() {
+		c.Text("四境聚火   " + TimeLabel(g.ritual.endAt - (*g).Clock()), x + 15, y + 9, 20, GOLD)
+		Key(c, x + 193, y + 11, 25, "T")
+		c.Text("追踪下一处火种", x + 15, y + 44, 18, IVORY)
+		c.Right(g.ritual.Lit().ToString() + " / 3", x + 215, y + 44, 18, TEAL)
+		return
+	}
+	let bit = play.RegionBit(g.scene)
+	let readyToClaim = g.completed & bit != 0 && g.redeemed & bit == 0
+	let smith = (*g).CanForge(g.scene)
+	if readyToClaim || smith || g.contracts & bit != 0 && g.runes & bit == 0 && (g.quest < g.goal || g.claimed) {
+		c.Text("守灯 · " + play.Insignia(g.scene), x + 15, y + 9, 21, GOLD)
+		Key(c, x + 193, y + 11, 25, if smith { "G" } else { "J" })
+		let tip = if smith {
+			"材料齐备，锻造剑印"
+		} else if readyToClaim {
+			"领取守灯奖励"
+		} else if g.redeemed & bit != 0 {
+			"挑战精英收集晶石"
+		} else {
+			"前往" + game.SiteName(play.Light(g.scene)) + "聚火"
+		}
+		c.Text(tip, x + 15, y + 44, 18, if smith || readyToClaim { TEAL } else { IVORY })
+		return
+	}
+	if g.claimed && play.LightCount(g.journal) == 4 {
+		let rank = play.RuneCount(g.runes)
+		c.Text(if rank == 4 { "四境归一" } else { "四境守灯" }, x + 15, y + 9, 21, GOLD)
+		Key(c, x + 193, y + 11, 25, "J")
+		c.Text(if rank == 4 { "剑印已集齐" } else { "锻造剑印" }, x + 15, y + 44, 18, IVORY)
+		c.Right(rank.ToString() + " / 4", x + 215, y + 44, 18, TEAL)
+		return
+	}
 	c.Text(if g.claimed { "四方风灯" } else { "巡林委托" }, x + 15, y + 9, 21, GOLD)
 	Key(c, x + 193, y + 11, 25, "J")
 	let ready = g.quest >= g.goal
@@ -58,6 +91,18 @@ fun MiniMap(c: engine.Canvas, g: ^game.Session) {
 	}
 	let px = u + ((*g).X() - left) * size / (2 * radius)
 	let py = v + ((*g).Y() - top) * size / (2 * radius)
+	if (*g).Gathering() {
+		for k in [0, 1, 2] {
+			let p = play.Ember(g.scene, k)
+			let tx = u + (p.x - left) * size / (2 * radius)
+			let ty = v + (p.y - top) * size / (2 * radius)
+			if tx <= u + 6 || tx >= u + size - 6 || ty <= v + 6 || ty >= v + size - 22 {
+				continue
+			}
+			Gem(c, tx, ty, 7, DARK)
+			Gem(c, tx, ty, 5, if g.ritual.charge[k] == play.KINDLE_MS { TEAL } else { GOLD })
+		}
+	}
 	for a in g.people.Values() {
 		let tx = u + (a.raw.x - left) * size / (2 * radius)
 		let ty = v + (a.raw.y - top) * size / (2 * radius)
@@ -102,6 +147,10 @@ fun Team(c: engine.Canvas, g: ^game.Session, buddy: I64) {
 }
 
 fun Regions(c: engine.Canvas, g: ^game.Session) {
+	if g.ritual.endAt != 0 && play.NearLight(g.scene, (*g).X(), (*g).Y()) {
+		GatheringCard(c, g)
+		return
+	}
 	if g.lootUntil > g.now {
 		let x = c.w / 2 - 186
 		let y = 26 - math.MaxI64(0, (g.lootUntil - g.now - 3660) / 12)
@@ -148,16 +197,14 @@ fun Regions(c: engine.Canvas, g: ^game.Session) {
 	c.Center(s, x + 19, 33, 31, engine.Alpha(IVORY, a))
 }
 
-fun Facts(c: engine.Canvas, g: ^game.Session) {
-	var text = "F1  操作指引"
-	if (*g).World() && g.now - g.boundAt < 11500 && g.kills == 0 {
-		text = "WASD  移动     左键  追击     F1  指引"
-	} else if (*g).Instance() {
-		text = "空格  闪避     R  治疗护盾"
-	}
-	let y = c.h - 51
-	c.Box(20, y, c.Measure(text, 17) + 28, 33, engine.Alpha(DARK, 188))
-	c.Text(text, 34, y + 7, 17, IVORY)
+fun Shortcut(c: engine.Canvas, x: I64, key: String, label: String, enabled: Bool) -> Bool {
+	let y = c.h - 58
+	let over = enabled && c.Over(x, y, 88, 39)
+	c.Box(x, y, 88, 39, engine.Alpha(if over { 0x31535d } else { 0x0d1e2b }, 231))
+	c.Border(x, y, 88, 39, if over { GOLD } else { 0x7c704f })
+	Key(c, x + 6, y + 9, 30, key)
+	c.Text(label, x + 42, y + 10, 17, IVORY)
+	over && c.click
 }
 
 def Hud {
@@ -172,6 +219,14 @@ def Hud {
 	}
 
 	fun Destination(self, g: ^game.Session) -> String {
+		if (*g).Gathering() {
+			for k in [0, 1, 2] {
+				let p = play.Ember(g.scene, k)
+				if p.x == g.markerX && p.y == g.markerY {
+					return "火种 " + (k + 1).ToString()
+				}
+			}
+		}
 		if self.navigate && self.hunt != 0 {
 			return "精英" + view.MonsterName(self.hunt - 1000)
 		}
@@ -237,29 +292,41 @@ def Hud {
 					self.Toggle(g, "map")
 				}
 				if c.Over(21, 134, 233, 82) {
-					self.Toggle(g, "quest")
+					if (*g).Gathering() {
+						self.Tend(g, (*g).NextEmber())
+					} else {
+						self.Toggle(g, if (*g).CanForge(g.scene) { "forge" } else { "quest" })
+					}
 				}
 			}
 		}
 		Team(c, g, if self.navigate { self.buddy } else { 0 })
-		Facts(c, g)
-		if enabled && c.click && c.Over(20, c.h - 51, 259, 33) {
-			self.Toggle(g, "help")
-		}
-		let labels = ["行囊", "小队", "指引"]
-		let keys = ["B", "P", "F1"]
-		let panels = ["bag", "party", "help"]
-		for i in [0, 1, 2] {
-			let x = c.w - 297 + i * 94
-			let y = c.h - 58
-			let over = c.Over(x, y, 88, 39)
-			c.Box(x, y, 88, 39, engine.Alpha(if over { 0x31535d } else { 0x0d1e2b }, 231))
-			c.Border(x, y, 88, 39, if over { GOLD } else { 0x7c704f })
-			Key(c, x + 6, y + 9, 30, keys[i])
-			c.Text(labels[i], x + 42, y + 10, 17, IVORY)
-			if over && c.click && enabled {
-				self.Toggle(g, panels[i])
+		if (*g).World() {
+			if Shortcut(c, 20, "J", "委托", enabled) {
+				self.Toggle(g, "quest")
 			}
+			if Shortcut(c, 114, "G", "锻造", enabled) {
+				self.Toggle(g, "forge")
+			}
+			if Shortcut(c, 208, "M", "行图", enabled) {
+				self.Toggle(g, "map")
+			}
+			if enabled && g.now - g.boundAt < 11500 && g.kills == 0 && g.chatUntil <= g.now {
+				c.Box(20, c.h - 98, 276, 32, engine.Alpha(DARK, 188))
+				c.Center("WASD  移动      左键  追击", 158, c.h - 92, 17, IVORY)
+			}
+		} else {
+			c.Box(20, c.h - 51, 244, 33, engine.Alpha(DARK, 188))
+			c.Text("空格  闪避     R  治疗护盾", 34, c.h - 44, 17, IVORY)
+		}
+		if Shortcut(c, c.w - 297, "B", "行囊", enabled) {
+			self.Toggle(g, "bag")
+		}
+		if Shortcut(c, c.w - 203, "P", "小队", enabled) {
+			self.Toggle(g, "party")
+		}
+		if Shortcut(c, c.w - 109, "F1", "指引", enabled) {
+			self.Toggle(g, "help")
 		}
 		if (*g).AtGate() && !self.minimal && g.invite == 0 && enabled {
 			let leader = g.party == 0 || g.leader == g.pid
@@ -274,8 +341,8 @@ def Hud {
 				(*g).Challenge()
 			}
 		}
-		if enabled && g.invite == 0 && (*g).Site() >= 0 {
-			let text = if play.IsLight((*g).Site()) { "F    阅读风灯铭文" } else { "F    与守灯人交谈" }
+		if enabled && g.invite == 0 && (*g).Site() >= 0 && !((*g).Gathering() && play.IsLight((*g).Site())) {
+			let text = if play.IsLight((*g).Site()) { "F    风灯铭文与聚火" } else { "F    与守灯人交谈" }
 			if Button(c, c.w / 2 - 126, c.h - 157, 252, 41, text, true) {
 				self.Visit(g)
 			}

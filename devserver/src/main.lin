@@ -6,8 +6,12 @@ import std.time
 
 fun Main() {
 	var idle = false
+	var directory = ""
 	var port = play.PLAY_PORT
 	for a in os.Args() {
+		if a == "--save" {
+			directory = "saves"
+		}
 		if a == "--idle" {
 			idle = true
 		}
@@ -15,7 +19,7 @@ fun Main() {
 			port = I64.Parse(a.Slice(7, a.Len())) ?? port
 		}
 	}
-	let srv = match server.DesktopServer.Start(port) {
+	let srv = match server.DesktopServer.Open(port, directory) {
 		.Ok(v) => v
 		.Err(e) => {
 			Println("Could not start local game server: " + e.ToString())
@@ -25,10 +29,12 @@ fun Main() {
 	defer {
 		srv.Close()
 	}
-	Println("Stoneward | 127.0.0.1:" + srv.Port().ToString() + " | 2 scene hosts, 4 zones, in-memory")
+	let mode = if directory == "" { "in-memory" } else { "local saves" }
+	Println("Stoneward | 127.0.0.1:" + srv.Port().ToString() + " | 2 scene hosts, 4 zones, " + mode)
 	var last = time.NowNanos()
 	for true {
 		time.SleepMillis(500)
+		srv.Checkpoint()
 		if srv.Active() {
 			last = time.NowNanos()
 		}

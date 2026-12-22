@@ -2,6 +2,7 @@
 
 import line.core
 import line_mmo.protocol
+import mmo_shared as play
 import std.json
 
 pub const KIND_ACCOUNT: String = "account"
@@ -281,6 +282,23 @@ pub fun RemoveBagItem(bag: Bag, itemId: I64, count: I64) -> Bag ! core.Error {
 }
 
 pub fun QuestTemplate(questId: I64) -> ?QuestEntry {
+	let zone = questId + 900
+	if play.Region(zone) {
+		return .Some(QuestEntry{
+			questId: questId
+			title: "守灯 · " + play.Insignia(zone)
+			targetCount: 1
+			progress: 0
+			completed: false
+			rewarded: false
+			rewardExp: play.CONTRACT_EXP
+			rewardGold: play.CONTRACT_GOLD
+			rewardItemId: play.Seal(zone)
+			rewardItemName: play.Insignia(zone) + "灯芯"
+			rewardItemCount: 1
+			rewardItemPower: 0
+		})
+	}
 	if questId == 1 {
 		return .Some(QuestEntry{
 			questId: 1

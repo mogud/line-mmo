@@ -60,8 +60,7 @@ def Session {
 		self.skillAt = self.now
 		self.cooldown[skill - 1] = self.now + Recovery(skill)
 		self.lockUntil = self.now + (if skill == 1 { 335 } else { 443 })
-		(*self.me).action = skill
-		(*self.me).swing = self.now
+		(*self.me).Swing(skill, self.now)
 		self.Cue(match skill {
 			1 => "slash"
 			2 => "heavy"
@@ -98,6 +97,8 @@ def Session {
 		let damage = protocol.OptInt(obj, "dmg", 0)
 		let heal = protocol.OptInt(obj, "healed", -1)
 		let blocked = protocol.OptInt(obj, "absorbed", 0)
+		let skill = protocol.OptInt(obj, "skillId", 0)
+		let bleed = Flag(obj, "bleed")
 		let crit = match *obj.Get("crit") {
 			.Bool(b) => b
 			_ => false
@@ -120,7 +121,26 @@ def Session {
 		}
 		if heal >= 0 {
 			(*a).raw.shield = protocol.OptInt(obj, "shieldHp", 0)
-			self.Place("heal", x, y, heal, 1050)
+			if source != target && self.people.Has(source) {
+				self.effects.Push(Effect{
+					kind: "link"
+					x: x
+					y: y
+					at: self.now
+					amount: source
+					face: target
+					duration: 460
+				})
+			}
+			self.effects.Push(Effect{
+				kind: "heal"
+				x: x
+				y: y
+				at: self.now
+				amount: heal
+				face: target
+				duration: 1050
+			})
 			return
 		}
 		if blocked > 0 {
@@ -147,9 +167,13 @@ def Session {
 			}
 		} else {
 			let mine = source == self.pid
+			if skill == 2 && !bleed {
+				self.Place("fracture", x, y, 0, 565)
+			}
 			let side = if mine { 1 } else { -1 }
 			let top = y - (if a.raw.kind == 9 { 22 } else { 0 })
 			self.effects.Push(Effect{
+				bleed: bleed
 				kind: if crit {
 					"crit"
 				} else if mine {
@@ -165,9 +189,9 @@ def Session {
 				lane: DamageLane(self.effects, self.now, x, top, side)
 				duration: if crit { 885 } else { 690 }
 			})
-			if source == self.pid {
+			if source == self.pid && !bleed {
 				self.Cue(if crit { "critical" } else { "impact" })
-				if self.lastSkill == 2 && self.now - self.skillAt < 160 {
+				if skill == 2 {
 					self.shake = self.now + 82
 				}
 			}

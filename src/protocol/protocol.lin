@@ -20,6 +20,7 @@ pub const CMD_GM_LEVEL_UP: String = "gm_level_up"
 
 pub const CMD_BAG_USE_ITEM: String = "bag_use_item"
 pub const CMD_BAG_REMOVE_ITEM: String = "bag_remove_item"
+pub const CMD_FORGE_RUNE: String = "forge_rune"
 
 pub const CMD_QUEST_ACCEPT: String = "quest_accept"
 pub const CMD_QUEST_PROGRESS: String = "quest_progress"
@@ -46,6 +47,7 @@ pub const CMD_MATCH_PVP_CANCEL: String = "match_pvp_cancel"
 
 // --- M2 Settlement PlayerEvents ---
 pub const EVT_WORLD_MONSTER_KILL: String = "evt_world_monster_kill"
+pub const EVT_WINDLIGHT: String = "evt_windlight"
 pub const EVT_PVE_BOSS_CLEAR: String = "evt_pve_boss_clear"
 pub const EVT_PVP_MATCH_RESULT: String = "evt_pvp_match_result"
 

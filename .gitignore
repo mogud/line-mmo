@@ -3,3 +3,4 @@
 *.out
 *.folded
 /dist/
+/saves/

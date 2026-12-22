@@ -1,0 +1,90 @@
+//! The scene reports a successful contribution. Only the character's realm
+//! records it, grants the one-time contract reward and pays for the rune.
+
+import line.core
+import line_mmo.domain
+import line_mmo.protocol
+import mmo_shared as play
+import std.json
+
+fun WithWindlights(base: core.LogicRegistry, realmId: I64, hub: ChatHub) -> core.LogicRegistry ! core.Error {
+	var reg = base
+	let charCodec = domain.CharacterCodec()
+	let questCodec = domain.QuestStateCodec()
+	let bagCodec = domain.BagCodec()
+	try reg.RegisterEvent(core.EventSpec{
+		name: protocol.EVT_WINDLIGHT
+		participants: (pid, _) => .Ok([try domain.CharacterKey(realmId, pid), try domain.QuestsKey(realmId, pid)])
+		handle: (ctx, pid, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let zone = try protocol.ReqInt(obj, "windlight")
+			if !play.Region(zone) {
+				return .Err(core.Error.Invalid("windlight-zone", "unknown windlight"))
+			}
+			let id = play.Contract(zone)
+			let rk = try domain.RealmPlayerKeyId(realmId, pid)
+			if let .None = try ctx.Load(charCodec, rk) {
+				return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			let qs = match try ctx.Load(questCodec, rk) {
+				.Some(q) => q
+				.None => domain.QuestState{ quests: [] }
+			}
+			var entry = match domain.QuestTemplate(id) {
+				.Some(q) => q
+				.None => return .Err(core.Error.Invalid("unknown-quest", "contract missing"))
+			}
+			let next: List[domain.QuestEntry] = []
+			for q in qs.quests {
+				if q.questId != id {
+					next.Push(q)
+				} else if q.completed || q.rewarded {
+					return .Err(core.Error.Rejected("already-lit", "contract already completed"))
+				}
+			}
+			entry.progress = entry.targetCount
+			entry.completed = true
+			next.Push(entry)
+			try ctx.Save(questCodec, rk, domain.QuestState{ quests: next })
+			.Ok(.())
+		}
+	})
+	try reg.RegisterCommand(core.CommandSpec{
+		name: protocol.CMD_FORGE_RUNE
+		participants: (pid, _) => .Ok([try domain.CharacterKey(realmId, pid), try domain.BagKey(realmId, pid)])
+		handle: (ctx, pid, payload) => {
+			let obj = try protocol.ParseObject(payload)
+			let zone = try protocol.ReqInt(obj, "zone")
+			if !play.Region(zone) {
+				return .Err(core.Error.Rejected("rune-zone", "unknown rune"))
+			}
+			let rk = try domain.RealmPlayerKeyId(realmId, pid)
+			var ch = match try ctx.Load(charCodec, rk) {
+				.Some(c) => c
+				.None => return .Err(core.Error.Rejected("character-not-found", "character missing"))
+			}
+			var bag = match try ctx.Load(bagCodec, rk) {
+				.Some(b) => b
+				.None => return .Err(core.Error.Rejected("bag-not-found", "bag missing"))
+			}
+			for item in bag.items {
+				if item.itemId == play.Rune(zone) {
+					return .Err(core.Error.Rejected("already-forged", "rune already forged"))
+				}
+			}
+			if ch.gold < play.FORGE_GOLD {
+				return .Err(core.Error.Rejected("forge-gold", "not enough gold"))
+			}
+			bag = try domain.RemoveBagItem(bag, play.Seal(zone), 1)
+			bag = try domain.RemoveBagItem(bag, play.Ore(zone), play.FORGE_ORE)
+			bag = domain.AddBagItem(bag, play.Rune(zone), play.Insignia(zone) + "剑印", 1, play.RUNE_POWER)
+			ch.gold -= play.FORGE_GOLD
+			ch.power = domain.CalculatePower(ch.level, bag)
+			try ctx.Save(bagCodec, rk, bag)
+			try ctx.Save(charCodec, rk, ch)
+			try EmitLeaderboardUpdate(ctx, hub, realmId, ch)
+			.Ok(json.JsonValue.Obj([protocol.JInt("zone", zone), protocol.JInt("power", ch.power), protocol.JInt("gold", ch.gold)]).Stringify())
+		}
+	})
+	.Ok(reg)
+}

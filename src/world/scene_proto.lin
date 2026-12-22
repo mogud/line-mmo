@@ -124,7 +124,7 @@ pub fun ParseSceneInput(payload: String) -> SceneInput ! core.Error {
 fun ParsePlayerInput(payload: String, playable: Bool) -> SceneInput ! core.Error {
 	let obj = try ParseJsonObj(payload)
 	let op = JsonGetStr(obj, "op")
-	if op != "move" && op != "cast" && op != "respawn" && !(playable && (op == "walk" || op == "dash")) {
+	if op != "move" && op != "cast" && op != "respawn" && !(playable && (op == "walk" || op == "dash" || op == "kindle")) {
 		return .Err(core.Error.Invalid("scene-op", "unsupported op: " + op))
 	}
 	.Ok(SceneInput{
@@ -156,8 +156,13 @@ pub fun EncodeIntListJson(nums: List[I64]) -> String {
 }
 
 pub fun EncodeCombatEvent(actorId: I64, targetId: I64, skillId: I64, dmg: I64, crit: Bool, absorbed: I64, targetHp: I64) -> String {
+	EncodeImpact(actorId, targetId, skillId, dmg, crit, absorbed, targetHp, false)
+}
+
+fun EncodeImpact(actorId: I64, targetId: I64, skillId: I64, dmg: I64, crit: Bool, absorbed: I64, targetHp: I64, bleed: Bool) -> String {
 	let critStr = if crit { "true" } else { "false" }
-	"{\"op\":\"combat_event\",\"actorId\":" + actorId.ToString() + ",\"targetId\":" + targetId.ToString() + ",\"skillId\":" + skillId.ToString() + ",\"dmg\":" + dmg.ToString() + ",\"crit\":" + critStr + ",\"absorbed\":" + absorbed.ToString() + ",\"targetHp\":" + targetHp.ToString() + "}"
+	let extra = if bleed { ",\"bleed\":true" } else { "" }
+	"{\"op\":\"combat_event\",\"actorId\":" + actorId.ToString() + ",\"targetId\":" + targetId.ToString() + ",\"skillId\":" + skillId.ToString() + ",\"dmg\":" + dmg.ToString() + ",\"crit\":" + critStr + ",\"absorbed\":" + absorbed.ToString() + ",\"targetHp\":" + targetHp.ToString() + extra + "}"
 }
 
 pub fun EncodeHealEvent(actorId: I64, targetId: I64, skillId: I64, healed: I64, shieldHp: I64, targetHp: I64) -> String {

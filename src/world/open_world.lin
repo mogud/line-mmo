@@ -79,6 +79,7 @@ pub struct NeighborZoneLink {
 /// Configuration for a single seamless open-world zone.
 pub struct OpenWorldZoneConfig {
 	pub field: ?PlayField = .None
+	pub onWindlight: ?((I64, I64, I64) -> Unit) = .None
 	pub roomId: I64
 	pub minX: I64
 	pub maxX: I64
@@ -263,6 +264,7 @@ def OpenWorldZone {
 		let players: Map[I64, ZonePlayer] = [:]
 		let ghosts: Map[I64, GhostEntity] = [:]
 		let monsters: Map[I64, LiveMonster] = [:]
+		let fires = box Windlight.New(self.cfg.roomId)
 		let playable = match self.cfg.field {
 			.Some(_) => true
 			.None => false
@@ -608,7 +610,7 @@ def OpenWorldZone {
 				if let .Some(field) = self.cfg.field {
 					field.Publish(self.cfg.roomId, players, monsters)
 					let rows = field.Nearby(zp, self.cfg.roomId)
-					return .Ok((*zp.drive).Snapshot(*nowMs, zp.effects, rows, ""))
+					return .Ok((*zp.drive).Snapshot(*nowMs, zp.effects, rows, (*fires).Snapshot(zp) + field.Signals(*fires, *nowMs)))
 				}
 				let visibleNeighbors = (*aoi).Neighbors(pid)
 				let snap = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + entry.x.ToString() + ",\"y\":" + entry.y.ToString() + ",\"hp\":" + entry.hp.ToString() + ",\"maxHp\":" + entry.stats.maxHp.ToString() + ",\"atk\":" + entry.stats.atk.ToString() + ",\"neighbors\":" + EncodeIntListJson(visibleNeighbors) + "}"
@@ -688,6 +690,10 @@ def OpenWorldZone {
 				if playable {
 					try (*zp.drive).Input(inp, curNow, seq)
 					if inp.op == "walk" || inp.op == "dash" { return .Ok(.None) }
+					if inp.op == "kindle" {
+						try (*fires).Start(zp, curNow)
+						return .Ok(.None)
+					}
 				}
 				if inp.op == "move" {
 					let maxStep = if zp.stats.moveSpeed > 0 { zp.stats.moveSpeed * 2 } else { 160 }
@@ -927,7 +933,7 @@ def OpenWorldZone {
 						let te = TickEffects(m.hp, m.effects, elapsedMs)
 						if te.bleedTicked {
 							m.hp = te.remainingHp
-							let bleedBody = EncodeCombatEvent(te.bleedSourceId, m.cfg.id, SKILL_HEAVY_STUN, te.hpLost, false, te.absorbed, te.remainingHp)
+							let bleedBody = EncodeImpact(te.bleedSourceId, m.cfg.id, SKILL_HEAVY_STUN, te.hpLost, false, te.absorbed, te.remainingHp, playable)
 							let near = filterRealPlayers((*aoi).QueryArea(m.x, m.y))
 							if near.Len() > 0 {
 								self.cfg.pushFn(near, "combat_event", bleedBody)
@@ -1074,13 +1080,16 @@ def OpenWorldZone {
 					}
 				}
 				if let .Some(field) = self.cfg.field {
+					(*fires).Step(players, elapsedMs, deltaMs, self.cfg.onWindlight)
 					if elapsedMs >= *nextFrame {
 						*nextFrame = elapsedMs + play.SNAPSHOT_MS
+						field.ApplyEquipment(players)
 						field.Publish(self.cfg.roomId, players, monsters)
+						let signals = field.Signals(*fires, elapsedMs)
 						for p in players.Values() {
 							if (*p.drive).transit { continue }
 							let rows = field.Nearby(p, self.cfg.roomId)
-							self.cfg.pushFn([p.playerId], play.SNAPSHOT, (*p.drive).Snapshot(elapsedMs, p.effects, rows, ""))
+							self.cfg.pushFn([p.playerId], play.SNAPSHOT, (*p.drive).Snapshot(elapsedMs, p.effects, rows, (*fires).Snapshot(p) + signals))
 						}
 					}
 				}

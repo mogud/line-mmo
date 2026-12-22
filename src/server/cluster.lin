@@ -135,6 +135,8 @@ type DynamicRoomFactory = (runtime.SceneHost, runtime.RoomReservation) -> core.R
 /// Complete multi-realm M1+M2.6 dual-channel MMO cluster.
 pub struct MmoCluster {
 	pub mode: BackendMode
+	playable: Bool
+	field: ?world.PlayField
 	pub store: runtime.Store
 	pub coord: runtime.Coordinator
 	pub chatHub: logic.ChatHub
@@ -161,13 +163,30 @@ fun ClientHostForBind(bindHost: String) -> String {
 	bindHost
 }
 
-fun LoadCombatStats(store: runtime.Store, realmId: I64, playerId: I64) -> world.CombatStats {
+fun LoadCombatStats(store: runtime.Store, realmId: I64, playerId: I64, playable: Bool) -> world.CombatStats {
 	if let .Ok(key) = domain.CharacterKey(realmId, playerId) {
-		if let .Ok(snaps) = store.ReadEntities([key]) {
-			if snaps.Len() == 1 && snaps[0].exists {
+		let keys = [key]
+		if playable {
+			if let .Ok(bagKey) = domain.BagKey(realmId, playerId) {
+				keys.Push(bagKey)
+			}
+		}
+		if let .Ok(snaps) = store.ReadEntities(keys) {
+			if snaps.Len() > 0 && snaps[0].exists {
 				let codec = domain.CharacterCodec()
 				if let .Ok(ch) = codec.decode(snaps[0].data) {
-					return world.CombatStatsFromPower(ch.level, ch.power)
+					var result = world.CombatStatsFromPower(ch.level, ch.power)
+					if snaps.Len() == 2 && snaps[1].exists {
+						let bagCodec = domain.BagCodec()
+						if let .Ok(bag) = bagCodec.decode(snaps[1].data) {
+							for item in bag.items {
+								if item.count > 0 {
+									result.runes = result.runes | play.RegionBit(item.itemId + 300)
+								}
+							}
+						}
+					}
+					return result
 				}
 			}
 		}
@@ -240,7 +259,7 @@ def MmoCluster {
 
 		var idx = 0
 		for realmId in cfg.realmIds {
-			var reg = match logic.BuildMmoRegistryWithMatchmaker(realmId, chatHub, matchmaker) {
+			var reg = match logic.BuildRealmRegistry(realmId, chatHub, matchmaker, cfg.playable) {
 				.Ok(r) => r
 				.Err(e) => {
 					ShutdownRealms(realms, realmOrder, store, coord)
@@ -249,6 +268,23 @@ def MmoCluster {
 			}
 			if cfg.playable {
 				let rid = realmId
+				// After the command receipt, reload committed equipment. An
+				// action carries no item IDs, stats or other client assertions.
+				if let .Err(e) = reg.RegisterAction(core.ActionSpec{
+					name: play.EQUIP
+					handle: (pid, _) => {
+						if let .None = chatHub.GetOnlineMember(rid, pid) {
+							return .Err(core.Error.Rejected("no-character", "select a character first"))
+						}
+						if let .Some(live) = field {
+							live.Equip(rid, pid, LoadCombatStats(store, rid, pid, true))
+						}
+						.Ok("{}")
+					}
+				}) {
+					ShutdownRealms(realms, realmOrder, store, coord)
+					return .Err(e)
+				}
 				if let .Err(e) = reg.RegisterAction(core.ActionSpec{
 					name: play.ENTER_WORLD
 					handle: (pid, _) => {
@@ -360,6 +396,7 @@ def MmoCluster {
 			dispatchRealmEvent(ev.realmId, ev.playerId, protocol.EVT_WORLD_MONSTER_KILL, body)
 		}
 		let onZoneEnter: ?((I64, I64, I64) -> Unit) = .Some((rid, pid, zoneRoomId) => { chatHub.SetZone(rid, pid, zoneRoomId) })
+		let onWindlight: ?((I64, I64, I64) -> Unit) = .Some((rid, pid, zone) => { dispatchRealmEvent(rid, pid, protocol.EVT_WINDLIGHT, "{\"windlight\":" + zone.ToString() + "}") })
 
 		// West runs on host A, east on B. The desktop profile uses the
 		// extended map without changing the original bot/test coordinates.
@@ -402,6 +439,7 @@ def MmoCluster {
 				false
 			}
 			onZoneEnter: onZoneEnter
+			onWindlight: onWindlight
 		})
 
 		let zoneNE = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
@@ -439,6 +477,7 @@ def MmoCluster {
 				false
 			}
 			onZoneEnter: onZoneEnter
+			onWindlight: onWindlight
 		})
 
 		let zoneSW = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
@@ -476,6 +515,7 @@ def MmoCluster {
 				false
 			}
 			onZoneEnter: onZoneEnter
+			onWindlight: onWindlight
 		})
 
 		let zoneSE = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
@@ -513,6 +553,7 @@ def MmoCluster {
 				false
 			}
 			onZoneEnter: onZoneEnter
+			onWindlight: onWindlight
 		})
 
 		let clientHost = ClientHostForBind(cfg.bindHost)
@@ -680,7 +721,7 @@ def MmoCluster {
 			let fac: DynamicRoomFactory = if mf.mode == "pve" {
 				let parts: List[world.ParticipantRef] = []
 				for p in mf.players {
-					let stats = LoadCombatStats(store, p.realmId, p.playerId)
+					let stats = LoadCombatStats(store, p.realmId, p.playerId, cfg.playable)
 					parts.Push(world.ParticipantRef.WithStats(p.realmId, p.playerId, stats))
 				}
 				(host, res) => {
@@ -713,7 +754,7 @@ def MmoCluster {
 			} else {
 				let parts: List[world.PvpParticipant] = []
 				for p in mf.players {
-					let stats = LoadCombatStats(store, p.realmId, p.playerId)
+					let stats = LoadCombatStats(store, p.realmId, p.playerId, cfg.playable)
 					parts.Push(world.PvpParticipant.New(p.realmId, p.playerId, p.team, stats))
 				}
 				(host, res) => {
@@ -783,6 +824,8 @@ def MmoCluster {
 
 		let cluster = MmoCluster{
 			mode: cfg.mode
+			playable: cfg.playable
+			field: field
 			store: store
 			coord: coord
 			chatHub: chatHub
@@ -867,7 +910,7 @@ def MmoCluster {
 
 	/// Loads server-authoritative `CombatStats` for `(realmId, playerId)` from `Store`.
 	pub fun LoadPlayerCombatStats(self, realmId: I64, playerId: I64) -> world.CombatStats {
-		LoadCombatStats(self.store, realmId, playerId)
+		LoadCombatStats(self.store, realmId, playerId, self.playable)
 	}
 
 	/// Pre-registers `(playerId, realmId, x, y)` with server-authoritative `CombatStats`

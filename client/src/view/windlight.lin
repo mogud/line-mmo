@@ -1,0 +1,80 @@
+import mmo_client.engine
+import mmo_client.game
+import mmo_shared as play
+import std.strings
+
+// The painted ring is exactly the server's capture circle. Streams from
+// completed flames travel to the center rather than obscuring the player.
+fun Embers(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	if g.ritual.endAt == 0 && g.emberWard == 0 || !play.Region(g.scene) { return }
+	let t = g.now
+	let id = play.Light(g.scene)
+	let x = cam.Wx(play.SiteX(id))
+	let y = cam.Wy(play.SiteY(id))
+	if x < -640 || x > c.w + 640 || y < -560 || y > c.h + 560 { return }
+	let hue = Hue(g.scene)
+	let radius = cam.Size(play.EMBER_RADIUS)
+	let active = (*g).Gathering()
+	for k in [0, 1, 2] {
+		let p = play.Ember(g.scene, k)
+		let u = cam.Wx(p.x)
+		let v = cam.Wy(p.y)
+		let guarding = g.emberWard == k + 1 && !active
+		let charge = if guarding { play.KINDLE_MS } else { g.ritual.charge[k] }
+		let lit = charge == play.KINDLE_MS
+		if !lit && !active { continue }
+		let color = if lit { 0x64ffe4 } else { 0xffcf63 }
+		c.Dot(u, v, radius, engine.Alpha(0x0d2332, 132))
+		c.Dot(u, v, radius - 4, engine.Alpha(color, 30 + Wave(t + 57 * k, 1930, 12)))
+		c.Ring(u, v, radius + 2, 2, engine.Alpha(0x182636, 170))
+		c.Ring(u, v, radius, 2, color)
+		c.Ring(u, v, radius - 11, 1, engine.Alpha(color, 150))
+		for j in [0, 1, 2, 3] {
+			let a = t / 21 % 360 + j * 90
+			c.Arc(u, v, radius - 6, 2, a, a + 57, color)
+			Star(c, u + Wave(j, 4, radius), v + Wave(j + 1, 4, radius), 8, 0xfff6cf)
+		}
+		if guarding {
+			c.Glow(u, v, radius + 18, engine.Alpha(color, 78))
+			continue
+		}
+		if charge > 0 {
+			c.Arc(u, v, radius, 7, -90, -90 + charge * 360 / play.KINDLE_MS, 0xfff7c7)
+			c.Glow(u, v - 15, radius + 22, engine.Alpha(color, 50 + charge * 130 / play.KINDLE_MS))
+		}
+		for j in [0, 1, 2, 3, 4, 5, 6, 7] {
+			let d = (t / 9 + j * 17) % 136
+			let dx = if lit { u + (x - u) * d / 136 } else { u + Wave(t / 12 + j * 20, 160, radius - 6) }
+			let dy = if lit { v + (y - v) * d / 136 - Wave(d, 272, cam.Size(31)) } else { v - d * radius / 199 + Wave(t / 12 + j * 20 + 40, 160, radius / 2) }
+			c.Glow(dx, dy, 15, engine.Alpha(color, 113))
+			Star(c, dx, dy, 2 + d % 4, if lit { hue } else { 0xffffbe })
+		}
+		let h = v - cam.Size(12) + Wave(t + 317 * k, 1480, 6)
+		let size = cam.Size(28)
+		c.Glow(u, h, size, engine.Alpha(color, 203))
+		c.Tile(c.travelers, (if lit { 3 } else { 2 }) * 48, 240, 48, 48, u - size / 2, h - size / 2, size, size, engine.WHITE)
+	}
+}
+
+fun EmberLabels(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	if g.emberWard > 0 && !(*g).Gathering() && (*g).World() {
+		let p = play.Ember(g.scene, g.emberWard - 1)
+		let u = cam.Wx(p.x)
+		let v = cam.Wy(p.y) + cam.Size(play.EMBER_RADIUS) + 7
+		c.Box(u - 124, v, 248, 27, engine.Alpha(0x081824, 215))
+		c.Center("余火庇护    离圈或攻击后解除", u, v + 3, 17, 0x82f2d5)
+		return
+	}
+	if !(*g).Gathering() { return }
+	let radius = cam.Size(play.EMBER_RADIUS)
+	for k in [0, 1, 2] {
+		if g.ritual.charge[k] != 0 { continue }
+		let p = play.Ember(g.scene, k)
+		let u = cam.Wx(p.x)
+		let v = cam.Wy(p.y)
+		if u < 34 || u > c.w - 34 || v < 15 || v > c.h - 42 { continue }
+		let top = if v - radius < 145 { v + radius + 7 } else { v - radius - 31 }
+		c.Box(u - 34, top - 3, 68, 24, engine.Alpha(0x0c1b27, 204))
+		c.Center("火种 " + (k + 1).ToString(), u, top, 17, 0xffcf63)
+	}
+}

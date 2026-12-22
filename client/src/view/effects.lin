@@ -135,18 +135,35 @@ fun Impact(c: engine.Canvas, x: I64, y: I64, age: I64, crit: Bool) {
 
 fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 	for e in g.effects {
-		let x = cam.Wx(e.x)
-		let y = cam.Wy(e.y)
+		var x = cam.Wx(e.x)
+		var y = cam.Wy(e.y)
 		let age = g.now - e.at
 		let f = age * 100 / e.duration
 		let alpha = math.MinI64(255, (100 - f) * 7)
 		let k = e.kind
+		if k == "fracture" { continue }
+		if k == "link" {
+			HealLink(c, cam, g, e, f)
+			continue
+		}
 		if k == "move" {
 			c.Ring(x, y, 12 + f / 4, 3, engine.Alpha(0xffe39d, alpha))
 			continue
 		}
 		if k == "dash" {
 			c.Ring(x, y - 31, 26 + f / 3, 3, engine.Alpha(0x9fb5ff, alpha / 2))
+			continue
+		}
+		if k == "temper" {
+			let r = cam.Size(14 + f / 3)
+			for i in [0, 1, 2, 3] {
+				let hue = Hue(1001 + i)
+				if e.amount & 1 << i == 0 { continue }
+				let u = x + Wave(f * 2 + i * 90, 360, r)
+				let v = y + Wave(f * 2 + i * 90 + 90, 360, r / 2) - cam.Size(f / 2)
+				c.Glow(u, v, cam.Size(35), engine.Alpha(hue, alpha))
+				Crest(c, 1001 + i, u, v, cam.Size(19), alpha)
+			}
 			continue
 		}
 		if k == "beacon" {
@@ -194,10 +211,16 @@ fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 			dx = 78
 			dy = 69 + f
 		} else if k == "heal" {
+			if let .Some(person) = g.people.Get(e.face) {
+				x = cam.Wx((*person).X())
+				y = cam.Wy((*person).Y())
+			}
 			color = 0x87ffab
 			label = if e.amount == 0 { "护盾" } else { "+" + label }
-			c.Ring(x, y - 28, 42 + f / 2, 3, engine.Alpha(color, 191 - f))
-			c.Glow(x, y - 32, 94, engine.Alpha(color, 159 - f))
+			dx = cam.Size(35)
+			dy = cam.Size(26) + f / 2
+			c.Ring(x, y - cam.Size(17), cam.Size(21 + f / 4), 3, engine.Alpha(color, 191 - f))
+			c.Glow(x, y - cam.Size(17), cam.Size(47), engine.Alpha(color, 159 - f))
 			for d in [1, 2, 3, 4, 5] {
 				Star(c, x + Wave(d * 119, 600, 39), y - 19 - f + d * 3, 5, engine.Alpha(color, alpha))
 			}
@@ -205,8 +228,8 @@ fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 			color = 0xffdf84
 			label = "打断"
 			size = 25
-			dx = 46
-			dy = cam.Size(62) + f / 2
+			dx = 0
+			dy = cam.Size(69) + 39 + f / 4
 		} else if k == "dodge" {
 			color = 0x9fffd5
 			label = "已闪避"
@@ -221,6 +244,12 @@ fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 			label = "吸收 " + label
 			size = 20
 			dy += 28
+		} else if e.bleed {
+			label = "流血 " + label
+			color = 0xffac96
+			size = 17
+			dx = e.face * (65 + e.lane * 50 + f / 7)
+			dy = cam.Size(17) + f / 2
 		} else {
 			let strong = k == "crit"
 			if (*g).Instance() {

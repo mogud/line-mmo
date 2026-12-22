@@ -20,12 +20,18 @@ def Tour {
 			}
 			1 => {
 				(*hud).Follow(g)
+				if self.forge && g.me.raw.hp * 3 < g.me.raw.maxHp * 2 {
+					_ = (*g).Cast(4, g.pid, false)
+				}
 				if hud.navigate || (*g).Site() != camp { return }
 				self.Next(g, "camp")
 			}
 			2 => {
 				if age < 1100 || g.me.raw.hp < g.me.raw.maxHp { return }
 				(*hud).Toggle(g, "quest")
+				if self.forge {
+					_ = (*g).Accept(zone)
+				}
 				self.Next(g, "patrol")
 			}
 			3 => {
@@ -88,6 +94,130 @@ def Tour {
 			11 => {
 				if age < 360 || g.quest < 1 { return }
 				Println("hunt zone " + zone.ToString() + " dodged " + (g.fieldDodges - self.firstDodge).ToString() + " interrupted " + (g.interrupts - self.firstInterrupt).ToString() + " item " + g.lootItem.ToString() + " qty " + g.lootCount.ToString() + " quest " + g.quest.ToString())
+				if self.forge {
+					self.step = 20
+					self.Next(g, "spoils")
+					return
+				}
+				self.step = 19
+				self.Next(g, "result")
+			}
+			_ => {}
+		}
+	}
+
+	// Carries the exact drops from this patrol to the region's far light.
+	// No direct changes to position, inventory, clock or encounter state.
+	fun Expedition(var self, g: ^game.Session, hud: ^ui.Hud) {
+		let zone = 1000 + self.hunt
+		let bit = play.RegionBit(zone)
+		let lamp = play.Light(zone)
+		let age = g.now - self.since
+		match self.step {
+			21 => {
+				if age < 1640 || (*g).Count(play.Ore(zone)) < play.FORGE_ORE { return }
+				(*hud).Go(g, lamp)
+				self.Next(g, "")
+			}
+			22 => {
+				(*hud).Follow(g)
+				if age >= 3200 && age < 3600 && (*g).Cool(4) == 0 {
+					_ = (*g).Cast(4, g.pid, false)
+				}
+				if g.me.raw.hp * 3 < g.me.raw.maxHp * 2 {
+					_ = (*g).Cast(4, g.pid, false)
+				}
+				if hud.navigate || (*g).Site() != lamp { return }
+				self.Next(g, "arrival")
+			}
+			23 => {
+				if age < 1420 { return }
+				(*hud).Visit(g)
+				self.Next(g, "inscription")
+			}
+			24 => {
+				if age < 1720 { return }
+				(*hud).Visit(g)
+				if hud.panel != "" { return }
+				self.Next(g, "")
+			}
+			25 => {
+				if !(*g).Gathering() || age < 560 { return }
+				self.Next(g, "gathering")
+			}
+			26 => {
+				if age < 1440 { return }
+				(*hud).Tend(g, (*g).NextEmber())
+				self.Next(g, "")
+			}
+			27 => {
+				(*hud).Follow(g)
+				if hud.navigate { return }
+				if g.ritual.Lit() == 3 {
+					self.wardHp = g.me.raw.hp
+					self.Next(g, "relit")
+					return
+				}
+				if !(*g).Gathering() { return }
+				let index = (*g).NextEmber()
+				if index < 0 { return }
+				let point = play.Ember(zone, index)
+				if play.DistSq((*g).X(), (*g).Y(), point.x, point.y) > play.EMBER_RADIUS * play.EMBER_RADIUS {
+					(*hud).Tend(g, index)
+				} else if g.ritual.Lit() == 1 && g.ritual.charge[index] > 860 && !self.pathShot {
+					self.snap = "charging"
+					self.pathShot = true
+				}
+			}
+			28 => {
+				if age < 1710 || g.completed & bit == 0 { return }
+				(*hud).Toggle(g, "quest")
+				self.Next(g, "claim")
+			}
+			29 => {
+				if age < 1480 || !(*g).ClaimSeal(zone) { return }
+				self.Next(g, "")
+			}
+			30 => {
+				if age < 940 || !(*g).CanForge(zone) || g.redeemed & bit == 0 { return }
+				self.rankPower = g.power
+				(*hud).Toggle(g, "forge")
+				self.Next(g, "recipe")
+			}
+			31 => {
+				if age < 1810 || !(*g).Forge(zone) { return }
+				self.Next(g, "")
+			}
+			32 => {
+				if age < 520 || g.runes & bit == 0 || g.me.raw.runes != g.runes || g.power != self.rankPower + game.NetPower() {
+					return
+				}
+				Println("forge zone " + zone.ToString() + " rank " + play.RuneCount(g.runes).ToString() + " power " + self.rankPower.ToString() + " -> " + g.power.ToString() + " HP " + g.me.raw.maxHp.ToString() + " crossings " + g.crossings.ToString())
+				self.Next(g, "forged")
+			}
+			33 => {
+				if age < 1720 { return }
+				(*hud).Toggle(g, "forge")
+				self.Next(g, "blade")
+			}
+			34 => {
+				if age < 1210 { return }
+				Println("ward zone " + zone.ToString() + " ember " + g.emberWard.ToString() + " hp " + self.wardHp.ToString() + " -> " + g.me.raw.hp.ToString() + " deaths " + self.deaths.ToString())
+				if g.emberWard != 0 && self.wardHp == g.me.raw.hp {
+					self.wardsChecked += 1
+				}
+				if self.forgeAll && g.runes != 15 {
+					self.hunt = match self.hunt {
+						1 => 2
+						2 => 4
+						_ => 3
+					}
+					self.pathShot = false
+					self.actionShots = 0
+					self.since = g.now
+					self.step = 0
+					return
+				}
 				self.step = 19
 				self.Next(g, "result")
 			}

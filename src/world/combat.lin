@@ -20,6 +20,7 @@ pub const SKILL_HEAL_SHIELD: I64 = 4
 // ---------------------------------------------------------------------------
 
 pub struct CombatStats {
+	pub runes: I64 = 0
 	pub maxHp: I64
 	pub atk: I64
 	pub defense: I64

@@ -11,7 +11,14 @@ def Hud {
 			Panel(c, x - 222, y - 110, 444, 220)
 			c.Center("与服务器断开连接", x, y - 76, 30, IVORY)
 			let mismatch = g.error.Contains("unsupported client")
-			c.Center(if mismatch { "请退出旧版开发服并启动配套版本" } else { "请确认本机开发服正在运行" }, x, y - 24, 19, MUTED)
+			let status = if g.error.Contains("archive-unreadable") {
+				"存档无法读取，已保留原文件。请检查 saves 目录"
+			} else if mismatch {
+				"请退出旧版开发服并启动配套版本"
+			} else {
+				"请确认本机开发服正在运行"
+			}
+			c.Center(status, x, y - 24, 18, MUTED)
 			if Button(c, x - 164, y + 38, 328, 43, "Enter   重新连接", true) {
 				self.retry = true
 			}
@@ -35,7 +42,11 @@ def Hud {
 			self.Hotbar(c, g, enabled)
 			self.Field(c, g, enabled)
 		}
-		self.Overlay(c, g)
+		// A click on a shortcut belongs to the field. Do not let it also
+		// select a destination or press a button in the newly opened panel.
+		if !enabled || self.panel == "" {
+			self.Overlay(c, g)
+		}
 		if self.debug {
 			let text = c.fps.ToString() + " FPS    ROOM " + g.scene.ToString() + "    SEQ " + g.client.seq.ToString() + "    HANDOFF " + g.crossings.ToString()
 			c.Box(x - 224, 0, 448, 22, engine.Alpha(0x000000, 184))

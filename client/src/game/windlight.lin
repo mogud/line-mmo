@@ -1,0 +1,121 @@
+import core.math
+import line_mmo.protocol
+import mmo_shared as play
+import std.json
+import std.strings
+
+pub fun NetPower() -> I64 {
+	play.RUNE_POWER - play.ORE_POWER * play.FORGE_ORE
+}
+
+def Session {
+	pub fun Count(self, id: I64) -> I64 {
+		for item in self.items {
+			if item.id == id { return item.count }
+		}
+		0
+	}
+
+	pub fun CanForge(self, zone: I64) -> Bool {
+		play.Region(zone) && self.runes & play.RegionBit(zone) == 0 && self.Count(play.Seal(zone)) > 0 && self.Count(play.Ore(zone)) >= play.FORGE_ORE && self.gold >= play.FORGE_GOLD
+	}
+
+	pub fun Forge(self, zone: I64) -> Bool {
+		if !self.Ready() || !self.World() || !self.CanForge(zone) { return false }
+		(*self.client).Call("cmd", protocol.CMD_FORGE_RUNE, "{\"zone\":" + zone.ToString() + "}")
+	}
+
+	fun SyncRunes(var self) {
+		self.syncAt = self.now + 1800
+		_ = (*self.client).Call("act", play.EQUIP, "{}")
+	}
+
+	pub fun Accept(self, zone: I64) -> Bool {
+		if !play.Region(zone) || self.contracts & play.RegionBit(zone) != 0 {
+			return false
+		}
+		(*self.client).Call("cmd", protocol.CMD_QUEST_ACCEPT, protocol.EncodeQuestAccept(play.Contract(zone)))
+	}
+
+	pub fun ClaimSeal(self, zone: I64) -> Bool {
+		let bit = play.RegionBit(zone)
+		if self.completed & bit == 0 || self.redeemed & bit != 0 { return false }
+		(*self.client).Call("cmd", protocol.CMD_QUEST_TURN_IN, protocol.EncodeQuestTurnIn(play.Contract(zone)))
+	}
+
+	pub fun Kindle(self) -> Bool {
+		if !self.Ready() || !self.World() || self.Site() != play.Light(self.scene) || self.ritual.endAt != 0 {
+			return false
+		}
+		(*self.client).Input("{\"op\":\"kindle\"}")
+	}
+
+	pub fun Gathering(self) -> Bool {
+		self.World() && self.ritual.Active(self.Clock())
+	}
+
+	pub fun Remaining(self, zone: I64) -> I64 {
+		if !self.World() || !play.Region(zone) { return 0 }
+		if self.scene == zone {
+			return math.MaxI64(0, self.ritual.endAt - self.Clock())
+		}
+		math.MaxI64(0, self.flares[zone - 1001] - self.now)
+	}
+
+	pub fun NextEmber(self) -> I64 {
+		if !self.Gathering() { return -1 }
+		var best = -1
+		var distance = play.WORLD_SIZE * play.WORLD_SIZE * 2
+		var busy = true
+		for i in [0, 1, 2] {
+			if self.ritual.charge[i] == play.KINDLE_MS { continue }
+			let p = play.Ember(self.scene, i)
+			let d = play.DistSq(self.X(), self.Y(), p.x, p.y)
+			// Prefer an empty circle. Never redirect a player who is
+			// already standing on a partially charged ember.
+			if d <= play.EMBER_RADIUS * play.EMBER_RADIUS { return i }
+			let occupied = self.ritual.charge[i] > 0
+			if busy && !occupied || busy == occupied && d < distance {
+				best = i
+				distance = d
+				busy = occupied
+			}
+		}
+		best
+	}
+
+	fun UpdateRitual(var self, obj: json.JsonValue, bound: Bool) {
+		let r = play.Ritual.Read(obj)
+		let old = self.ritual
+		self.ritual = r
+		let ward = protocol.OptInt(obj, "emberWard", 0)
+		self.emberWard = if self.World() && ward >= 1 && ward <= 3 { ward } else { 0 }
+		let signals = play.Numbers(*obj.Get("flares"))
+		for i in [0, 1, 2, 3] {
+			let ms = if signals.Len() == 4 { math.ClampI64(signals[i], 0, play.RITUAL_MS) } else { 0 }
+			if self.World() && !bound && self.scene != 1001 + i && ms > 0 && self.flares[i] == 0 && r.endAt == 0 && self.noticeUntil <= self.now {
+				self.Alert(SiteName(play.Light(1001 + i)) + " 正在聚火    M 查看行图")
+			}
+			self.flares[i] = if ms > 0 { self.now + ms } else { 0 }
+		}
+		if !self.World() || bound || r.endAt == 0 { return }
+		if old.endAt == 0 && r.Active(self.serverAt) {
+			self.Cue("light")
+			if !play.NearLight(self.scene, self.X(), self.Y()) {
+				self.Alert(SiteName(play.Light(self.scene)) + " 开始聚火    按 T 追踪火种")
+			}
+			return
+		}
+		if old.Lit() < r.Lit() {
+			for k in [0, 1, 2] {
+				if r.charge[k] == play.KINDLE_MS && old.charge[k] < play.KINDLE_MS {
+					let p = play.Ember(self.scene, k)
+					self.Place("beacon", p.x, p.y, self.scene, 1240)
+				}
+			}
+			if play.NearLight(self.scene, self.X(), self.Y()) {
+				self.Cue(if r.Lit() == 3 { "light" } else { "camp" })
+			}
+		}
+	}
+}

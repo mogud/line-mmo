@@ -16,6 +16,13 @@ pub struct Camera {
 	pub originY: I64 = 0
 	pub epoch: I64 = 0
 	pub zoom: I64 = 200
+	pub framing: F64 = 0.0
+}
+
+struct Focus {
+	x: F64
+	y: F64
+	zoom: I64
 }
 
 def Camera {
@@ -56,16 +63,60 @@ def Camera {
 		id
 	}
 
+	// Fit all three fires between the status panels and the hotbar. Blend
+	// back to the player's preferred zoom when they leave or the ritual ends.
+	fun FrameFires(var self, hero: Focus, zone: I64, live: Bool, w: I64, h: I64, dt: I64) -> Focus {
+		if !play.Region(zone) {
+			self.framing = 0.0
+			return hero
+		}
+		if !live && self.framing == 0.0 { return hero }
+		let lamp = play.Light(zone)
+		let dx = hero.x - play.SiteX(lamp) as F64
+		let dy = hero.y - play.SiteY(lamp) as F64
+		let distance = math.Sqrt(dx * dx + dy * dy)
+		let target = if live { math.Clamp((285.0 - distance) / 95.0, 0.0, 1.0) } else { 0.0 }
+		self.framing += (target - self.framing) * (1.0 - math.Exp(-(dt as F64) / 170.0))
+		if self.framing < 0.002 {
+			self.framing = 0.0
+			return hero
+		}
+		let first = play.Ember(zone, 0)
+		var left = first.x
+		var right = first.x
+		var top = first.y
+		var bottom = first.y
+		for i in [1, 2] {
+			let p = play.Ember(zone, i)
+			left = math.MinI64(left, p.x)
+			right = math.MaxI64(right, p.x)
+			top = math.MinI64(top, p.y)
+			bottom = math.MaxI64(bottom, p.y)
+		}
+		let mx = (left + right) as F64 / 2.0
+		let my = (top + bottom) as F64 / 2.0 - 6.0
+		let zx = (w - 664) * 100 / (right - left + 2 * play.EMBER_RADIUS)
+		let zy = (h - 326) * 100 / (bottom - top + 2 * play.EMBER_RADIUS)
+		let fit = math.MinI64(hero.zoom, math.MinI64(zx, zy))
+		Focus{
+			x: hero.x + math.Clamp(mx - hero.x, -151.0, 151.0) * 0.92 * self.framing
+			y: hero.y + math.Clamp(my - hero.y, -110.0, 110.0) * 0.92 * self.framing
+			zoom: hero.zoom + engine.Round((fit - hero.zoom) as F64 * self.framing)
+		}
+	}
+
 	pub fun Update(var self, c: engine.Canvas, g: ^game.Session, dt: I64) {
 		let dungeon = (*g).Instance()
 		let span = if dungeon { play.DUNGEON_EDGE } else { play.WORLD_SIZE }
 		let pad = if dungeon { 152 } else { 146 }
 		let minZoom = math.MaxI64(c.w, c.h) * 100 / (span + pad * 2) + 1
-		self.scale = math.MaxI64(minZoom, if dungeon { self.zoom + 35 } else { self.zoom })
+		let hero = Focus{ x: g.me.x; y: g.me.y - 9.0; zoom: self.zoom }
+		let focus = self.FrameFires(hero, g.scene, (*g).Gathering(), c.w, c.h, dt)
+		self.scale = math.MaxI64(minZoom, if dungeon { self.zoom + 35 } else { focus.zoom })
 		let gapX = math.ClampI64(c.w * 50 / self.scale - pad, 0, span / 2)
 		let gapY = math.ClampI64(c.h * 50 / self.scale - pad, 0, span / 2)
-		var x = g.me.x
-		var y = g.me.y - 9.0
+		var x = focus.x
+		var y = focus.y
 		if dungeon {
 			x += math.Clamp((play.BOSS_X as F64 - x) * 0.44, -66.0, 66.0)
 			y += math.Clamp((play.BOSS_Y as F64 - y) * 0.4, -36.0, 36.0) - 9.0

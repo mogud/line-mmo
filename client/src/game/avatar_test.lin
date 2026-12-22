@@ -36,3 +36,34 @@ fun TestAvatarTurnsAndDamageTrail(t: ^testing.Test) {
 	(*a).Damage(93, 2000)
 	t.Equal((*a).ChipHealth(2001), 93)
 }
+
+@Test
+fun TestRangerPoses(t: ^testing.Test) {
+	var row = play.Actor{
+		id: 10001
+		kind: 0
+		x: 25
+		y: 18
+		hp: 50
+		maxHp: 60
+		room: 1001
+	}
+	let a = Avatar.New(row, 0)
+	row.skill = 1
+	for t0 in [250, 700, 1150, 3200] {
+		row.castAt = t0
+		(*a).Sync(row, t0)
+		(*a).Sync(row, t0 + 80)
+		t.Equal((*a).Pose(t0, 0), if t0 == 700 { 32 } else { 12 })
+		t.Equal((*a).Pose(t0 + 308, 0), if t0 == 700 { 37 } else { 17 })
+	}
+	(*a).Swing(3, 4000)
+	t.Equal((*a).Pose(4020, 0), 40)
+	t.Equal((*a).Pose(4220, 0), 24)
+	t.Equal((*a).Pose(4390, 0), 41)
+	t.Equal((*a).Pose(4420, 140), 38)
+	t.Equal((*a).Pose(4500, 80), 30)
+	t.Equal((*a).Pose(4600, 25), 39)
+	(*a).Damage(0, 4601)
+	t.Equal((*a).Pose(4620, 10), 31)
+}

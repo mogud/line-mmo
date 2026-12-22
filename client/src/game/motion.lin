@@ -129,6 +129,7 @@ def Session {
 		self.stamp = self.now
 		self.lastFrame = self.now
 		self.serverAt = protocol.OptInt(obj, "at", 0)
+		self.UpdateRitual(obj, bound)
 		let cd = play.Numbers(*obj.Get("cd"))
 		if cd.Len() == 5 {
 			var i = 0
@@ -146,6 +147,12 @@ def Session {
 				let revived = a.raw.hp == 0 && row.hp > 0
 				if self.World() {
 					self.UpdateJournal(row, reset)
+					if !reset && row.runes != a.raw.runes && row.runes > 0 {
+						self.Place("temper", row.x, row.y, row.runes, 1240)
+					}
+					if self.runes != row.runes && self.runes & row.runes == row.runes && self.now >= self.syncAt {
+						self.SyncRunes()
+					}
 					if !revived && !reset && row.hp > a.raw.hp && play.SiteAt(row.x, row.y) >= 0 {
 						self.Place("rest", row.x, row.y, row.hp - a.raw.hp, 950)
 					}

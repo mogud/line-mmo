@@ -18,6 +18,7 @@ pub struct Actor {
 	pub skill: I64 = 0
 	pub castAt: I64 = 0
 	pub journal: I64 = 0
+	pub runes: I64 = 0
 	pub burstAt: I64 = 0
 	pub burstX: I64 = 0
 	pub burstY: I64 = 0
@@ -27,6 +28,8 @@ def Actor {
 	pub fun Encode(self) -> String {
 		let tail = if self.burstAt > 0 {
 			",0," + self.burstAt.ToString() + "," + self.burstX.ToString() + "," + self.burstY.ToString()
+		} else if self.runes > 0 {
+			"," + self.journal.ToString() + "," + self.runes.ToString()
 		} else if self.journal > 0 {
 			"," + self.journal.ToString()
 		} else {
@@ -38,9 +41,11 @@ def Actor {
 	pub fun Decode(node: json.JsonValue) -> ?Actor {
 		let a = Numbers(node)
 		let burst = a.Len() == 16
-		if a.Len() != 12 && a.Len() != 13 && !burst || a[0] <= 0 || a[5] <= 0 {
+		let equipped = a.Len() == 14
+		if a.Len() != 12 && a.Len() != 13 && !equipped && !burst || a[0] <= 0 || a[5] <= 0 {
 			return .None
 		}
+		if equipped && (a[1] != 0 || a[13] < 1 || a[13] > 15) { return .None }
 		if burst && (a[1] < 1 || a[1] > 4 || a[13] <= 0 || Blocked(a[14], a[15])) {
 			return .None
 		}
@@ -57,7 +62,8 @@ def Actor {
 			dash: a[9]
 			skill: a[10]
 			castAt: a[11]
-			journal: if a.Len() == 13 { a[12] & 0xffffff } else { 0 }
+			journal: if a.Len() == 13 || equipped { a[12] & 0xffffff } else { 0 }
+			runes: if equipped { a[13] } else { 0 }
 			burstAt: if burst { a[13] } else { 0 }
 			burstX: if burst { a[14] } else { 0 }
 			burstY: if burst { a[15] } else { 0 }

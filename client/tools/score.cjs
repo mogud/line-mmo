@@ -114,3 +114,11 @@ sound('light',2.42,()=>{
  }
  hiss(.04,1.55,.045,.31,.39)
 });
+sound('forge',2.35,()=>{
+ for(const at of [0,.28]){
+  crash(at,186,.47);
+  for(const [i,f] of [770,1050,2089,2811].entries())tone(at,f,.51,.19/(1+i*.5),-32);
+ }
+ for(const [i,m] of [62,69,74,81,86].entries())pluck(.34+i*.095,hz(m),.38,1.49);
+ hiss(.37,1.27,.053,.22,.32);
+});

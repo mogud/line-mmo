@@ -1,0 +1,74 @@
+@file:When(BuildTarget.IS_TEST)
+
+import line.adapters.memory
+import line_mmo.protocol
+import std.strings
+import std.testing
+
+fun RejectPlay(t: ^testing.Test, n: TestRealmNode, id: I64, cmd: String, body: String, code: String) {
+	match n.sched.SubmitCommand(101, id, cmd, body) {
+		.Ok(rec) => t.Assert(!rec.ok && rec.errorCode == code, cmd + " expected " + code + " got " + rec.errorCode)
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestWindlightContractAndForge(t: ^testing.Test) {
+	let store = memory.MemoryStore.New().Store()
+	let coord = memory.MemoryCoordinator.New().Coordinator()
+	defer {
+		store.Close()
+		coord.Close()
+	}
+	let n = match StartRealmProfile(1, store, coord, ChatHub.New(), true) {
+		.Ok(node) => node
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		n.sched.Drain("test-done")
+	}
+	_ = MustCmd(t, n, 101, 1, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("Forge", "warrior"))
+	_ = MustCmd(t, n, 101, 2, protocol.CMD_QUEST_ACCEPT, protocol.EncodeQuestAccept(101))
+	_ = MustCmd(t, n, 101, 3, protocol.CMD_QUEST_ACCEPT, protocol.EncodeQuestAccept(102))
+	let quest = protocol.EncodeQuestTurnIn(101)
+	let forge = "{\"zone\":1001,\"power\":1000000,\"cost\":0}"
+	RejectPlay(t, n, 4, protocol.CMD_QUEST_PROGRESS, protocol.EncodeQuestProgress(101, 1), "scene-objective")
+	match n.sched.SubmitEvent(101, 9001, protocol.EVT_WORLD_MONSTER_KILL, protocol.EncodeWorldMonsterKillEvent(5001, 0, 0, 301, 1)) {
+		.Ok(r) => t.Assert(r.ok, "kill")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	RejectPlay(t, n, 5, protocol.CMD_QUEST_TURN_IN, quest, "quest-incomplete")
+	RejectPlay(t, n, 6, protocol.CMD_FORGE_RUNE, forge, "item-not-found")
+	for eid in [9002, 9002, 9003] {
+		match n.sched.SubmitEvent(101, eid, protocol.EVT_WINDLIGHT, "{\"windlight\":1001}") {
+			.Ok(r) => t.Assert(if eid == 9002 { r.ok } else { !r.ok && r.errorCode == "already-lit" }, "duplicate event should never grant twice")
+			.Err(e) => t.Fail(e.ToString())
+		}
+	}
+	RejectPlay(t, n, 7, protocol.CMD_QUEST_TURN_IN, protocol.EncodeQuestTurnIn(102), "quest-incomplete")
+	_ = MustCmd(t, n, 101, 8, protocol.CMD_QUEST_TURN_IN, quest)
+	RejectPlay(t, n, 9, protocol.CMD_QUEST_TURN_IN, quest, "quest-already-rewarded")
+	let before = MustQuery(t, n, 101, protocol.QRY_GET_BAG, "{}")
+	RejectPlay(t, n, 10, protocol.CMD_FORGE_RUNE, forge, "insufficient-item")
+	RejectPlay(t, n, 11, protocol.CMD_FORGE_RUNE, "{\"zone\":1005}", "rune-zone")
+	RejectPlay(t, n, 12, protocol.CMD_BAG_REMOVE_ITEM, protocol.EncodeBagRemoveItem(601, 1), "bound-item")
+	t.Equal(MustQuery(t, n, 101, protocol.QRY_GET_BAG, "{}"), before)
+	match n.sched.SubmitEvent(101, 9004, protocol.EVT_WORLD_MONSTER_KILL, protocol.EncodeWorldMonsterKillEvent(5002, 0, 0, 301, 1)) {
+		.Ok(r) => t.Assert(r.ok, "second crystal")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let reply = MustCmd(t, n, 101, 13, protocol.CMD_FORGE_RUNE, forge)
+	t.Assert(reply.Contains("\"gold\":120") && reply.Contains("\"power\":160"), "net +40, 25 gold: " + reply)
+	t.Equal(MustCmd(t, n, 101, 13, protocol.CMD_FORGE_RUNE, forge), reply)
+	RejectPlay(t, n, 14, protocol.CMD_FORGE_RUNE, forge, "already-forged")
+	RejectPlay(t, n, 15, protocol.CMD_BAG_USE_ITEM, protocol.EncodeBagUseItem(701, 1), "not-consumable")
+	let finalBag = MustQuery(t, n, 101, protocol.QRY_GET_BAG, "{}")
+	t.Assert(finalBag.Contains("\"itemId\":701") && !finalBag.Contains("\"itemId\":601") && !finalBag.Contains("\"itemId\":301"), finalBag)
+	match n.sched.SubmitCommand(101, 16, protocol.CMD_GM_GRANT_ITEM, protocol.EncodeGmGrantItem(101, 702, "forged", 1, 1000)) {
+		.Ok(r) => t.Assert(!r.ok, "GM fixture registered in playable realm")
+		.Err(_) => {}
+	}
+}

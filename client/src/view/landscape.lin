@@ -81,6 +81,16 @@ fun Prop(c: engine.Canvas, cam: Camera, g: ^game.Session, p: engine.Prop) {
 			}
 		}
 	}
+	// The foot mask is clear at the embers, but a nearby tree can still
+	// cover a whole circle with its crown. Keep the landmark itself opaque.
+	if g.ritual.endAt != 0 && id < 24 {
+		for k in [0, 1, 2] {
+			let flame = play.Ember(g.scene, k)
+			if math.AbsI64(flame.x - p.x) <= wide + play.EMBER_RADIUS && p.y >= flame.y - play.EMBER_RADIUS && p.y <= flame.y + tall + 44 {
+				alpha = math.MinI64(alpha, 71)
+			}
+		}
+	}
 	let tint = if id >= 24 && id < 28 && !play.Visited(g.journal, play.Light(1001 + id - 24)) { 0xaab5c9 } else { engine.WHITE }
 	c.Tile(c.props, id % 8 * 128, id / 8 * 144, 128, 144, x - width / 2, y - cam.Size(128), width, height, engine.Alpha(tint, alpha))
 	if id >= 28 {
@@ -196,7 +206,13 @@ pub fun Draw(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 		if math.AbsI64(cam.centerX - play.CENTER) < 560 && math.AbsI64(cam.centerY - play.CENTER) < 420 {
 			Portal(c, cam, g)
 		}
+		Embers(c, cam, g)
 		FieldWarnings(c, cam, g)
+	}
+	for e in g.effects {
+		if e.kind == "fracture" {
+			Fracture(c, cam, cam.Wx(e.x), cam.Wy(e.y), (g.now - e.at) * 100 / e.duration)
+		}
 	}
 	let order: List[^game.Avatar] = []
 	for a in g.people.Values() {
@@ -246,6 +262,7 @@ pub fun Draw(c: engine.Canvas, cam: Camera, g: ^game.Session) {
 	}
 	if !dungeon {
 		Waykeepers(c, cam, g, true)
+		EmberLabels(c, cam, g)
 		Tag(c, cam, g, g.me)
 	}
 	if dungeon {

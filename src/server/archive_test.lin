@@ -1,0 +1,124 @@
+@file:When(BuildTarget.IS_TEST)
+
+import line_mmo.protocol
+import std.fs
+import std.strings
+import std.testing
+import std.time
+
+fun PrepareGuest(t: ^testing.Test, server: DesktopServer) {
+	let realm = match server.cluster.realms.Get(1) {
+		.Some(node) => node
+		.None => {
+			t.Fail("missing realm")
+			return
+		}
+	}
+	let cmd = (n: I64, kind: String, body: String) => {
+		match realm.scheduler.SubmitCommand(10001, n, kind, body) {
+			.Ok(receipt) => t.Assert(receipt.ok, kind + " " + receipt.errorCode)
+			.Err(e) => t.Fail(e.ToString())
+		}
+	}
+	cmd(100, protocol.CMD_SELECT_REALM, protocol.EncodeSelectRealm(1))
+	cmd(101, protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter("风灯客", "warrior"))
+	cmd(102, protocol.CMD_QUEST_ACCEPT, protocol.EncodeQuestAccept(1))
+	if let .Some(field) = server.cluster.field {
+		field.RestoreJournal(10001, 3)
+	}
+	server.Checkpoint()
+	match realm.scheduler.SubmitEvent(10001, 200, protocol.EVT_WINDLIGHT, "{\"windlight\":1001}") {
+		.Ok(r) => t.Assert(r.ok, "windlight")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match realm.scheduler.SubmitEvent(10001, 201, protocol.EVT_WORLD_MONSTER_KILL, protocol.EncodeWorldMonsterKillEvent(5005, 95, 55, 301, 2)) {
+		.Ok(r) => t.Assert(r.ok, "elite")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	cmd(103, protocol.CMD_QUEST_TURN_IN, protocol.EncodeQuestTurnIn(101))
+	cmd(104, protocol.CMD_FORGE_RUNE, "{\"zone\":1001}")
+	if let .Some(field) = server.cluster.field {
+		field.RestoreJournal(10001, 67)
+	}
+	server.Checkpoint()
+	server.Checkpoint()
+}
+
+@Test
+fun TestDesktopArchive(t: ^testing.Test) {
+	// On Windows the test runner can reuse the same TempDir across invocations.
+	let dir = t.TempDir() + "/windlight-" + time.NowNanos().ToString()
+	t.Assert(!fs.Exists(dir), "fresh archive directory")
+	defer {
+		for name in ["slot-1-0.json", "slot-1-1.json", "slot-2-1.json", "slot-3-1.json", "slot-4-1.json"] {
+			_ = fs.Remove(dir + "/" + name)
+		}
+		_ = fs.Remove(dir)
+	}
+	let first = match DesktopServer.Open(0, dir) {
+		.Ok(app) => app
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	PrepareGuest(t, first)
+	first.Close()
+	let previous = dir + "/slot-1-1.json"
+	let current = dir + "/slot-1-0.json"
+	let backup = fs.ReadText(previous).Ok() ?? ""
+	let latest = fs.ReadText(current).Ok() ?? ""
+	t.Assert(backup.Contains("\"revision\":1") && latest.Contains("\"revision\":2"), "only changed progress writes a generation")
+	t.Assert(!fs.Exists(dir + "/slot-2-1.json"), "no empty slots written")
+	let second = match DesktopServer.Open(0, dir) {
+		.Ok(app) => app
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let stats = second.cluster.LoadPlayerCombatStats(1, 10001)
+	t.Equal(stats.runes, 1)
+	t.Equal(stats.atk, 57)
+	if let .Some(field) = second.cluster.field {
+		t.Equal(field.Journal(10001), 67)
+	}
+	if let .Some(node) = second.cluster.realms.Get(1) {
+		let profile = node.worker.ExecuteQuery(10001, protocol.QRY_GET_PROFILE, "{}").Ok() ?? ""
+		t.Assert(profile.Contains("风灯客") && profile.Contains("\"power\":210") && profile.Contains("\"gold\":175"), profile)
+		match node.scheduler.SubmitCommand(10001, 110, protocol.CMD_QUEST_TURN_IN, protocol.EncodeQuestTurnIn(101)) {
+			.Ok(r) => t.Assert(!r.ok && r.errorCode == "quest-already-rewarded", "reward replayed after restart")
+			.Err(e) => t.Fail(e.ToString())
+		}
+	}
+	second.Close()
+	t.Equal(fs.ReadText(previous).Ok() ?? "", backup)
+	t.Equal(fs.ReadText(current).Ok() ?? "", latest)
+	// Simulate interruption halfway through the next disk write. A bad
+	// second slot must never block recovery of the first, or be overwritten.
+	_ = fs.WriteText(current, latest.Slice(0, latest.Len() / 2))
+	_ = fs.WriteText(dir + "/slot-2-1.json", "truncated")
+	_ = fs.WriteText(dir + "/slot-3-1.json", backup)
+	_ = fs.WriteText(dir + "/slot-4-1.json", "{\"format\":99}")
+	let third = match DesktopServer.Open(0, dir) {
+		.Ok(app) => app
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		third.Close()
+	}
+	if let .Some(disk) = third.archive {
+		t.Assert(disk.recovered.Has(10001) && !disk.blocked.Has(10001), "older generation restored")
+		t.Assert(disk.blocked.Has(10002) && disk.blocked.Has(10003) && disk.blocked.Has(10004), "reject damaged, foreign and incompatible saves")
+	}
+	t.Equal(third.cluster.LoadPlayerCombatStats(1, 10001).runes, 0)
+	if let .Some(field) = third.cluster.field {
+		t.Equal(field.Journal(10001), 3)
+	}
+	third.Checkpoint()
+	t.Equal(fs.ReadText(dir + "/slot-2-1.json").Ok() ?? "", "truncated")
+	t.Equal(fs.ReadText(previous).Ok() ?? "", backup)
+}

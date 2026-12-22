@@ -1,0 +1,130 @@
+//! Action layers are anchored at the actor's feet and scaled with the
+//! field camera. Confirmed impacts live in world space independently.
+
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_shared as play
+
+fun BladeColor(mask: I64, plain: I64) -> I64 {
+	if mask == 15 { return 0xffd452 }
+	if mask & 8 != 0 { return 0x72e6ff }
+	if mask & 4 != 0 { return 0xeb8dff }
+	if mask & 2 != 0 { return 0xff9e48 }
+	if mask & 1 != 0 { return 0x6cff99 }
+	plain
+}
+
+fun Inlay(c: engine.Canvas, cam: Camera, x: I64, y: I64, mask: I64, dir: I64, frame: I64, face: I64, t: I64) {
+	let size = cam.Size(96)
+	let ink = BladeColor(mask, engine.WHITE)
+	c.Tile(c.edges, frame * 96, dir * 96, 96 * face, 96, x - size / 2, y - cam.Size(62), size, size, engine.Alpha(ink, 229 + Wave(t, 1250, 26)))
+	// Each stone has its own spark. All four seal the edge in gold.
+	for k in [0, 1, 2, 3] {
+		if mask & 1 << k == 0 { continue }
+		let at = (t + k * 433) % 1740
+		let u = x + cam.Size(Wave(at, 1740, 18 + k))
+		let v = y - cam.Size(12 + Wave(at + 435, 1740, 11) + k * 2)
+		let hue = Hue(1001 + k)
+		c.Glow(u, v, cam.Size(10), engine.Alpha(hue, 150))
+		Star(c, u, v, cam.Size(2) + Wave(at, 870, 2), hue)
+	}
+}
+
+fun DashWake(c: engine.Canvas, cam: Camera, a: ^game.Avatar, x: I64, y: I64, dash: I64, hue: I64) {
+	let dx = (*a).ForwardX()
+	let dy = (*a).ForwardY()
+	let length = math.MinI64(63, 6 + (play.DASH_MS - dash) * 3 / 4)
+	let s = if dx != 0 && dy != 0 { 71 } else { 100 }
+	for k in [-2, -1, 0, 1, 2] {
+		let side = cam.Size(6 * k) * s / 100
+		let width = if k == 0 { 3 } else { 1 }
+		let d = cam.Size(length * (11 - k * k) / 11) * s / 100
+		let u = x - dy * side
+		let v = y - cam.Size(14) + dx * side
+		c.Stroke(u, v, u - dx * d, v - dy * d, cam.Size(width + 2), engine.Alpha(hue, 89))
+		c.Stroke(u - dx * d / 3, v - dy * d / 3, u - dx * d, v - dy * d, cam.Size(width), engine.Alpha(0xf2ffff, 179))
+	}
+}
+
+fun Windblades(c: engine.Canvas, cam: Camera, x: I64, y: I64, age: I64, mask: I64, opacity: I64) {
+	let hue = BladeColor(mask, 0x5bf9ff)
+	let r = cam.Size(36 + age * 59 / 420)
+	for k in [0, 1, 2] {
+		let turn = 120 * k - 2 * age
+		let u = x + Wave(turn + 90, 360, r)
+		let v = y + Wave(turn, 360, r)
+		c.Glow(u, v, cam.Size(24), engine.Alpha(hue, opacity))
+		Star(c, u, v, cam.Size(7), engine.Alpha(engine.WHITE, opacity))
+		for i in [1, 2, 3, 4] {
+			let d = r + cam.Size(i * 3)
+			let a = turn + i * 17
+			let px = x + Wave(a + 90, 360, d)
+			let py = y + Wave(a, 360, d)
+			c.Stroke(px, py, x + Wave(a + 99, 360, d + 4), y + Wave(a + 9, 360, d + 4), 6 - i, engine.Alpha(hue, opacity * (5 - i) / 5))
+		}
+	}
+}
+
+fun Ward(c: engine.Canvas, cam: Camera, x: I64, y: I64, t: I64) {
+	let r = cam.Size(27)
+	let cy = y - cam.Size(17)
+	c.Dot(x, cy, r, engine.Alpha(0x4bfccb, 47))
+	c.Ring(x, cy, r, 2, engine.Alpha(0xaaffdf, 170))
+	for i in [0, 60, 120, 180, 240, 300] {
+		let a = i + t / 28 % 360
+		let u = x + Wave(a + 90, 360, r + 2)
+		let v = cy + Wave(a, 360, r + 2)
+		c.Arc(x, cy, r + 4, 4, a + 7, a + 52, engine.Alpha(0x77ffee, 147))
+		c.Glow(u, v, cam.Size(9), engine.Alpha(0x4bffe6, 162))
+		Star(c, u, v, 5, 0xddffee)
+	}
+}
+
+fun Fracture(c: engine.Canvas, cam: Camera, x: I64, y: I64, f: I64) {
+	if f < 16 { return }
+	let progress = math.MinI64(100, (f - 16) * 3)
+	let fade = math.MinI64(251, (100 - f) * 5)
+	let r = cam.Size(10 + progress * 27 / 100)
+	c.Glow(x, y, r + 26, engine.Alpha(0xff8c23, fade * (100 - f) / 100))
+	for k in [0, 1, 2, 3, 4, 5, 6] {
+		let theta = k * 51 + 7
+		let d = r * (10 - k % 3 * 2) / 10
+		let u = x + Wave(theta, 360, d)
+		let v = y + Wave(theta + 90, 360, d * 2 / 3)
+		let mx = x + Wave(theta + 18, 360, d / 2)
+		let my = y + Wave(theta + 108, 360, d / 3)
+		let cx = (mx + x) / 2
+		let cy = (my + y) / 2
+		c.Stroke(cx, cy, mx, my, 6, engine.Alpha(0x8c4128, fade))
+		c.Stroke(mx, my, u, v, 5, engine.Alpha(0x8c4128, fade))
+		c.Stroke(cx, cy, mx, my, 3, engine.Alpha(0xffde77, fade))
+		c.Stroke(mx, my, u, v, 2, engine.Alpha(0xffad44, fade))
+		let h = cam.Size((f - 16) * (100 - f) / (45 + 8 * k))
+		c.Box(u - 3, v - h, 6, 5, engine.Alpha(0x853c24, fade))
+		c.Box(u - 3, v - h - 2, 5, 4, engine.Alpha(0xffc364, fade))
+	}
+}
+
+fun HealLink(c: engine.Canvas, cam: Camera, g: ^game.Session, e: game.Effect, f: I64) {
+	let from = match g.people.Get(e.amount) {
+		.Some(a) => a
+		.None => return
+	}
+	let to = match g.people.Get(e.face) {
+		.Some(a) => a
+		.None => return
+	}
+	let x = cam.Wx((*from).X())
+	let y = cam.Wy((*from).Y() - 20)
+	let u = cam.Wx((*to).X())
+	let v = cam.Wy((*to).Y() - 19)
+	for i in [0, 1, 2, 3, 4, 5, 6, 7] {
+		let t = f * 3 / 2 - 7 * i
+		if t < 0 || t > 100 { continue }
+		let px = x + (u - x) * t / 100
+		let py = y + (v - y) * t / 100 - cam.Size(t * (100 - t) / 84)
+		c.Glow(px, py, cam.Size(15), engine.Alpha(0x59ffd7, 230 - i * 24))
+		Star(c, px, py, 9 - i, 0xdcfff1)
+	}
+}

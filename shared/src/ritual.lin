@@ -1,0 +1,134 @@
+//! Each quadrant has one public gathering around its distant windlight.
+//! Only a zone loop advances the fires. A client never chooses a reward.
+
+import std.json
+
+pub const RITUAL_MS: I64 = 36000
+pub const KINDLE_MS: I64 = 1600
+pub const HELP_MS: I64 = 400
+pub const EMBER_RADIUS: I64 = 29
+pub const RITUAL_RADIUS: I64 = 315
+pub const RITUAL_REST_MS: I64 = 6000
+pub const FORGE_GOLD: I64 = 25
+pub const FORGE_ORE: I64 = 2
+pub const RUNE_POWER: I64 = 60
+pub const ORE_POWER: I64 = 10
+pub const CONTRACT_EXP: I64 = 80
+pub const CONTRACT_GOLD: I64 = 45
+
+pub fun Region(zone: I64) -> Bool {
+	zone >= 1001 && zone <= 1004
+}
+
+pub fun RegionBit(zone: I64) -> I64 {
+	if Region(zone) {
+		1 << zone - 1001
+	} else {
+		0
+	}
+}
+
+pub fun Contract(zone: I64) -> I64 {
+	zone - 900
+}
+
+pub fun Ore(zone: I64) -> I64 {
+	zone - 700
+}
+
+pub fun Seal(zone: I64) -> I64 {
+	zone - 400
+}
+
+pub fun Rune(zone: I64) -> I64 {
+	zone - 300
+}
+
+pub fun BoundItem(id: I64) -> Bool {
+	Region(id + 400) || Region(id + 300)
+}
+
+pub fun Insignia(zone: I64) -> String {
+	match zone {
+		1001 => "松涛"
+		1002 => "流火"
+		1003 => "星萤"
+		1004 => "凝霜"
+		_ => ""
+	}
+}
+
+pub fun RuneCount(mask: I64) -> I64 {
+	var rank = 0
+	for zone in [1001, 1002, 1003, 1004] {
+		if mask & RegionBit(zone) != 0 {
+			rank += 1
+		}
+	}
+	rank
+}
+
+// Hand-placed points. A short journey from the shrine fits on screen, yet
+// the circles never overlap it or each other. Anyone may tend a free one.
+pub fun Ember(zone: I64, index: I64) -> Point {
+	let base = Light(zone)
+	let sx = if zone == 1001 || zone == 1003 { 1 } else { -1 }
+	let sy = if zone < 1003 { 1 } else { -1 }
+	let dx = match index {
+		0 => -133
+		1 => 146
+		_ => -60
+	}
+	let dy = match index {
+		0 => -26
+		1 => -53
+		_ => 126
+	}
+	Point{ x: SiteX(base) + dx * sx; y: SiteY(base) + dy * sy }
+}
+
+pub fun NearLight(zone: I64, x: I64, y: I64) -> Bool {
+	let id = Light(zone)
+	DistSq(x, y, SiteX(id), SiteY(id)) <= RITUAL_RADIUS * RITUAL_RADIUS
+}
+
+pub struct Ritual {
+	pub endAt: I64 = 0
+	pub charge: List[I64]
+	pub helped: Bool = false
+}
+
+def Ritual {
+	pub fun Idle() -> Ritual {
+		Ritual{ charge: [0, 0, 0] }
+	}
+
+	pub fun Lit(self) -> I64 {
+		var n = 0
+		for v in self.charge {
+			if v == KINDLE_MS {
+				n += 1
+			}
+		}
+		n
+	}
+
+	pub fun Active(self, at: I64) -> Bool {
+		self.endAt > at && self.Lit() < 3
+	}
+
+	pub fun Encode(self) -> String {
+		if self.endAt == 0 { return "" }
+		let flag = if self.helped { "1" } else { "0" }
+		",\"ritual\":[" + self.endAt.ToString() + "," + self.charge[0].ToString() + "," + self.charge[1].ToString() + "," + self.charge[2].ToString() + "," + flag + "]"
+	}
+
+	pub fun Read(obj: json.JsonValue) -> Ritual {
+		let a = Numbers(*obj.Get("ritual"))
+		if a.Len() != 5 || a[0] <= 0 { return Ritual.Idle() }
+		for i in [1, 2, 3] {
+			if a[i] < 0 || a[i] > KINDLE_MS { return Ritual.Idle() }
+		}
+		Ritual{ endAt: a[0]; charge: [a[1], a[2], a[3]]; helped: a[4] == 1 }
+	}
+}

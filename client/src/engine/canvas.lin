@@ -70,6 +70,7 @@ pub struct Canvas {
 	pub vault: raylib.Texture
 	pub actors: raylib.Texture
 	pub rangers: raylib.Texture
+	pub edges: raylib.Texture
 	pub travelers: raylib.Texture
 	pub props: raylib.Texture
 	pub scenery: List[Prop]
@@ -106,6 +107,7 @@ def Canvas {
 			vault: rl.LoadTexture("assets/vault.png")
 			actors: rl.LoadTexture("assets/actors.png")
 			rangers: rl.LoadTexture("assets/rangers.png")
+			edges: rl.LoadTexture("assets/edges.png")
 			travelers: rl.LoadTexture("assets/wayfarers.png")
 			props: rl.LoadTexture("assets/props.png")
 			scenery: ReadProps()
@@ -120,7 +122,7 @@ def Canvas {
 		for t in self.ground {
 			self.rl.UnloadTexture(t)
 		}
-		for t in [self.vault, self.actors, self.rangers, self.travelers, self.props, self.icons, self.chart, self.glow, self.shade] {
+		for t in [self.vault, self.actors, self.rangers, self.edges, self.travelers, self.props, self.icons, self.chart, self.glow, self.shade] {
 			self.rl.UnloadTexture(t)
 		}
 		self.rl.UnloadFont(self.font)

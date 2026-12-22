@@ -11,12 +11,12 @@ def Hud {
 		if Heading(c, x, y, 688, "风灯遗迹", "沿路点亮四境风灯，或前往中央石门挑战守卫。联机时游戏持续进行。") {
 			self.panel = ""
 		}
-		let keys = ["WASD", "左键", "Q   E", "R", "空格", "F", "M", "P", "B   J", "Enter", "F2   F3", "F11"]
-		let labels = ["行走，右键点地移动", "追击，按住或 K 连续普攻", "重击打断精英，旋风斩", "治疗自身或指向的队友", "沿移动方向冲出红圈", "问路、读铭文或挑战守卫", "大地图，滚轮调整镜头", "组队与跟随，Y 接受邀请", "行囊、委托与精英巡逻点", "世界聊天，Esc 取消输入", "隐藏界面与调试信息", "切换全屏"]
+		let keys = ["WASD", "左键", "Q   E", "R", "空格", "F", "T", "M", "P", "B   J", "G", "Enter", "F2   F3", "F11"]
+		let labels = ["行走，右键点地移动", "追击，按住或 K 连续普攻", "重击打断精英，旋风斩", "治疗自身或指向的队友", "沿移动方向冲出红圈", "问路、发起聚火或进遗迹", "追踪未点亮的火种", "大地图，滚轮调整镜头", "组队与跟随，Y 接受邀请", "行囊、委托与精英巡逻点", "在野外锻造四境剑印", "世界聊天，Esc 取消输入", "隐藏界面与调试信息", "切换全屏"]
 		var i = 0
 		for i < keys.Len() {
-			let u = x + 24 + i / 6 * 327
-			let v = y + 111 + i % 6 * 39
+			let u = x + 24 + i / 7 * 327
+			let v = y + 106 + i % 7 * 35
 			Key(c, u, v, 71, keys[i])
 			c.Text(labels[i], u + 85, v + 1, 17, IVORY)
 			i += 1
@@ -109,6 +109,7 @@ def Hud {
 				"keeper" => self.Keeper(c, g)
 				"party" => self.Party(c, g)
 				"quest" => self.Quest(c, g)
+				"forge" => self.ForgePanel(c, g)
 				"ranks" => self.Ranks(c, g)
 				"mail" => self.Mail(c, g)
 				_ => self.Help(c, g)

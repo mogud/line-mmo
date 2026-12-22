@@ -1,0 +1,169 @@
+@file:When(BuildTarget.IS_TEST)
+
+import line_mmo.server
+import mmo_client.game
+import mmo_shared as play
+import std.strings
+import std.testing
+
+@Test
+fun TestWindlightExpedition(t: ^testing.Test) {
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let a = game.Session.New(app.Port(), 1)
+	let b = game.Session.New(app.Port(), 2)
+	let c = game.Session.New(app.Port(), 3)
+	let d = game.Session.New(app.Port(), 4)
+	defer {
+		(*a).Close()
+		(*b).Close()
+		(*c).Close()
+		(*d).Close()
+	}
+	let lead = box Hud.New()
+	let ally = box Hud.New()
+	let other = box Hud.New()
+	let remote = box Hud.New()
+	let team = [a, b, c, d]
+	let huds = [lead, ally, other, remote]
+	let wait = (ms: I64, done: () -> Bool) => RunFieldTeam(team, huds, false, ms, done)
+	// Profile queries and the bound scene arrive on different connections.
+	if !wait(4800, () => {
+		for g in team {
+			if !(*g).Ready() || !(*g).World() || g.items.Len() == 0 { return false }
+		}
+		true
+	}) {
+		t.Fail("login " + a.error + b.error + c.error)
+		return
+	}
+	t.Assert((*a).Accept(1001) && (*a).Accept(1002), "two contracts")
+	t.Assert(!(*a).Kindle(), "remote attempt")
+	(*lead).Patrol(a, 1003)
+	let post = play.ElitePost(1003)
+	t.Assert(lead.navigate && lead.hunt == 1003, "remote patrol from " + a.scene.ToString() + " " + a.notice)
+	t.Equal(a.markerX, post.x)
+	t.Equal(a.markerY, post.y)
+	(*remote).Mark(d, play.CENTER + 76, play.CENTER - 76, true)
+	(*lead).Go(a, 1)
+	if !wait(7800, () => !lead.navigate && (*a).Site() == 1 && a.contracts == 3) {
+		t.Fail("first camp or contracts " + a.notice)
+		return
+	}
+	let elite = play.EliteId(1001)
+	(*lead).Hunt(a)
+	if !wait(13200, () => {
+		if !lead.navigate && a.people.Has(elite) {
+			if !(*a).Cast(2, elite, false) && !(*a).Cast(3, elite, false) {
+				_ = (*a).Cast(1, elite, false)
+			}
+		}
+		a.quest == 1 && (*a).Count(301) == 2
+	}) {
+		t.Fail("ore " + a.notice)
+		return
+	}
+	t.Equal(a.completed, 0)
+	t.Assert(!(*a).CanForge(1001), "crystals alone cannot forge")
+	(*lead).Go(a, 0)
+	(*ally).Go(b, 0)
+	(*other).Go(c, 0)
+	if !wait(24800, () => {
+		for g in team {
+			if g.me.raw.hp < 200 {
+				_ = (*g).Cast(4, g.pid, false)
+			}
+		}
+		!lead.navigate && !ally.navigate && !other.navigate && (*a).Site() == 0 && (*b).Site() == 0 && (*c).Site() == 0
+	}) {
+		t.Fail("route " + a.notice + " / " + b.notice + " / " + c.notice + " HP " + a.me.raw.hp.ToString() + " " + b.me.raw.hp.ToString() + " " + c.me.raw.hp.ToString())
+		return
+	}
+	t.Equal(d.scene, 1002)
+	t.Assert(wait(4900, () => (*a).Cool(4) == 0), "healer off cooldown")
+	t.Assert((*a).Cast(4, b.pid, true), "heal a nearby player")
+	t.Assert(wait(1000, () => {
+		if b.me.raw.shield <= 0 { return false }
+		for fx in c.effects {
+			if fx.kind == "link" && fx.amount == a.pid && fx.face == b.pid { return true }
+		}
+		false
+	}), "confirmed heal link visible to a bystander")
+	(*lead).Visit(a)
+	t.Assert(lead.panel == "keeper" && !(*a).Gathering(), "inspect before starting")
+	(*lead).Visit(a)
+	if lead.panel != "" || !wait(1600, () => (*a).Gathering() && (*b).Gathering() && (*c).Gathering() && (*d).Remaining(1001) > 0) {
+		t.Fail("gathering " + a.notice)
+		return
+	}
+	t.Assert((*d).Remaining(1001) > 33000 && !(*d).Gathering(), "other host should have a fresh map signal only")
+	t.Equal(a.ritual.endAt, c.ritual.endAt)
+	(*lead).Tend(a, 0)
+	(*ally).Tend(b, 1)
+	t.Assert(wait(5100, () => a.ritual.charge[0] > 0 && b.ritual.charge[1] > 0 && c.ritual.charge[0] > 0 && c.ritual.charge[1] > 0), "both circles occupied")
+	t.Equal((*a).NextEmber(), 0)
+	t.Equal((*b).NextEmber(), 1)
+	t.Equal((*c).NextEmber(), 2)
+	if !wait(6800, () => a.ritual.Lit() == 2 && b.ritual.Lit() == 2 && c.ritual.Lit() == 2 && a.ritual.helped && b.ritual.helped) {
+		t.Fail("parallel charges " + a.ritual.Lit().ToString() + a.notice)
+		return
+	}
+	t.Assert(!c.ritual.helped && (*a).NextEmber() == 2, "bystander or routing")
+	(*lead).Tend(a, (*a).NextEmber())
+	if !wait(6900, () => a.completed == 1 && b.completed == 1 && c.ritual.Lit() == 3 && (*d).Remaining(1001) == 0) {
+		t.Fail("contract acknowledgement " + a.notice + " " + b.notice)
+		return
+	}
+	t.Assert(!(*a).ClaimSeal(1002) && !(*c).ClaimSeal(1001), "no credit to bystanders or another region")
+	t.Assert(wait(1100, () => a.emberWard == 3 && b.emberWard == 2 && c.emberWard == 0), "only the players on the fires are sheltered")
+	t.Assert((*a).ClaimSeal(1001) && (*b).ClaimSeal(1001), "claims")
+	if !wait(2100, () => (*a).CanForge(1001) && (*b).Count(601) == 1 && a.redeemed == 1 && a.level == 2 && a.gold == 200) {
+		t.Fail("seal and material " + a.notice + " gold " + a.gold.ToString())
+		return
+	}
+	t.Assert(!(*b).CanForge(1001), "missing ore")
+	let before = a.power
+	let hp = a.me.raw.maxHp
+	t.Assert((*a).Forge(1001), "forge")
+	if !wait(2800, () => {
+		if let .Some(seen) = b.people.Get(a.pid) {
+			return seen.raw.runes == 1 && a.runes == 1 && a.me.raw.runes == 1 && a.me.raw.maxHp > hp && a.gold == 175 && a.power == before + 40
+		}
+		false
+	}) {
+		t.Fail("live stats or observer " + a.notice + " power " + a.power.ToString() + " HP " + a.me.raw.maxHp.ToString())
+		return
+	}
+	t.Assert((*a).Count(301) == 0 && (*a).Count(601) == 0 && !(*a).Forge(1001), "consumed once")
+	t.Equal(c.completed, 0)
+	t.Equal(c.contracts, 0)
+	t.Equal(d.contracts, 0)
+	t.Equal(a.quest, 1)
+	let stats = app.cluster.LoadPlayerCombatStats(1, a.pid)
+	t.Equal(stats.runes, 1)
+	t.Equal(stats.atk, 57)
+	t.Equal(stats.maxHp, a.me.raw.maxHp)
+	(*lead).Mark(a, play.CENTER + 60, play.SiteY(0), true)
+	if !wait(18300, () => {
+		if a.me.raw.hp < 225 {
+			_ = (*a).Cast(4, a.pid, false)
+		}
+		a.scene == 1002 && !lead.navigate
+	}) {
+		t.Fail("handoff " + a.notice)
+		return
+	}
+	t.Equal(a.me.raw.maxHp, stats.maxHp)
+	t.Equal(a.me.raw.runes, 1)
+	t.Equal(a.ritual.endAt, 0)
+	t.Equal(a.emberWard, 0)
+	Println("Windlight 3/3, credits 1/1/0, power " + before.ToString() + " -> " + a.power.ToString() + " HP " + hp.ToString() + " -> " + stats.maxHp.ToString() + " after transfer")
+}

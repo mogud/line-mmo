@@ -22,6 +22,7 @@ pub struct Avatar {
 	pub flash: I64 = 0
 	pub swing: I64 = 0
 	pub action: I64 = 0
+	pub backhand: Bool = false
 	threatenedAt: I64 = 0
 	resolvedAt: I64 = 0
 }
@@ -96,6 +97,39 @@ def Avatar {
 		self.action > 0 && now - self.swing < (if self.action == 1 { 314 } else { 420 })
 	}
 
+	fun Swing(var self, skill: I64, now: I64) {
+		self.backhand = skill == 1 && self.action == 1 && !self.backhand && now - self.swing < 1100
+		self.action = skill
+		self.swing = now
+	}
+
+	// Base and reverse cuts have separate silhouettes. Motion uses distance
+	// for stride timing, but skill and dash poses use their own elapsed time.
+	pub fun Pose(self, now: I64, dash: I64) -> I64 {
+		if self.raw.hp <= 0 { return 31 }
+		if dash > 0 {
+			if dash > play.DASH_MS - 36 { return 38 }
+			if dash < 39 { return 39 }
+			return 30
+		}
+		if self.Busy(now) {
+			let age = math.MaxI64(0, now - self.swing)
+			if self.action == 1 {
+				return (if self.backhand { 32 } else { 12 }) + math.MinI64(5, age / 52)
+			}
+			if self.action == 2 { return 18 + math.MinI64(5, age / 70) }
+			if self.action == 3 {
+				if age < 43 { return 40 }
+				if age >= 377 { return 41 }
+				return 24 + age / 52 % 2
+			}
+			return 26 + age / 140
+		}
+		if self.flash > now { return 29 }
+		if self.walking { return 4 + (self.step / 7.5) as I64 % 8 }
+		(now + self.raw.id * 103) / 300 % 4
+	}
+
 	pub fun ChipHealth(self, now: I64) -> I64 {
 		let age = now - self.chipAt
 		if age >= 590 || self.chip <= self.raw.hp { return self.raw.hp }
@@ -126,8 +160,7 @@ def Avatar {
 		}
 		self.Damage(a.hp, now)
 		if a.skill > 0 && a.castAt != self.raw.castAt {
-			self.action = a.skill
-			self.swing = now
+			self.Swing(a.skill, now)
 		}
 		self.updated = now
 		self.raw = a
@@ -171,6 +204,7 @@ pub struct Effect {
 	pub amount: I64 = 0
 	pub face: I64 = 1
 	pub lane: I64 = 0
+	pub bleed: Bool = false
 	pub label: String = ""
 }
 
@@ -193,6 +227,15 @@ pub struct Session {
 	pub area: I64 = 0
 	pub stamp: I64 = 0
 	pub serverAt: I64 = 0
+	pub ritual: play.Ritual
+	flares: List[I64]
+	pub contracts: I64 = 0
+	pub completed: I64 = 0
+	pub redeemed: I64 = 0
+	pub runes: I64 = 0
+	pub forgedAt: I64 = 0
+	pub lastRune: I64 = 0
+	syncAt: I64 = 0
 	pub lastFrame: I64 = 0
 	pub loading: Bool = true
 	pub disconnected: Bool = false
@@ -257,6 +300,7 @@ pub struct Session {
 	pub effects: List[Effect]
 	pub sounds: List[String]
 	pub journal: I64 = 0
+	pub emberWard: I64 = 0
 	pub discovery: I64 = -1
 	pub discoveredAt: I64 = 0
 	pub marker: Bool = false
@@ -295,6 +339,8 @@ def Session {
 			me: Avatar.New(a, 0)
 			predicted: play.Motion.Spawn(a.x, a.y)
 			route: play.Route.New()
+			ritual: play.Ritual.Idle()
+			flares: [0, 0, 0, 0]
 			cooldown: [0, 0, 0, 0, 0]
 			items: []
 			letters: []
@@ -389,6 +435,8 @@ def Session {
 }
 
 pub fun ItemName(id: I64) -> String {
+	if play.Region(id + 400) { return play.Insignia(id + 400) + "灯芯" }
+	if play.Region(id + 300) { return play.Insignia(id + 300) + "剑印" }
 	match id {
 		1001 => "新手经验药水"
 		2001 => "巡林铁剑"
@@ -402,6 +450,8 @@ pub fun ItemName(id: I64) -> String {
 }
 
 pub fun IconFor(id: I64) -> I64 {
+	if play.Region(id + 400) { return 7 }
+	if play.Region(id + 300) { return 0 }
 	if id >= 301 && id <= 304 { return 10 + id - 301 }
 	if id == 1001 { return 6 }
 	if id == 2001 { return 0 }

@@ -20,6 +20,8 @@ fun Main() {
 	var journey = false
 	var circuit = false
 	var hunt = 0
+	var forge = false
+	var forgeAll = false
 	var muted = false
 	var width = 1280
 	var height = 720
@@ -45,6 +47,12 @@ fun Main() {
 		}
 		if arg == "--hunt" || arg.StartsWith("--hunt=") {
 			hunt = if arg == "--hunt" { 1 } else { math.ClampI64(I64.Parse(arg.Slice(7, arg.Len())) ?? 1, 1, 4) }
+			tour = true
+		}
+		if arg == "--forge" || arg.StartsWith("--forge=") {
+			forge = true
+			forgeAll = arg == "--forge=all"
+			hunt = if arg == "--forge" || forgeAll { 1 } else { math.ClampI64(I64.Parse(arg.Slice(8, arg.Len())) ?? 1, 1, 4) }
 			tour = true
 		}
 		if arg == "--journey" || arg == "--circuit" {
@@ -111,6 +119,8 @@ fun Main() {
 	(*hud).muted = muted
 	var route = Tour{
 		hunt: hunt
+		forge: forge
+		forgeAll: forgeAll
 		team: team
 		record: record
 		journey: journey
@@ -208,6 +218,13 @@ fun Main() {
 			route.Observe(g, *cam, *c)
 			if route.complete {
 				if hunt > 0 {
+					if forge {
+						let mask = if forgeAll { 15 } else { play.RegionBit(1000 + hunt) }
+						if route.deaths > 0 || route.wardsChecked != play.RuneCount(mask) || g.runes != mask || g.me.raw.runes != mask || g.redeemed != mask || g.interrupts < play.RuneCount(mask) || g.fieldDodges < play.RuneCount(mask) {
+							os.Exit(2)
+						}
+						break
+					}
 					if g.lootItem != 300 + hunt || g.lootCount != 2 || g.fieldDodges == 0 || g.interrupts == 0 {
 						os.Exit(2)
 					}
@@ -219,14 +236,16 @@ fun Main() {
 				break
 			}
 		}
-		if (smoke || tour) && (g.disconnected && retries >= 3 || time.ElapsedNanos(start) > (if circuit {
+		if (smoke || tour) && (g.disconnected && retries >= 3 || time.ElapsedNanos(start) > (if forgeAll {
+			420000000000
+		} else if circuit {
 			240000000000
-		} else if journey || team {
+		} else if journey || team || forge {
 			125000000000
 		} else {
 			70000000000
 		})) {
-			Println("Smoke test failed: " + g.error)
+			Println("Smoke test failed: " + g.error + " step " + route.step.ToString() + " " + g.notice + " hp " + g.me.raw.hp.ToString() + " at " + (*g).X().ToString() + "," + (*g).Y().ToString())
 			os.Exit(1)
 		}
 	}

@@ -2,7 +2,7 @@
 
 ## Playable Windows client · 风灯遗迹
 
-See the [client and build guide](client/README.md) for the Lin desktop client, loopback memory server, four-zone world, party navigation, regional elite encounters and co-op dungeon. Run `.\build-game.ps1 -Zip` and open `dist\Play.cmd` to play. Press **M** to travel to a windlight or **J** to find a nearby elite. Open `dist\Player2.cmd` for a second player.
+Run `.\build-game.ps1 -Zip` and open `dist\Play.cmd` to play the [Lin desktop client](client/README.md). Press **J** to take a regional contract and hunt an elite. Travel across the seamless world with **M**, gather embers at a windlight with **F** and **T**, then forge a rune with **G**. Open `dist\Player2.cmd` for dungeon or field co-op. Both launchers enable local saves on the loopback server. Running `StonewardServer.exe` without `--save` retains the in-memory test mode.
 
 ## Server and validation suite
 

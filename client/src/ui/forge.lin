@@ -1,0 +1,158 @@
+//! Four inlaid stones on one blade. The metal and light are drawn in pixel
+//! steps so the preview scales independently of the character animation.
+
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_client.view
+import mmo_shared as play
+import std.strings
+
+fun Blade(c: engine.Canvas, g: ^game.Session, zone: I64, x: I64, y: I64) {
+	let hue = view.Hue(zone)
+	let rank = play.RuneCount(g.runes)
+	let flash = if g.lastRune == zone { math.ClampI64(1500 - g.now + g.forgedAt, 0, 1500) } else { 0 }
+	c.Glow(x, y, 198, engine.Alpha(hue, 72 + rank * 14 + flash / 13))
+	c.Ring(x, y, 152, 1, 0x526052)
+	c.Ring(x, y, 132, 2, engine.Alpha(hue, 80))
+	c.Ring(x, y, 117, 1, engine.Alpha(hue, 49))
+	let angle = g.now / 60 % 360
+	for i in [0, 90, 180, 270] {
+		c.Arc(x, y, 142, 3, angle + i, angle + i + 34, engine.Alpha(hue, 150))
+		c.Arc(x, y, 138, 1, angle + i + 22, angle + i + 54, COPPER)
+	}
+	for j in [-1, 1] {
+		for k in [-1, 1] {
+			c.Line(x + j * 163, y, x, y + k * 163, 0x59706e)
+			c.Line(x + j * 151, y, x, y + k * 151, 0x425a65)
+			let region = 1001 + (j + 1) / 2 + k + 1
+			let lit = g.runes & play.RegionBit(region) != 0
+			let u = x + 108 * j
+			let v = y + 108 * k
+			if lit {
+				c.Glow(u, v, 52, engine.Alpha(view.Hue(region), 210))
+			}
+			c.Dot(u, v, 25, DARK)
+			c.Ring(u, v, 25, 2, if lit { GOLD } else { 0x465960 })
+			view.Crest(c, region, u, v, 39, if lit { 255 } else { 86 })
+		}
+	}
+	// A tapered edge, a recessed fuller and a split, upswept crossguard.
+	let v = y + engine.Round(4.0 * math.Sin((g.now % 3200) as F64 * 0.0019634954))
+	c.Box(x - 10, v + 57, 21, 84, 0x071321)
+	c.Box(x - 7, v + 60, 15, 79, 0x744236)
+	for h in [85, 97, 109, 121] {
+		c.Stroke(x - 7, v + h, x + 8, v + h - 6, 5, 0xc49055)
+	}
+	Gem(c, x, v + 143, 15, 0x5f3c2b)
+	Gem(c, x, v + 141, 12, GOLD)
+	Gem(c, x, v + 141, 7, hue)
+	var i = 0
+	for i < 52 {
+		let yy = v - 154 + i * 4
+		let w = if i < 9 {
+			2 + i * 2
+		} else if i >= 44 {
+			18 + (i - 44) * 2
+		} else {
+			18
+		}
+		c.Box(x - w - 3, yy, w * 2 + 7, 4, 0x163049)
+		c.Box(x - w, yy, w * 2 + 1, 4, 0x89cddd)
+		c.Box(x - w, yy, w, 4, if i % 19 < 4 { 0xffffff } else { 0xd9f4ed })
+		c.Box(x + w - 3, yy, 4, 4, 0xe0fbfe)
+		if i > 8 {
+			c.Box(x - 5, yy, 11, 4, 0x327287)
+			c.Box(x - 1, yy, 3, 4, hue)
+		}
+		i += 1
+	}
+	for z in [1001, 1002, 1003, 1004] {
+		let yy = v - 90 + (z - 1001) * 34
+		let active = g.runes & play.RegionBit(z) != 0
+		Gem(c, x, yy, 12, 0x173e51)
+		Gem(c, x, yy, 10, if active { GOLD } else { 0x679eac })
+		Gem(c, x, yy, 7, if active { view.Hue(z) } else { 0x16374b })
+		if active {
+			c.Glow(x, yy, 38, engine.Alpha(view.Hue(z), 160))
+			Gem(c, x - 2, yy - 2, 3, 0xffffff)
+		}
+	}
+	for j in [-1, 1] {
+		for h in [0, 1, 2, 3, 4, 5, 6, 7, 8] {
+			let dx = x + j * (h * 8 + 4) - 5
+			let dy = v + 50 - h * h / 2
+			c.Box(dx, dy, 11, 29 - h * 2, 0x614436)
+			c.Box(dx, dy, 11, 22 - h, 0xd88a42)
+			c.Box(dx, dy, 11, 7, 0xffdf94)
+			c.Box(dx, dy + 8, 11, 5, 0xefbd66)
+		}
+	}
+	Gem(c, x, v + 59, 33, 0x623626)
+	Gem(c, x, v + 57, 30, GOLD)
+	Gem(c, x, v + 57, 24, 0x213c45)
+	view.Crest(c, zone, x, v + 57, 36, 255)
+	if flash > 0 {
+		c.Ring(x, v + 57, 25 + (1500 - flash) / 12, 1 + flash / 240, engine.Alpha(hue, flash / 7))
+		c.Glow(x, v + 57, 130, engine.Alpha(IVORY, flash / 6))
+	}
+}
+
+fun Ingredient(c: engine.Canvas, g: ^game.Session, x: I64, y: I64, id: I64, need: I64) {
+	let n = (*g).Count(id)
+	ItemIcon(c, id, x, y, 42)
+	c.Text(game.ItemName(id), x + 58, y + 10, 19, IVORY)
+	c.Right(n.ToString() + " / " + need.ToString(), x + 393, y + 10, 20, if n >= need { TEAL } else { LOW })
+}
+
+def Hud {
+	fun ForgePanel(var self, c: engine.Canvas, g: ^game.Session) {
+		let x = c.w / 2 - 443
+		let y = c.h / 2 - 289
+		Panel(c, x, y, 886, 578)
+		if Heading(c, x, y, 886, "风灯锻炉", "每个地区可铭刻一次，四枚剑印共用一把剑。") {
+			self.panel = ""
+		}
+		c.Right("战力  " + g.power.ToString() + "     金币  " + g.gold.ToString(), x + 801, y + 36, 19, IVORY)
+		c.Box(x + 416, y + 106, 1, 438, 0x3a515b)
+		let u = x + 445
+		self.ChooseRegion(c, g, u, y + 105)
+		let zone = self.selection
+		let bit = play.RegionBit(zone)
+		let rank = play.RuneCount(g.runes)
+		let done = g.runes & bit != 0
+		Blade(c, g, zone, x + 211, y + 288)
+		c.Center(if rank == 4 { "四境归一" } else { "守灯长剑" }, x + 211, y + 468, 26, GOLD)
+		c.Center("已铭刻   " + rank.ToString() + " / 4     净增战力  +" + (rank * game.NetPower()).ToString(), x + 211, y + 511, 18, IVORY)
+		c.Text(game.ItemName(play.Rune(zone)), u, y + 221, 25, view.Hue(zone))
+		c.Right("战力  +" + play.RUNE_POWER.ToString(), u + 400, y + 226, 20, GOLD)
+		c.Text("扣除两枚晶石的战力，实际提升 " + game.NetPower().ToString() + " 点。", u, y + 263, 18, MUTED)
+		c.Box(u, y + 301, 410, 1, 0x43545b)
+		if done {
+			c.Glow(u + 205, y + 380, 86, engine.Alpha(view.Hue(zone), 109))
+			view.Crest(c, zone, u + 205, y + 376, 94, 255)
+			c.Center(play.Insignia(zone) + "剑印已铭刻", u + 205, y + 433, 21, IVORY)
+			if Button(c, u, y + 501, 411, 48, "返回野外", true) {
+				self.panel = ""
+			}
+			return
+		}
+		Ingredient(c, g, u, y + 318, play.Seal(zone), 1)
+		Ingredient(c, g, u, y + 369, play.Ore(zone), play.FORGE_ORE)
+		c.Text("锻造费用", u + 58, y + 430, 19, IVORY)
+		c.Right(play.FORGE_GOLD.ToString() + "  金币", u + 393, y + 430, 19, GOLD)
+		if (*g).CanForge(zone) {
+			if Button(c, u, y + 501, 411, 48, "锻造" + play.Insignia(zone) + "剑印    消耗 " + play.FORGE_GOLD.ToString() + " 金币", true) {
+				_ = (*g).Forge(zone)
+			}
+		} else {
+			if Button(c, u, y + 501, 196, 48, "守灯取灯芯", (*g).Count(play.Seal(zone)) == 0) {
+				self.Toggle(g, "quest")
+				self.selection = zone
+			}
+			if Button(c, u + 211, y + 501, 200, 48, "挑战精英取晶石", (*g).Count(play.Seal(zone)) > 0) {
+				self.Patrol(g, zone)
+			}
+		}
+	}
+}

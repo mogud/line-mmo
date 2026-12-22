@@ -94,6 +94,11 @@ def Hud {
 			let sx = u + (if id < 0 { 300 } else { play.SiteX(id) / 10 })
 			let sy = v + (if id < 0 { 300 } else { play.SiteY(id) / 10 })
 			let major = id < 0 || play.IsLight(id)
+			if play.IsLight(id) && (*g).Remaining(1001 + id / play.SITES_PER_ZONE) > 0 {
+				let pulse = g.now / 50 % 15
+				c.Glow(sx, sy, 56, engine.Alpha(0xffb237, 176))
+				c.Ring(sx, sy, 24 + pulse, 3, engine.Alpha(GOLD, 235 - pulse * 13))
+			}
 			let size = if major { 45 } else { 32 }
 			let over = c.Over(sx - size / 2, sy - size / 2, size, size)
 			if over {
@@ -137,7 +142,21 @@ def Hud {
 			c.Box(r, ry, 3, 40, view.Hue(z))
 			Token(c, if found { 3 } else { 2 }, r + 25, ry + 20, 33)
 			c.Text(game.SiteName(target), r + 50, ry + 9, 19, IVORY)
-			c.Right(if found { "已点亮" } else { "前往" }, r + width - 14, ry + 11, 17, if found { GOLD } else { TEAL })
+			let left = (*g).Remaining(z)
+			let label = if left > 0 {
+				"聚火  " + TimeLabel(left)
+			} else if found {
+				"已点亮"
+			} else {
+				"前往"
+			}
+			c.Right(label, r + width - 14, ry + 11, 17, if left > 0 {
+				0xffb253
+			} else if found {
+				GOLD
+			} else {
+				TEAL
+			})
 			if over && c.click {
 				self.Go(g, target)
 			}
@@ -198,21 +217,38 @@ def Hud {
 	}
 
 	pub fun Hunt(var self, g: ^game.Session) {
-		if !(*g).World() { return }
-		let p = play.ElitePost(g.scene)
+		self.Patrol(g, g.scene)
+	}
+
+	pub fun Patrol(var self, g: ^game.Session, zone: I64) {
+		if !(*g).World() || !play.Region(zone) { return }
+		let p = play.ElitePost(zone)
 		self.Mark(g, p.x, p.y, true)
 		if self.navigate {
-			self.hunt = g.scene
+			self.hunt = zone
+		}
+		(*g).Cue("ui")
+	}
+
+	pub fun Tend(var self, g: ^game.Session, index: I64) {
+		if !(*g).Gathering() || index < 0 || index > 2 || g.ritual.charge[index] >= play.KINDLE_MS {
+			return
+		}
+		let p = play.Ember(g.scene, index)
+		self.Mark(g, p.x, p.y, true)
+		if self.navigate {
+			self.ember = index
 		}
 		(*g).Cue("ui")
 	}
 
 	fun Quest(var self, c: engine.Canvas, g: ^game.Session) {
-		let x = c.w / 2 - 244
+		let width = if (*g).World() { 948 } else { 488 }
+		let x = (c.w - width) / 2
 		let height = if (*g).World() { 578 } else { 390 }
 		let y = c.h / 2 - height / 2
-		Panel(c, x, y, 488, height)
-		if Heading(c, x, y, 488, "旅人委托", "青岚营地   /   巡林队") {
+		Panel(c, x, y, width, height)
+		if Heading(c, x, y, width, "旅人委托", "巡林队   /   旅途见闻与精英悬赏") {
 			self.panel = ""
 		}
 		c.Text("击败野外精灵或遗迹守卫", x + 26, y + 107, 23, IVORY)
@@ -233,16 +269,19 @@ def Hud {
 		c.Right(play.LightCount(g.journal).ToString() + " / 4", x + 461, y + 287, 20, TEAL)
 		c.Text("营地可休整，点亮第一盏风灯获得灯蛾。", x + 26, y + 325, 18, MUTED)
 		if !(*g).World() { return }
+		c.Box(x + 485, y + 107, 1, 443, 0x425258)
+		self.Contracts(c, g, x + 509, y)
 		c.Box(x + 26, y + 368, 436, 1, 0x425258)
-		view.Crest(c, g.scene, x + 43, y + 404, 32, 255)
-		let name = view.MonsterName(g.scene - 1000)
-		c.Text("精英 · " + name, x + 68, y + 390, 23, GOLD)
-		c.Right(game.EliteName(g.scene), x + 461, y + 394, 18, view.Hue(g.scene))
-		let tip = if g.scene == 1003 { "环内中心安全，也可用 Q 重击打断。" } else { "沿箭头离开红圈，也可用 Q 重击打断。" }
+		let zone = self.selection
+		view.Crest(c, zone, x + 43, y + 404, 32, 255)
+		let name = view.MonsterName(zone - 1000)
+		c.Text(play.ZoneName(zone) + " · " + name, x + 68, y + 390, 23, GOLD)
+		c.Right(game.EliteName(zone), x + 461, y + 394, 18, view.Hue(zone))
+		let tip = if zone == 1003 { "环内中心安全，也可用 Q 重击打断。" } else { "沿箭头离开红圈，也可用 Q 重击打断。" }
 		c.Text(tip, x + 26, y + 433, 18, IVORY)
-		c.Text("同区 180 米内的存活队友各得一份奖励。", x + 26, y + 462, 17, MUTED)
+		c.Text(game.ItemName(play.Ore(zone)) + " × 2    同区 180 米内的存活队友共享掉落", x + 26, y + 462, 17, MUTED)
 		if Button(c, x + 26, y + 506, 207, 46, "前往精英巡逻点", true) {
-			self.Hunt(g)
+			self.Patrol(g, zone)
 		}
 		if Button(c, x + 248, y + 506, 214, 46, "M    打开世界地图", false) {
 			self.Toggle(g, "map")

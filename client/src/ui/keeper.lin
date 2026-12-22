@@ -18,6 +18,14 @@ fun Greeting(zone: I64) -> String {
 def Hud {
 	pub fun Visit(var self, g: ^game.Session) {
 		if (*g).Site() < 0 { return }
+		if self.panel == "keeper" && play.IsLight((*g).Site()) {
+			if (*g).Gathering() {
+				self.Tend(g, (*g).NextEmber())
+			} else if (*g).Kindle() {
+				self.panel = ""
+			}
+			return
+		}
 		self.CancelWalk(g)
 		self.Toggle(g, "keeper")
 		(*g).Move(0, 0, false)
@@ -52,14 +60,24 @@ def Hud {
 		let complete = play.LightCount(g.journal) == 4
 		let inscription = if complete { "四境的风都认得你了。从此，金翅灯蛾为你照路。" } else { "群山之外仍有微光。让四座风灯重燃，唤醒金翅灯蛾。" }
 		c.Text(if light { inscription } else { Greeting(zone) }, x + 157, y + 72, 19, IVORY)
-		let tip = if light { "风灯进度   " + play.LightCount(g.journal).ToString() + " / 4     灯蛾会在野外与你同行" } else { "在火边休整可恢复生命，倒下后可在本区就近复活。" }
+		let tip = if light { "聚火时走进三处光圈，停留至点亮。单人可完成，也可分头行动。" } else { "在火边休整可恢复生命，倒下后可在本区就近复活。" }
 		c.Text(tip, x + 157, y + 112, 17, MUTED)
 		c.Box(x + 24, y + 162, 666, 1, 0x3d5258)
 		let local = play.Light(zone)
 		let goal = if !play.Visited(g.journal, local) { local } else { (*g).NextSite(true) }
 		let next = (*g).NextSite(false)
 		let dest = if goal < 0 { next } else { goal }
-		if dest >= 0 {
+		if light {
+			if (*g).Gathering() {
+				if Button(c, x + 24, y + 182, 225, 46, "F   加入聚火    " + TimeLabel(g.ritual.endAt - (*g).Clock()), true) {
+					self.Visit(g)
+				}
+			} else if g.ritual.endAt != 0 {
+				c.Center("余烬未散    " + TimeLabel(g.ritual.endAt + play.RITUAL_REST_MS - (*g).Clock()), x + 136, y + 193, 19, GOLD)
+			} else if Button(c, x + 24, y + 182, 225, 46, "F   发起聚火    36 秒", true) {
+				self.Visit(g)
+			}
+		} else if dest >= 0 {
 			if Button(c, x + 24, y + 182, 225, 46, "前往" + game.SiteName(dest), true) {
 				self.Go(g, dest)
 			}
@@ -72,8 +90,8 @@ def Hud {
 		if Button(c, x + 450, y + 182, 111, 46, "行图", false) {
 			self.Toggle(g, "map")
 		}
-		if Button(c, x + 573, y + 182, 117, 46, "告别", false) {
-			self.panel = ""
+		if Button(c, x + 573, y + 182, 117, 46, "委托", false) {
+			self.Toggle(g, "quest")
 		}
 	}
 }

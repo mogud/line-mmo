@@ -1,0 +1,55 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.testing
+
+@Test
+fun TestEmberRoutesAndWire(t: ^testing.Test) {
+	for zone in [1001, 1002, 1003, 1004] {
+		let site = Light(zone)
+		for k in [0, 1, 2] {
+			let p = Ember(zone, k)
+			t.Assert(NearLight(zone, p.x, p.y) && SiteAt(p.x, p.y) < 0, "ember must be outside the rest area")
+			var u = -EMBER_RADIUS
+			for u <= EMBER_RADIUS {
+				var v = -EMBER_RADIUS
+				for v <= EMBER_RADIUS {
+					if u * u + v * v <= EMBER_RADIUS * EMBER_RADIUS {
+						t.Assert(!Blocked(p.x + u, p.y + v), "unreachable ember footprint")
+					}
+					v += 1
+				}
+				u += 1
+			}
+			let route = PlotRoute(SiteX(site), SiteY(site), p.x, p.y)
+			t.Assert(route.Len() > 0 && route[route.Len() - 1].x == p.x && route[route.Len() - 1].y == p.y, "ember must be reachable")
+			for other in [0, 1, 2] {
+				if k == other { continue }
+				let q = Ember(zone, other)
+				t.Assert(DistSq(q.x, q.y, p.x, p.y) > 4 * EMBER_RADIUS * EMBER_RADIUS && PlotRoute(q.x, q.y, p.x, p.y).Len() > 0, "separate circles and valid route")
+			}
+		}
+	}
+	let r = Ritual{ endAt: 4200; charge: [0, 122, KINDLE_MS]; helped: true }
+	let wire = Ritual.Read(*json.JsonValue.Parse("{\"at\":200" + r.Encode() + "}"))
+	t.Assert(wire.Lit() == 1 && wire.helped && wire.Active(4199) && !wire.Active(4200), "ritual deadline or wire mismatch")
+	for row in ["[]", "[1,2,3]", "[2,0,0,1601,1]", "[2,-1,0,1,0]"] {
+		t.Assert(Ritual.Read(*json.JsonValue.Parse("{\"ritual\":" + row + "}")).endAt == 0, "ignore bad ritual")
+	}
+	let a = Actor{
+		id: 55
+		kind: 0
+		x: 30
+		y: 70
+		hp: 30
+		maxHp: 50
+		room: 1003
+		journal: 416
+		runes: 13
+	}
+	if let .Some(v) = Actor.Decode(*json.JsonValue.Parse(a.Encode())) {
+		t.Assert(v.journal == 416 && v.runes == 13 && RuneCount(v.runes) == 3, "gear and sites share one snapshot")
+	} else {
+		t.Fail("lost equipped actor")
+	}
+}

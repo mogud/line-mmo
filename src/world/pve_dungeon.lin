@@ -129,10 +129,12 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 		}
 	}
 
+	// Disconnected guests rejoin the field. onLeave removes them from this
+	// list, leaving their score intact without showing a phantom downed ally.
 	let snapshot: (DungeonPlayer) -> String = (p) => {
 		let rows: List[String] = []
 		for m in players.Values() {
-			rows.Push((*m.drive).View(cfg.roomId, m.info.playerId, m.hp, m.info.stats.maxHp, (*m.effects).shieldHp).Encode())
+			rows.Push((*m.drive).View(cfg.roomId, m.info.playerId, m.hp, m.info.stats, (*m.effects).shieldHp).Encode())
 		}
 		let boss = play.Actor{
 			id: cfg.bossId
@@ -162,6 +164,9 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 		}
 		onInput: (pid, seq, payload) => {
 			let inp = try ParsePlayerInput(payload, cfg.playable)
+			if inp.op == "kindle" {
+				return .Err(core.Error.Rejected("not-in-zone", "windlights are in the open world"))
+			}
 			var p = match players.Get(pid) {
 				.Some(v) => v
 				.None => return .Err(core.Error.Rejected("not-a-member", "player missing"))
@@ -304,7 +309,7 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 						damage.Set(te.bleedSourceId, (damage.Get(te.bleedSourceId) ?? 0) + te.hpLost)
 					}
 					checkEnrage()
-					cfg.pushFn(playerIds, "combat_event", EncodeCombatEvent(te.bleedSourceId, cfg.bossId, SKILL_HEAVY_STUN, te.hpLost, false, te.absorbed, *bossHp))
+					cfg.pushFn(playerIds, "combat_event", EncodeImpact(te.bleedSourceId, cfg.bossId, SKILL_HEAVY_STUN, te.hpLost, false, te.absorbed, *bossHp, cfg.playable))
 				}
 			}
 
@@ -446,8 +451,6 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 		}
 		onLeave: (leaving) => {
 			if cfg.playable {
-				// Disconnected guests rejoin the field, not this instance.
-				// Keep their score but stop publishing a phantom downed ally.
 				_ = players.Delete(leaving)
 			}
 		}

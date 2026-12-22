@@ -25,7 +25,7 @@ def Mixer {
 		}
 		if device.IsReady() {
 			unsafe MasterVolume(0.64)
-			for name in ["ui", "impact", "critical", "light", "camp", "hurt", "step", "dash", "slash", "heavy", "whirl", "heal", "enter", "phase", "warning", "slam", "fail", "break", "loot", "win"] {
+			for name in ["ui", "impact", "critical", "light", "camp", "hurt", "step", "dash", "slash", "heavy", "whirl", "heal", "enter", "phase", "warning", "slam", "fail", "break", "loot", "win", "forge"] {
 				mixer.fx.Set(name, rl.LoadSound("assets/" + name + ".wav"))
 			}
 			mixer.music.Push(rl.LoadMusicStream("assets/meadow.wav"))

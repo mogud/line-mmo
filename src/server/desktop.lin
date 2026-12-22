@@ -15,10 +15,15 @@ pub struct DesktopServer {
 	pub cluster: MmoCluster
 	gate: transport.Server
 	serial: ^atomic.I64
+	archive: ?LocalArchive
 }
 
 def DesktopServer {
 	pub fun Start(port: I64) -> DesktopServer ! core.Error {
+		DesktopServer.Open(port, "")
+	}
+
+	pub fun Open(port: I64, directory: String) -> DesktopServer ! core.Error {
 		let gate = try transport.Server.Listen(transport.ServerOptions{
 			host: "127.0.0.1"
 			port: port
@@ -36,7 +41,13 @@ def DesktopServer {
 				return .Err(e)
 			}
 		}
-		let server = DesktopServer{ cluster: cluster; gate: gate; serial: box atomic.I64.New(1) }
+		let archive: ?LocalArchive = if directory == "" { .None } else { .Some(LocalArchive.Open(cluster, directory)) }
+		let server = DesktopServer{
+			cluster: cluster
+			gate: gate
+			serial: box atomic.I64.New(1)
+			archive: archive
+		}
 		gate.Start((conn) => { server.guest(conn) })
 		.Ok(server)
 	}
@@ -62,6 +73,14 @@ def DesktopServer {
 			return
 		}
 		let pid = 10000 + f.id
+		var storage = "memory"
+		if let .Some(archive) = self.archive {
+			if archive.blocked.Has(pid) {
+				_ = conn.WriteFrame(core.Frame{ kind: "err"; id: pid; body: "archive-unreadable" })
+				return
+			}
+			storage = if archive.recovered.Has(pid) { "recovered" } else { "auto" }
+		}
 		let serial = (*self.serial).FetchAdd(1)
 		let token = "local-" + pid.ToString() + "-" + serial.ToString()
 		if let .Err(e) = self.cluster.IssueLoginTicket(pid, 1, token, 15000) {
@@ -69,12 +88,20 @@ def DesktopServer {
 			return
 		}
 		// Never reuse a command receipt across reconnects.
-		let body = json.JsonValue.Obj([protocol.JStr("gatewayAddr", self.cluster.GatewayAddr(1)), protocol.JStr("token", token), protocol.JInt("base", serial * 1000000)]).Stringify()
+		let body = json.JsonValue.Obj([protocol.JStr("gatewayAddr", self.cluster.GatewayAddr(1)), protocol.JStr("token", token), protocol.JStr("storage", storage), protocol.JInt("base", serial * 1000000)]).Stringify()
 		_ = conn.WriteFrame(core.Frame{ kind: "guest"; id: pid; body: body })
+	}
+
+	/// Called by the executable's main loop, never from a scene tick.
+	pub fun Checkpoint(self) {
+		if let .Some(archive) = self.archive {
+			archive.Checkpoint(self.cluster)
+		}
 	}
 
 	pub fun Close(self) {
 		self.gate.CloseAll()
+		self.Checkpoint()
 		self.cluster.Stop()
 	}
 }

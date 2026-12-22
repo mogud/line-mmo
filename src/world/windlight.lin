@@ -1,0 +1,123 @@
+//! A zone owns one gathering, independent of the player who started it.
+//! There is no second room, teleport or client-supplied completion report.
+
+import core.math
+import line.core
+import line_mmo.domain
+import mmo_shared as play
+import std.time
+
+def PlayField {
+	// Room clocks start independently. Publish remaining lifetimes against
+	// the process clock, never a deadline borrowed from another room.
+	fun Signals(self, fires: Windlight, elapsed: I64) -> String {
+		if !play.Region(fires.zone) { return "" }
+		let stamp = time.NowNanos() / 1000000
+		let left = fires.state.endAt - elapsed
+		let seen: List[I64] = []
+		self.state.With((s) => {
+			s.flares[fires.zone - 1001] = if left > 0 { stamp + left } else { 0 }
+			for until in s.flares {
+				seen.Push(math.MaxI64(0, until - stamp))
+			}
+		})
+		for ms in seen {
+			if ms > 0 { return ",\"flares\":" + EncodeIntListJson(seen) }
+		}
+		""
+	}
+}
+
+struct Windlight {
+	zone: I64
+	state: play.Ritual
+	contributions: Map[I64, I64]
+}
+
+fun Contributor(p: ZonePlayer) -> I64 {
+	p.realmId * domain.REALM_KEY_STRIDE + p.playerId
+}
+
+def Windlight {
+	fun New(zone: I64) -> Windlight {
+		Windlight{ zone: zone; state: play.Ritual.Idle(); contributions: [:] }
+	}
+
+	fun Start(var self, player: ZonePlayer, now: I64) -> Unit ! core.Error {
+		if !play.Region(self.zone) || player.hp <= 0 || player.drive.transit || play.SiteAt(player.x, player.y) != play.Light(self.zone) {
+			return .Err(core.Error.Rejected("windlight-distance", "stand beside this region's windlight"))
+		}
+		if self.state.Active(now) { return .Ok(.()) }
+		if self.state.endAt > 0 && now < self.state.endAt + play.RITUAL_REST_MS {
+			return .Err(core.Error.Rejected("windlight-rest", "embers are settling"))
+		}
+		self.state = play.Ritual.Idle()
+		self.state.endAt = now + play.RITUAL_MS
+		self.contributions = [:]
+		.Ok(.())
+	}
+
+	fun Helped(self, p: ZonePlayer) -> Bool {
+		self.contributions.Get(Contributor(p)) ?? 0 >= play.HELP_MS
+	}
+
+	fun Snapshot(self, p: ZonePlayer) -> String {
+		if self.state.endAt == 0 { return "" }
+		var r = self.state
+		r.helped = self.Helped(p)
+		r.Encode()
+	}
+
+	fun Step(var self, players: Map[I64, ZonePlayer], now: I64, delta: I64, onWin: ?((I64, I64, I64) -> Unit)) {
+		if self.state.endAt == 0 { return }
+		if now >= self.state.endAt {
+			if now >= self.state.endAt + play.RITUAL_REST_MS {
+				self.state = play.Ritual.Idle()
+				self.contributions = [:]
+			}
+			return
+		}
+		let dt = math.ClampI64(delta, 0, 100)
+		let present: List[Bool] = [false, false, false]
+		for p in players.Values() {
+			if p.hp <= 0 || p.drive.transit || !play.NearLight(self.zone, p.x, p.y) {
+				continue
+			}
+			for k in [0, 1, 2] {
+				if self.state.charge[k] >= play.KINDLE_MS { continue }
+				let flame = play.Ember(self.zone, k)
+				if !InRange(p.x, p.y, flame.x, flame.y, play.EMBER_RADIUS) { continue }
+				present[k] = true
+				let key = Contributor(p)
+				self.contributions.Set(key, (self.contributions.Get(key) ?? 0) + dt)
+				break
+			}
+		}
+		// A group can split up. Crowding one circle never multiplies time.
+		for k in [0, 1, 2] {
+			let v = self.state.charge[k]
+			if v >= play.KINDLE_MS { continue }
+			self.state.charge[k] = if present[k] { math.MinI64(play.KINDLE_MS, v + dt) } else { math.MaxI64(0, v - dt * 2) }
+		}
+		if self.state.Lit() < 3 { return }
+		self.state.endAt = now
+		for p in players.Values() {
+			if p.hp <= 0 || p.drive.transit || !self.Helped(p) || !play.NearLight(self.zone, p.x, p.y) {
+				continue
+			}
+			// Contributors can inspect the reward at their fire. Stepping
+			// out or attacking ends the ward, even if a menu is still open.
+			for k in [0, 1, 2] {
+				let point = play.Ember(self.zone, k)
+				if InRange(p.x, p.y, point.x, point.y, play.EMBER_RADIUS) {
+					(*p.drive).emberWard = k + 1
+					(*p.drive).sheltered = true
+					break
+				}
+			}
+			if let .Some(award) = onWin {
+				award(p.realmId, p.playerId, self.zone)
+			}
+		}
+	}
+}

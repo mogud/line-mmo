@@ -46,6 +46,10 @@ def Session {
 
 	fun Rejected(var self, m: net.Message) {
 		if m.scene {
+			if m.body.Contains("windlight-") {
+				self.Alert("请在风灯旁等待下一次聚火")
+				return
+			}
 			if m.body.Contains("busy") || m.body.Contains("on-cooldown") || m.body.Contains("travelling") {
 				return
 			}
@@ -65,6 +69,11 @@ def Session {
 			self.matching = false
 			self.waitingUntil = 0
 			self.Alert("暂时无法进入遗迹   请检查队伍状态")
+			return
+		}
+		if m.request == protocol.CMD_FORGE_RUNE || m.request == protocol.CMD_QUEST_TURN_IN || m.request == protocol.CMD_QUEST_ACCEPT {
+			self.Refresh()
+			self.Alert(if m.request == protocol.CMD_FORGE_RUNE { "锻造未生效，已重新核对材料" } else { "委托状态已更新，请查看任务簿" })
 			return
 		}
 		if m.request == protocol.CMD_PARTY_INVITE || m.request == protocol.CMD_PARTY_JOIN {
@@ -136,6 +145,9 @@ def Session {
 			self.PartyUpdate(obj)
 		} else if m.kind == play.REWARD {
 			self.Reward(obj)
+		} else if m.kind == play.STORAGE {
+			(*self.client).storage = protocol.OptStr(obj, "storage", "error")
+			self.Alert(if self.client.storage == "error" { "自动存档失败，请检查磁盘空间和目录权限" } else { "自动存档已恢复" })
 		} else if m.kind == protocol.PUSH_CHAT_WORLD {
 			self.chat = protocol.OptStr(obj, "fromName", "旅人") + "   " + protocol.OptStr(obj, "message", "")
 			self.chatUntil = self.now + 6300

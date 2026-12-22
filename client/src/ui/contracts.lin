@@ -1,0 +1,159 @@
+import mmo_client.engine
+import mmo_client.game
+import mmo_client.view
+import mmo_shared as play
+import std.strings
+
+fun GatheringCard(c: engine.Canvas, g: ^game.Session) {
+	let x = c.w / 2
+	let active = (*g).Gathering()
+	let success = g.ritual.Lit() == 3
+	let hue = view.Hue(g.scene)
+	let title = if active {
+		"聚火 · " + play.Insignia(g.scene)
+	} else if success {
+		"三火归灯"
+	} else {
+		"聚火超时"
+	}
+	c.Box(x - 196, 23, 392, 91, engine.Alpha(0x081823, 229))
+	c.Box(x - 166, 22, 332, 2, COPPER)
+	c.Box(x - 166, 113, 332, 2, COPPER)
+	view.Crest(c, g.scene, x - 167, 50, 35, 255)
+	c.Text(title, x - 141, 37, 23, GOLD)
+	let clock = g.ritual.endAt - (*g).Clock()
+	for k in [0, 1, 2] {
+		let u = x + 6 + k * 29
+		let charge = g.ritual.charge[k]
+		Gem(c, u, 50, 11, if charge == play.KINDLE_MS { GOLD } else { 0x57727c })
+		Gem(c, u, 50, 8, if charge == play.KINDLE_MS { hue } else { DARK })
+		if charge > 0 {
+			c.Arc(u, 50, 13, 2, -90, charge * 360 / play.KINDLE_MS - 90, GOLD)
+		}
+	}
+	c.Right(if active { TimeLabel(clock) } else { g.ritual.Lit().ToString() + " / 3" }, x + 171, 38, 22, if active && clock < 8000 { LOW } else { IVORY })
+	let bit = play.RegionBit(g.scene)
+	let line = if active {
+		if g.ritual.helped {
+			"已参与    按 T 前往下一处，留在风灯附近"
+		} else {
+			"走进光圈，停留 1.6 秒    T 追踪下一处"
+		}
+	} else if !success {
+		"回到风灯旁，待余烬散尽再试"
+	} else if g.redeemed & bit != 0 {
+		"风灯再次亮起，感谢你的援手"
+	} else if g.completed & bit != 0 {
+		"守灯委托完成    J 领取灯芯"
+	} else if g.ritual.helped {
+		"已参与聚火，等待守灯人确认"
+	} else {
+		"需亲自进入火圈协助点亮才能领取奖励"
+	}
+	c.Center(line, x, 79, 17, IVORY)
+}
+
+fun RegionStatus(g: ^game.Session, zone: I64) -> String {
+	let bit = play.RegionBit(zone)
+	if g.runes & bit != 0 { return "已铭刻" }
+	if (*g).CanForge(zone) { return "可锻造" }
+	if g.redeemed & bit != 0 { return "已领取" }
+	if g.completed & bit != 0 { return "可领取" }
+	if (*g).Remaining(zone) > 0 { return "聚火中" }
+	if g.contracts & bit != 0 {
+		"已接取"
+	} else {
+		"未接取"
+	}
+}
+
+def Hud {
+	// The same region selector drives the journal and the two recipe items.
+	fun ChooseRegion(var self, c: engine.Canvas, g: ^game.Session, x: I64, y: I64) {
+		for zone in [1001, 1002, 1003, 1004] {
+			let u = x + (zone - 1001) * 106
+			let over = c.Over(u, y, 97, 87)
+			let selected = self.selection == zone
+			let hue = view.Hue(zone)
+			c.Box(u, y, 97, 87, if selected || over { engine.Alpha(hue, 37) } else { 0x0a1927 })
+			c.Border(u, y, 97, 87, if selected {
+				hue
+			} else if over {
+				COPPER
+			} else {
+				0x355064
+			})
+			if selected {
+				c.Box(u, y + 83, 97, 4, hue)
+			}
+			view.Crest(c, zone, u + 24, y + 26, 31, 255)
+			c.Text(play.Insignia(zone), u + 45, y + 16, 18, if selected { IVORY } else { hue })
+			let state = RegionStatus(g, zone)
+			c.Center(state, u + 48, y + 50, 16, if state == "可领取" || state == "可锻造" { GOLD } else { MUTED })
+			if over && c.click {
+				self.selection = zone
+				(*g).Cue("ui")
+			}
+		}
+	}
+
+	fun Contracts(var self, c: engine.Canvas, g: ^game.Session, x: I64, y: I64) {
+		c.Text("四境守灯", x, y + 22, 26, GOLD)
+		c.Text("与沿途旅人聚火，收集四枚剑印", x, y + 55, 17, MUTED)
+		self.ChooseRegion(c, g, x, y + 105)
+		let zone = self.selection
+		let lamp = play.Light(zone)
+		let bit = play.RegionBit(zone)
+		let complete = g.completed & bit != 0
+		let claimed = g.redeemed & bit != 0
+		let live = (*g).Remaining(zone) > 0
+		let ready = (*g).Site() == lamp && g.ritual.endAt == 0
+		Token(c, SiteIcon(g, lamp), x + 28, y + 238, 52)
+		c.Text(game.SiteName(lamp), x + 66, y + 214, 23, view.Hue(zone))
+		c.Text(if live { "正在聚火    " + TimeLabel((*g).Remaining(zone)) } else { play.ZoneName(zone) + "    /    世界事件" }, x + 67, y + 246, 17, IVORY)
+		c.Text("在风灯旁按 F 发起聚火，36 秒内点亮三处火种。", x, y + 289, 17, IVORY)
+		c.Text("走进光圈停留 1.6 秒。按 T 追踪下一处。", x, y + 318, 17, IVORY)
+		c.Text("可与路人分头行动，完成时需存活并留在附近。", x, y + 347, 17, MUTED)
+		c.Box(x, y + 381, 413, 1, 0x425258)
+		ItemIcon(c, play.Seal(zone), x, y + 409, 57)
+		c.Text(game.ItemName(play.Seal(zone)) + "   × 1", x + 69, y + 410, 21, GOLD)
+		c.Text("经验 +" + play.CONTRACT_EXP.ToString() + "    金币 +" + play.CONTRACT_GOLD.ToString(), x + 69, y + 444, 17, MUTED)
+		if complete && !claimed {
+			if Button(c, x + 268, y + 412, 145, 46, "领取灯芯", true) {
+				_ = (*g).ClaimSeal(zone)
+			}
+		} else if claimed {
+			c.Right("已领取", x + 400, y + 424, 18, TEAL)
+		} else if g.contracts & bit == 0 {
+			if Button(c, x + 268, y + 412, 145, 46, "接取委托", true) {
+				_ = (*g).Accept(zone)
+			}
+		} else {
+			c.Right("守灯中", x + 400, y + 424, 18, TEAL)
+		}
+		let label = if live {
+			"加入聚火"
+		} else if ready {
+			"发起聚火"
+		} else {
+			"前往风灯"
+		}
+		if !live && g.ritual.endAt != 0 && (*g).Site() == lamp {
+			c.Center("余烬未散    " + TimeLabel(g.ritual.endAt + play.RITUAL_REST_MS - (*g).Clock()), x + 98, y + 517, 19, GOLD)
+		} else if Button(c, x, y + 506, 197, 46, label, !complete) {
+			if live && g.scene == zone {
+				self.Tend(g, (*g).NextEmber())
+			} else if ready {
+				if (*g).Kindle() {
+					self.panel = ""
+				}
+			} else {
+				self.Go(g, lamp)
+			}
+		}
+		if Button(c, x + 210, y + 506, 203, 46, "G    锻造剑印", claimed) {
+			self.Toggle(g, "forge")
+			self.selection = zone
+		}
+	}
+}

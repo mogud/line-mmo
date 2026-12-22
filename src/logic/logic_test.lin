@@ -23,7 +23,11 @@ struct TestRealmNode {
 }
 
 fun StartTestRealm(realmId: I64, store: runtime.Store, coord: runtime.Coordinator, hub: ChatHub) -> TestRealmNode ! core.Error {
-	let reg = try BuildMmoRegistry(realmId, hub)
+	StartRealmProfile(realmId, store, coord, hub, false)
+}
+
+fun StartRealmProfile(realmId: I64, store: runtime.Store, coord: runtime.Coordinator, hub: ChatHub, playable: Bool) -> TestRealmNode ! core.Error {
+	let reg = try BuildRealmRegistry(realmId, hub, Matchmaker.New((_) => {}), playable)
 	let worker = runtime.LogicWorker.New(reg, store)
 	var cfg = runtime.SchedulerConfig.Default()
 	cfg.shardId = realmId

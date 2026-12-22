@@ -3,6 +3,7 @@
 
 import core.math
 import line.core
+import line_mmo.domain
 import mmo_shared as play
 import std.strings
 
@@ -36,6 +37,7 @@ struct Drive {
 	journal: I64 = 0
 	target: I64 = 0
 	sheltered: Bool = false
+	emberWard: I64 = 0
 	restAt: I64 = 0
 }
 
@@ -68,6 +70,7 @@ def Drive {
 		self.target = target
 		if skill != SKILL_HEAL_SHIELD {
 			self.sheltered = false
+			self.emberWard = 0
 			self.restAt = now + 3000
 		}
 		self.skill = skill
@@ -75,13 +78,14 @@ def Drive {
 		self.lockUntil = now + (if skill == SKILL_BASIC { 320 } else { 425 })
 	}
 
-	fun View(self, room: I64, pid: I64, hp: I64, maxHp: I64, shield: I64) -> play.Actor {
+	fun View(self, room: I64, pid: I64, hp: I64, stats: CombatStats, shield: I64) -> play.Actor {
 		play.Actor{
 			id: pid
 			kind: 0
 			room: room
 			hp: hp
-			maxHp: maxHp
+			maxHp: stats.maxHp
+			runes: stats.runes
 			shield: shield
 			x: self.motion.X()
 			y: self.motion.Y()
@@ -101,7 +105,8 @@ def Drive {
 			cd.Append(",")
 		}
 		cd.Append(self.motion.recovery.ToString())
-		"{\"at\":" + now.ToString() + ",\"ack\":" + self.ack.ToString() + ",\"cd\":[" + cd.Build() + "],\"actors\":[" + rows + "]" + extra + "}"
+		let ward = if self.emberWard > 0 { ",\"emberWard\":" + self.emberWard.ToString() } else { "" }
+		"{\"at\":" + now.ToString() + ",\"ack\":" + self.ack.ToString() + ",\"cd\":[" + cd.Build() + "],\"actors\":[" + rows + "]" + extra + ward + "}"
 	}
 }
 
@@ -118,6 +123,8 @@ struct Crossing {
 
 struct FieldState {
 	frames: Map[I64, List[play.Actor]]
+	flares: List[I64]
+	equipment: Map[I64, CombatStats]
 	crossings: Map[I64, Crossing]
 	journals: Map[I64, I64]
 }
@@ -132,11 +139,62 @@ def PlayField {
 		PlayField.WithParty((_, _) => [])
 	}
 
+	pub fun Journal(self, pid: I64) -> I64 {
+		let result = box 0
+		self.state.With((s) => {
+			*result = s.journals.Get(pid) ?? 0
+		})
+		*result
+	}
+
+	pub fun RestoreJournal(self, pid: I64, journal: I64) {
+		self.state.With((s) => { s.journals.Set(pid, journal & 0xffffff) })
+	}
+
 	pub fun WithParty(allies: (I64, I64) -> List[I64]) -> PlayField {
 		PlayField{
 			allies: allies
-			state: Mutex[FieldState].New(FieldState{ frames: [:]; crossings: [:]; journals: [:] })
+			state: Mutex[FieldState].New(FieldState{
+				frames: [:]
+				flares: [0, 0, 0, 0]
+				crossings: [:]
+				journals: [:]
+				equipment: [:]
+			})
 		}
+	}
+
+	// Store reads happen on the logic side, never in a scene tick. Each room
+	// picks up only its own online players, including a just-arrived transfer.
+	pub fun Equip(self, rid: I64, pid: I64, stats: CombatStats) {
+		if stats.runes == 0 { return }
+		self.state.With((s) => {
+			let key = rid * domain.REALM_KEY_STRIDE + pid
+			if let .Some(last) = s.equipment.Get(key) {
+				if last.runes & stats.runes != last.runes { return }
+			}
+			s.equipment.Set(key, stats)
+		})
+	}
+
+	fun ApplyEquipment(self, players: Map[I64, ZonePlayer]) {
+		self.state.With((s) => {
+			if s.equipment.Len() == 0 { return }
+			for p in players.Values() {
+				if p.drive.transit { continue }
+				let key = p.realmId * domain.REALM_KEY_STRIDE + p.playerId
+				if let .Some(stats) = s.equipment.Get(key) {
+					_ = s.equipment.Delete(key)
+					if p.stats.runes == stats.runes || stats.runes & p.stats.runes != p.stats.runes {
+						continue
+					}
+					var next = p
+					next.stats = stats
+					next.hp = math.MinI64(p.hp, stats.maxHp)
+					players.Set(p.playerId, next)
+				}
+			}
+		})
 	}
 
 	fun Carry(self, player: ZonePlayer, next: I64, now: I64) {
@@ -178,10 +236,16 @@ def PlayField {
 		})
 	}
 
-	// Only server-integrated coordinates may unlock a site. The journal lives
-	// on this desktop server, never in a client assertion or a saved character.
+	// Only server-integrated coordinates may unlock a site. An earned ember
+	// ward drops monster aggro but cannot heal or unlock a new landmark.
 	fun Rest(self, p: ZonePlayer, now: I64) -> I64 {
 		let d = p.drive
+		if d.emberWard != 0 {
+			let point = play.Ember(play.Zone(p.x, p.y), d.emberWard - 1)
+			if InRange(p.x, p.y, point.x, point.y, play.EMBER_RADIUS) { return p.hp }
+			(*d).emberWard = 0
+			(*d).sheltered = false
+		}
 		let id = play.SiteAt(p.x, p.y)
 		if id < 0 {
 			(*d).sheltered = false
@@ -203,7 +267,7 @@ def PlayField {
 		let rows: List[play.Actor] = []
 		for p in players.Values() {
 			if (*p.drive).transit { continue }
-			rows.Push((*p.drive).View(room, p.playerId, p.hp, p.stats.maxHp, (*p.effects).shieldHp))
+			rows.Push((*p.drive).View(room, p.playerId, p.hp, p.stats, (*p.effects).shieldHp))
 		}
 		for m in monsters.Values() {
 			if m.hp <= 0 { continue }
@@ -306,7 +370,7 @@ pub fun PlaySpawns(zone: I64) -> List[MonsterSpawn] {
 			defense: if elite { 10 } else { 5 }
 			exp: if elite { 95 } else { 42 }
 			gold: if elite { 55 } else { 16 }
-			dropItemId: 301 + zone - 1001
+			dropItemId: play.Ore(zone)
 			dropQty: if elite { 2 } else { 1 }
 			respawnMs: if elite { 22000 } else { 12500 }
 		})

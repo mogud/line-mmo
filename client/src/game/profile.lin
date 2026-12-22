@@ -117,10 +117,15 @@ def Session {
 			}
 		} else if request == protocol.QRY_GET_BAG {
 			self.items = []
+			self.runes = 0
 			if let .Arr(items) = *obj.Get("items") {
 				for it in items {
+					let id = protocol.OptInt(*it, "itemId", 0)
+					if protocol.OptInt(*it, "count", 0) > 0 {
+						self.runes = self.runes | play.RegionBit(id + 300)
+					}
 					self.items.Push(Item{
-						id: protocol.OptInt(*it, "itemId", 0)
+						id: id
 						count: protocol.OptInt(*it, "count", 0)
 						power: protocol.OptInt(*it, "powerBonus", 0)
 					})
@@ -128,9 +133,23 @@ def Session {
 			}
 		} else if request == protocol.QRY_GET_QUESTS {
 			var found = false
+			self.contracts = 0
+			self.completed = 0
+			self.redeemed = 0
 			if let .Arr(quests) = *obj.Get("quests") {
 				for quest in quests {
-					if protocol.OptInt(*quest, "questId", 0) != 1 { continue }
+					let id = protocol.OptInt(*quest, "questId", 0)
+					if id != 1 {
+						let bit = play.RegionBit(id + 900)
+						self.contracts = self.contracts | bit
+						if Flag(*quest, "completed") {
+							self.completed = self.completed | bit
+						}
+						if Flag(*quest, "rewarded") {
+							self.redeemed = self.redeemed | bit
+						}
+						continue
+					}
 					found = true
 					self.goal = protocol.OptInt(*quest, "targetCount", 5)
 					self.quest = protocol.OptInt(*quest, "progress", 0)
@@ -141,9 +160,29 @@ def Session {
 				self.questRequested = true
 				_ = (*self.client).Call("cmd", protocol.CMD_QUEST_ACCEPT, protocol.EncodeQuestAccept(1))
 			}
+		} else if request == protocol.CMD_QUEST_ACCEPT {
+			let zone = protocol.OptInt(obj, "questId", 0) + 900
+			if play.Region(zone) {
+				self.contracts = self.contracts | play.RegionBit(zone)
+				self.Alert("已接委托   守灯 · " + play.Insignia(zone) + "     前往" + SiteName(play.Light(zone)))
+			}
+		} else if request == protocol.CMD_FORGE_RUNE {
+			self.lastRune = protocol.OptInt(obj, "zone", 0)
+			self.forgedAt = self.now
+			self.power = protocol.OptInt(obj, "power", self.power)
+			self.gold = protocol.OptInt(obj, "gold", self.gold)
+			self.SyncRunes()
+			self.Refresh()
+			self.Cue("forge")
+			self.Alert(play.Insignia(self.lastRune) + "剑印已铸成    战力 +" + NetPower().ToString())
 		} else if request == protocol.CMD_QUEST_TURN_IN || request == protocol.CMD_BAG_USE_ITEM || request == protocol.CMD_MAIL_CLAIM {
 			if request == protocol.CMD_QUEST_TURN_IN {
-				self.Alert("巡林委托完成   获得巡林铁剑")
+				let zone = protocol.OptInt(obj, "questId", 0) + 900
+				if play.Region(zone) {
+					self.Alert("获得" + ItemName(play.Seal(zone)) + "    经验 +" + play.CONTRACT_EXP.ToString() + "   金币 +" + play.CONTRACT_GOLD.ToString())
+				} else {
+					self.Alert("巡林委托完成   获得巡林铁剑")
+				}
 			}
 			if request == protocol.CMD_BAG_USE_ITEM {
 				self.Alert("使用新手药水   经验 +25")
@@ -198,7 +237,11 @@ def Session {
 	fun Reward(var self, obj: json.JsonValue) {
 		let exp = protocol.OptInt(obj, "exp", 0)
 		let gold = protocol.OptInt(obj, "gold", 0)
-		if protocol.OptInt(obj, "bossId", 0) == play.BOSS_ID {
+		let zone = protocol.OptInt(obj, "windlight", 0)
+		if play.Region(zone) {
+			self.Alert("守灯 · " + play.Insignia(zone) + " 已完成     按 J 领取灯芯")
+			self.Cue("loot")
+		} else if protocol.OptInt(obj, "bossId", 0) == play.BOSS_ID {
 			// The logic socket outlives individual scenes. A previous clear
 			// still updates the bag, but cannot confirm this fight's reward.
 			if self.Instance() && protocol.OptInt(obj, "roomId", self.scene) == self.scene {

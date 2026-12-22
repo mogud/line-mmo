@@ -12,7 +12,7 @@ const cloaks=[
  ['#273571','#245ab2','#399ada','#97edff'],
  ['#502373','#7a45ac','#ba61e5','#ffb1ed']
 ];
-let ctx;
+let ctx,masking=false;
 function sheet(w,h){
  const s=createCanvas(w,h);ctx=s.getContext('2d');ctx.imageSmoothingEnabled=false;
  return s;
@@ -56,6 +56,13 @@ function sword(x,y,d,reach,hot=false){
  cut(hot?'#ff9446':'#5a9fc0',[1,-3],[n-4,-2],[n+1,0],[n-4,3],[1,3]);
  cut(hot?'#fff9ac':'#edffff',[1,-3],[n-4,-2],[n+1,0],[2,0]);
  line(...point(3,1),...point(n-3,1),hot?sun:'#b6ece4');
+ if(masking){
+  // Unique ink is later extracted from the visible edge only. Back-facing
+  // blades are occluded by the very same helmet and cloak as in the base.
+  cut('#01fa01',[0,0],[n+1,0],[n-4,3],[1,3]);
+  line(...point(3,-2),...point(n-2,-1),'#01a001');
+  for(let u=5;u<n-3;u+=5)diamond(...point(u,0),1,'#016401');
+ }
  line(...point(0,-5),...point(0,5),ink,4);
  line(...point(0,-5),...point(0,5),gold,2);
  line(...point(0,-5),...point(0,0),sun);
@@ -135,40 +142,43 @@ function shield(x,y,c,narrow){
  })
 }
 // Columns 0..3 idle, 4..11 stride, 12..17 cut, 18..23 smash,
-// 24..25 spin, 26..28 ward, 29 recoil, 30 dash, 31 fallen.
+// 24..25 spin, 26..28 ward, 29 recoil, 30 dash, 31 fallen,
+// 32..37 return cut, 38..39 launch/landing, 40..41 spin entry/exit.
 // The five facings are south, southeast, east, northeast and north.
 function ranger(dir,c,f){
- const walk=f>=4&&f<12, dash=f===30,dead=f===31,hit=f===29,spin=f===24||f===25;
+ const walk=f>=4&&f<12,dash=f===30||f===38||f===39,dead=f===31,hit=f===29,spin=f===24||f===25||f>=40;
  const wind=sin(f*pi/2),s=walk?sin((f-4)*pi/4):0;
  const vx=sin(dir*pi/4),vy=cos(dir*pi/4),rear=dir>2;
- const attack=f>=12&&f<24,heavy=f>=18&&f<24,ward=f>=26&&f<29;
- const b=attack?(f-12)%6:0,n=heavy?1.35:1;
- const thrust=attack?[-2,-3,3,6,4,1][b]*n:hit?-5:dash?6:0;
- let lift=attack?[1,-2,0,2,2,1][b]*n:walk?-Math.abs(s*2.6):dash?-2:hit?2:f<4&&f>1?1:0;
+ const back=f>=32&&f<38,attack=(f>=12&&f<24)||back,heavy=f>=18&&f<24,ward=f>=26&&f<29;
+ const b=back?f-32:attack?(f-12)%6:0;
+ const thrust=heavy?[-4,-5,2,8,6,2][b]:back?[-1,-2,4,6,3,0][b]:attack?[-2,-3,3,6,4,1][b]:hit?-5:dash?(f===38?1:f===39?4:6):0;
+ const lift=heavy?[2,-3,-4,3,4,1][b]:back?[3,4,1,-2,-2,0][b]:attack?[1,-2,0,2,2,1][b]:
+  spin?(f===40?3:f===41?2:-3):ward?[2,-2,0][f-26]:walk?-Math.abs(s*2.6):dash?(f===30?-3:3):hit?2:f<4&&f>1?1:0;
  let ux=vx*thrust,uy=vy*thrust*.65+lift;
  if(dead){ctx.translate(-9,-11);ctx.rotate(pi/2);dir=1;uy=0;ux=0}
  for(const sign of [-1,1]){
-  const leg=dash?sign*8:walk?sign*7*s:0,x=sign*4.5+vx*leg,y=Math.min(0,vy*leg*.62)+Math.min(lift,0);
+  const leg=dash?sign*(f===30?9:5):walk?sign*7*s:attack?sign*(2+Math.abs(thrust)*.55):spin?sign*4:0;
+  const x=sign*(4.5+(attack||spin?1:0))+vx*leg,y=Math.min(0,vy*leg*.62)+Math.min(lift,0)+(walk?-Math.max(0,sign*cos((f-4)*pi/4)*3):0);
   line(ux+sign*3,uy-9,x,y-4,ink,6);
   line(ux+sign*3,uy-8,x,y-4,steel,3);
   box(x-3,y-5,7,6,ink);box(x-2,y-4,5,3,steel);
   box(x-2,y-4,4,1,light);box(x+vx*2-1,y-3,4,2,dark);
  }
  ctx.translate(R(ux),R(uy));
- const liftCape=(walk||dash||spin?-3:0)+wind*1.6;
- const scarf=()=>cape(c,17+vx*4+(dash?10:walk?4:0),liftCape,rear);
+ const liftCape=(walk||dash||spin?-3:attack?-thrust*.7:0)+wind*1.6;
+ const scarf=()=>cape(c,17+vx*4+(dash?10:spin?9:attack?Math.max(0,thrust):walk?4:0),liftCape,rear);
  let sx=[11,11,12,11,-10][dir]-s*3,sy=-13-Math.abs(s);
  let angle=[-.43,-.59,-.82,-1.04,-2.08][dir]+wind*.07;
  let reach=19;
  if(attack){
-  angle=([-.96,-1.68,-.68,.23,.59,.02][b]+(2-dir)*.55)*(heavy?1.14:1);
-  sx=[6,2,10,13,11,10][b]*vx+9*vy;
-  sy=[-17,-23,-18,-11,-10,-13][b]+vy*4;
+  angle=(back?[.64,.92,.36,-.5,-1.23,-.7]:heavy?[-1.34,-1.96,-1.21,.35,.72,.12]:[-.96,-1.68,-.68,.23,.59,.02])[b]+(2-dir)*.55;
+  sx=(back?[9,7,13,12,9,10]:[6,2,10,13,11,10])[b]*vx+9*vy;
+  sy=(back?[-12,-8,-11,-16,-20,-15]:[-17,-23,-18,-11,-10,-13])[b]+vy*4;
   reach=heavy?22:20;
- }else if(spin){angle=(2-dir)*pi/4+(f===25?.26:-.26);sx=11*vx;sy=-12+6*vy;reach=22}
- else if(ward){angle=-pi/2+wind*.18;sx=10;sy=-19+wind*3}
+ }else if(spin){angle=(2-dir)*pi/4+(f===25?.26:f===40?-.84:f===41?.56:-.26);sx=(f===40?7:13)*vx;sy=-12+6*vy;reach=23}
+ else if(ward){angle=[-1.02,-pi/2,-1.45][f-26];sx=[11,7,10][f-26];sy=[-15,-27,-19][f-26]}
  else if(hit){angle=.38;sy=-9;sx=9}
- else if(dash){angle=(2-dir)*pi/4;sx=vx*14+vy*5;sy=-11+vy*6}
+ else if(dash){angle=(2-dir)*pi/4+(f===38?-.9:f===39?.43:0);sx=vx*(f===30?14:10)+vy*5;sy=-11+vy*6}
  else if(walk){angle+=s*.26}
  const weapon=()=>{
   line(3,-14,sx,sy,ink,6);line(3,-14,sx,sy,steel,4);line(3,-15,sx,sy-1,light);
@@ -184,16 +194,30 @@ function ranger(dir,c,f){
   oval(d*7,-14,5,4,ink);oval(d*7,-14,4,3,steel);
   box(d*7-2,-17,5,3,light);box(d*7-2,-17,4,1,ice);
  }
- if(!rear)shield(-9+s*2,-10+s,c,dir===2);
+ if(!rear)shield(-9+s*2+(attack?-thrust*.35:0),-10+s-(ward?4:0)+(heavy?lift*.6:0),c,dir===2);
  else{shield(10-s,-11,c,dir===3);scarf()}
  helm(dir,c,wind*.9+(walk?-1:0));
  if(!rear)weapon()
 }
 function heroes(){
- const s=sheet(96*32,96*15);
- for(let p=0;p<3;p++)for(let d=0;d<5;d++)for(let f=0;f<32;f++)
-  at(f*96+48,(p*5+d)*96+62,()=>ranger(d,cloaks[p],f));
- save(s,'rangers');
+ const frames=42;
+ for(const mask of [false,true]){
+  masking=mask;
+  const rows=mask?1:3, s=sheet(96*frames,96*5*rows);
+  for(let p=0;p<rows;p++)for(let d=0;d<5;d++)for(let f=0;f<frames;f++)
+   at(f*96+48,(p*5+d)*96+62,()=>ranger(d,cloaks[p],f));
+  if(mask){
+   const frame=ctx.getImageData(0,0,s.width,s.height),pixels=frame.data;
+   for(let i=0;i<pixels.length;i+=4){
+    const a=pixels[i]===1&&pixels[i+2]===1?pixels[i+1]:0;
+    pixels[i]=pixels[i+1]=pixels[i+2]=255;
+    pixels[i+3]=a;
+   }
+   ctx.putImageData(frame,0,0);
+  }
+  save(s,mask?'edges':'rangers');
+ }
+ masking=false;
 }
 heroes();
 

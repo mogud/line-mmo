@@ -1,0 +1,253 @@
+//! Local Windows play sessions. Each guest slot alternates between two
+//! generations. Only committed entities and discovery bits go to disk.
+
+import line.core
+import line_mmo.domain
+import line_mmo.protocol
+import mmo_shared as play
+import std.fs
+import std.json
+import std.strings
+
+const SAVE_VERSION: I64 = 1
+const SAVE_LIMIT: I64 = 1048576
+
+struct Progress {
+	revision: I64
+	journal: I64
+	rows: List[String]
+}
+
+fun ProgressKeys(pid: I64) -> List[core.EntityKey] ! core.Error {
+	.Ok([domain.AccountKey(pid), try domain.CharacterKey(1, pid), try domain.BagKey(1, pid), try domain.QuestsKey(1, pid), try domain.MailboxKey(1, pid)])
+}
+
+def Progress {
+	fun Encode(self) -> String {
+		"{\"format\":" + SAVE_VERSION.ToString() + ",\"revision\":" + self.revision.ToString() + ",\"journal\":" + self.journal.ToString() + ",\"entities\":[" + String.Join(self.rows, ",") + "]}"
+	}
+
+	fun Same(self, other: Progress) -> Bool {
+		if self.journal != other.journal || self.rows.Len() != other.rows.Len() {
+			return false
+		}
+		for i in [0, 1, 2, 3, 4] {
+			if self.rows[i] != other.rows[i] { return false }
+		}
+		true
+	}
+
+	fun Decode(raw: String, pid: I64, bank: I64) -> Progress ! core.Error {
+		let root = try protocol.ParseObject(raw)
+		if try protocol.ReqInt(root, "format") != SAVE_VERSION {
+			return .Err(core.Error.Invalid("save-version", "unknown save format"))
+		}
+		let rev = try protocol.ReqInt(root, "revision")
+		let journal = try protocol.ReqInt(root, "journal")
+		if rev < 1 || rev > 1000000000000 || rev % 2 != bank || journal < 0 || journal > 0xffffff {
+			return .Err(core.Error.Invalid("save-header", "bad generation or journal"))
+		}
+		let rows: List[String] = []
+		if let .Arr(entries) = *root.Get("entities") {
+			for entry in entries {
+				rows.Push((*entry).Stringify())
+			}
+		}
+		if rows.Len() != 5 {
+			return .Err(core.Error.Invalid("save-incomplete", "missing entities"))
+		}
+		let acc = try domain.AccountCodec().decode(rows[0])
+		let ch = try domain.CharacterCodec().decode(rows[1])
+		let bag = try domain.BagCodec().decode(rows[2])
+		let quests = try domain.QuestStateCodec().decode(rows[3])
+		_ = try domain.PlayerMailBoxCodec().decode(rows[4])
+		if acc.playerId != pid || acc.selectedRealmId != 1 || ch.playerId != pid || ch.realmId != 1 || !domain.IsValidJob(ch.job) || ch.level < 1 || ch.gold < 0 || ch.exp < 0 || ch.exp >= domain.ExpForNextLevel(ch.level) {
+			return .Err(core.Error.Invalid("save-guest", "invalid local character"))
+		}
+		let kinds: Map[I64, Bool] = [:]
+		for it in bag.items {
+			if kinds.Has(it.itemId) || it.count <= 0 || it.powerBonus < 0 || play.BoundItem(it.itemId) && it.count != 1 {
+				return .Err(core.Error.Invalid("save-item", "invalid item count"))
+			}
+			kinds.Set(it.itemId, true)
+		}
+		if ch.power != domain.CalculatePower(ch.level, bag) {
+			return .Err(core.Error.Invalid("save-power", "character and bag disagree"))
+		}
+		let ids: Map[I64, Bool] = [:]
+		for q in quests.quests {
+			if ids.Has(q.questId) || q.progress < 0 || q.progress > q.targetCount || q.completed != (q.progress == q.targetCount) || q.rewarded && !q.completed {
+				return .Err(core.Error.Invalid("save-quest", "invalid quest progress"))
+			}
+			ids.Set(q.questId, q.rewarded)
+		}
+		for zone in [1001, 1002, 1003, 1004] {
+			let seal = kinds.Has(play.Seal(zone))
+			let rune = kinds.Has(play.Rune(zone))
+			if seal && rune || ids.Get(play.Contract(zone)) ?? false != (seal || rune) {
+				return .Err(core.Error.Invalid("save-rune", "contract and item disagree"))
+			}
+		}
+		.Ok(Progress{ revision: rev; journal: journal; rows: rows })
+	}
+
+	// Restore before the guest listener starts accepting players. No replay
+	// of reward events, matches, scene tickets or client-provided commands.
+	fun Install(self, cluster: MmoCluster, pid: I64) -> Unit ! core.Error {
+		let realm = match cluster.realms.Get(1) {
+			.Some(n) => n
+			.None => return .Err(core.Error.Internal("save-realm", "no guest realm"))
+		}
+		let keys = try ProgressKeys(pid)
+		let intent = core.TxIntent{
+			shardId: 1
+			epoch: realm.scheduler.Epoch()
+			actorId: pid
+			requestId: 1
+			command: "desktop.restore"
+			body: self.revision.ToString()
+		}
+		let tx = try cluster.store.ExecuteTx(intent, keys, (ctx) => {
+			for i in [0, 1, 2, 3, 4] {
+				try ctx.PutRaw(keys[i], self.rows[i])
+			}
+			.Ok("{}")
+		})
+		if !tx.receipt.ok {
+			return .Err(core.Error.Internal("save-restore", "failed to reload guest"))
+		}
+		if let .Some(field) = cluster.field {
+			field.RestoreJournal(pid, self.journal)
+		}
+		cluster.chatHub.UpsertLeaderboard(1, try domain.CharacterCodec().decode(self.rows[1]))
+		.Ok(.())
+	}
+}
+
+struct LocalArchive {
+	dir: String
+	latest: Map[I64, Progress]
+	blocked: Map[I64, Bool]
+	recovered: Map[I64, Bool]
+	errors: Map[I64, Bool]
+}
+
+def LocalArchive {
+	fun Path(self, pid: I64, bank: I64) -> String {
+		self.dir + "/slot-" + (pid - 10000).ToString() + "-" + bank.ToString() + ".json"
+	}
+
+	fun Open(cluster: MmoCluster, dir: String) -> LocalArchive {
+		let disk = LocalArchive{
+			dir: dir
+			latest: [:]
+			blocked: [:]
+			recovered: [:]
+			errors: [:]
+		}
+		let usable = fs.EnsureDir(dir).Ok() != .None && fs.IsDirectory(dir)
+		for slot in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
+			let pid = 10000 + slot
+			if !usable {
+				disk.blocked.Set(pid, true)
+				continue
+			}
+			if let .Err(e) = disk.Load(cluster, pid) {
+				Println("Cannot open slot " + slot.ToString() + " " + e.ToString())
+				disk.blocked.Set(pid, true)
+			}
+		}
+		disk
+	}
+
+	fun Load(self, cluster: MmoCluster, pid: I64) -> Unit ! core.Error {
+		var invalid = false
+		for bank in [0, 1] {
+			let path = self.Path(pid, bank)
+			let info = match fs.Stat(path) {
+				.Ok(m) => m
+				.Err(e) => {
+					if e.kind == .NotFound { continue }
+					return .Err(core.Error.Invalid("save-open", path))
+				}
+			}
+			if !info.isFile || info.size > SAVE_LIMIT {
+				return .Err(core.Error.Invalid("save-path", path))
+			}
+			let raw = match fs.ReadText(path) {
+				.Ok(text) => text
+				.Err(_) => return .Err(core.Error.Invalid("save-read", path))
+			}
+			match Progress.Decode(raw, pid, bank) {
+				.Ok(row) => {
+					if let .Some(current) = self.latest.Get(pid) {
+						if current.revision > row.revision { continue }
+					}
+					self.latest.Set(pid, row)
+				}
+				.Err(e) => {
+					if e.code == "save-version" { return .Err(e) }
+					invalid = true
+				}
+			}
+		}
+		if let .Some(row) = self.latest.Get(pid) {
+			try row.Install(cluster, pid)
+			if invalid {
+				self.recovered.Set(pid, true)
+			}
+		} else if invalid {
+			return .Err(core.Error.Invalid("save-corrupt", "no readable copy"))
+		}
+		.Ok(.())
+	}
+
+	fun Write(self, pid: I64, next: Progress) -> Bool {
+		let path = self.Path(pid, next.revision % 2)
+		let content = next.Encode()
+		if content.Len() > SAVE_LIMIT { return false }
+		// The other generation remains untouched until this one is readable.
+		if let .Err(_) = fs.WriteText(path, content) {
+			return false
+		}
+		fs.ReadText(path).Ok() ?? "" == content
+	}
+
+	fun Save(self, cluster: MmoCluster, pid: I64) -> Bool ! core.Error {
+		let snapshots = try cluster.store.ReadEntities(try ProgressKeys(pid))
+		if snapshots.Len() != 5 || !snapshots[1].exists { return .Ok(true) }
+		let rows: List[String] = []
+		for data in snapshots {
+			if !data.exists { return .Ok(false) }
+			rows.Push(data.data)
+		}
+		let journal = match cluster.field {
+			.Some(field) => field.Journal(pid)
+			.None => 0
+		}
+		var next = Progress{ revision: 1; journal: journal; rows: rows }
+		if let .Some(old) = self.latest.Get(pid) {
+			if next.Same(old) { return .Ok(true) }
+			next.revision = old.revision + 1
+		}
+		if !self.Write(pid, next) { return .Ok(false) }
+		self.latest.Set(pid, next)
+		.Ok(true)
+	}
+
+	fun Checkpoint(self, cluster: MmoCluster) {
+		for slot in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
+			let pid = 10000 + slot
+			if self.blocked.Has(pid) { continue }
+			let ok = self.Save(cluster, pid).Ok() ?? false
+			if ok == !self.errors.Has(pid) { continue }
+			if ok {
+				_ = self.errors.Delete(pid)
+			} else {
+				self.errors.Set(pid, true)
+				Println("Could not save slot " + slot.ToString())
+			}
+			_ = cluster.chatHub.PushToRealmPlayer(1, pid, play.STORAGE, if ok { "{\"storage\":\"auto\"}" } else { "{\"storage\":\"error\"}" })
+		}
+	}
+}

@@ -1,0 +1,56 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import mmo_client.engine
+import mmo_shared as play
+import std.testing
+
+@Test
+fun TestWindlightCamera(t: ^testing.Test) {
+	for zone in [1001, 1002, 1003, 1004] {
+		for zoom in [165, 200, 305] {
+			for w in [1280, 1680] {
+				var cam = Camera{ zoom: zoom }
+				let far = Focus{ x: play.CENTER as F64; y: play.CENTER as F64; zoom: zoom }
+				t.Equal(cam.FrameFires(far, zone, true, w, 720, 17).zoom, zoom)
+				for k in [0, 1, 2] {
+					let p = play.Ember(zone, k)
+					let hero = Focus{ x: p.x as F64; y: p.y as F64 - 9.0; zoom: zoom }
+					var aim = hero
+					var step = 0
+					for step < 70 {
+						let next = cam.FrameFires(hero, zone, true, w, 720, 17)
+						if k == 0 {
+							t.Assert(math.Abs(next.x - aim.x) < 16.0 && math.Abs(next.y - aim.y) < 12.0, "camera jumped on entry")
+						}
+						aim = next
+						step += 1
+					}
+					cam.scale = aim.zoom
+					cam.originX = w / 2 - engine.Round(aim.x * aim.zoom as F64 / 100.0)
+					cam.originY = 360 - engine.Round(aim.y * aim.zoom as F64 / 100.0)
+					for i in [0, 1, 2] {
+						let point = play.Ember(zone, i)
+						let x = cam.Wx(point.x)
+						let y = cam.Wy(point.y)
+						let r = cam.Size(play.EMBER_RADIUS)
+						t.Assert(x - r > 320 && x + r < w - 210, "overlapping tracker or minimap")
+						t.Assert(y - r - 34 > 114 && y + r < 608, "overlapping timer or hotbar")
+						t.Assert(math.AbsI64(cam.ScreenX(x) - point.x) <= 1 && math.AbsI64(cam.ScreenY(y) - point.y) <= 1, "pointer round trip")
+					}
+				}
+				let last = play.Ember(zone, 2)
+				let hero = Focus{ x: last.x as F64; y: last.y as F64 - 9.0; zoom: zoom }
+				var ticks = 0
+				for ticks < 72 {
+					_ = cam.FrameFires(hero, zone, false, w, 720, 17)
+					ticks += 1
+				}
+				let normal = cam.FrameFires(hero, zone, false, w, 720, 17)
+				t.Equal(normal.zoom, zoom)
+				t.Equal(normal.x, hero.x)
+				t.Equal(normal.y, hero.y)
+			}
+		}
+	}
+}

@@ -17,6 +17,14 @@ struct Tour {
 	journey: Bool = false
 	circuit: Bool = false
 	hunt: I64 = 0
+	forge: Bool = false
+	forgeAll: Bool = false
+	rankPower: I64 = 0
+	wardHp: I64 = 0
+	wardsChecked: I64 = 0
+	deaths: I64 = 0
+	down: Bool = false
+	actionShots: I64 = 0
 	firstDodge: I64 = 0
 	firstInterrupt: I64 = 0
 	leg: I64 = 0
@@ -212,18 +220,28 @@ def Tour {
 			}
 			return
 		}
-		if self.journey && (*g).Dead() && (*g).World() {
+		if (self.journey || self.forge) && (*g).Dead() && (*g).World() {
+			if !self.down {
+				self.down = true
+				self.deaths += 1
+				Println("field death in room " + g.scene.ToString() + " step " + self.step.ToString())
+			}
 			(*g).Respawn()
 			return
 		}
 		if !(*g).Ready() { return }
+		self.down = false
 		if !self.ready {
 			self.since = g.now
 			self.ready = true
 		}
 		let age = g.now - self.since
 		if self.hunt > 0 {
-			self.Patrol(g, hud)
+			if self.forge && self.step > 20 {
+				self.Expedition(g, hud)
+			} else {
+				self.Patrol(g, hud)
+			}
 			return
 		}
 		if self.team && self.step < 10 {
@@ -299,10 +317,33 @@ def Tour {
 			return
 		}
 		if self.queued != "" {
-			engine.Screenshot(self.queued + ".png")
+			if self.queued == "inventory" || self.queued == "result" {
+				Println("profile " + g.client.storage + " power " + g.power.ToString() + " rank " + play.RuneCount(g.runes).ToString() + " equipped " + g.me.raw.runes.ToString() + " redeemed " + g.redeemed.ToString() + " lights " + play.LightCount(g.journal).ToString())
+			}
+			let prefix = if self.forgeAll && self.queued != "result" { self.hunt.ToString() + "-" } else { "" }
+			engine.Screenshot(prefix + self.queued + ".png")
 			Println(self.queued + " room " + g.scene.ToString() + " fps " + (if c.fps == 0 { "warming" } else { c.fps.ToString() }))
 			if self.queued == "result" {
 				self.complete = true
+			}
+		}
+		if self.hunt > 0 && self.snap == "" {
+			let skill = g.me.action
+			let elapsed = g.now - g.me.swing
+			if g.predicted.boost > 41 && g.predicted.boost < 102 && self.actionShots & 16 == 0 {
+				self.snap = "dash"
+				self.actionShots = self.actionShots | 16
+			} else if skill >= 1 && skill <= 4 && elapsed > 178 && elapsed < 268 {
+				let bit = 1 << skill - 1
+				if self.actionShots & bit == 0 {
+					self.snap = match skill {
+						1 => "cut"
+						2 => "heavy"
+						3 => "whirl"
+						_ => "ward"
+					}
+					self.actionShots = self.actionShots | bit
+				}
 			}
 		}
 		self.queued = self.snap
