@@ -1,0 +1,110 @@
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_shared as play
+import std.strings
+
+fun Status(c: engine.Canvas, g: ^game.Session) {
+	let a = g.me.raw
+	Panel(c, 20, 18, 287, 92)
+	c.Icon(8, 32, 30, 65)
+	c.Border(31, 29, 67, 67, COPPER)
+	c.Text(play.PlayerName(g.pid), 110, 27, 23, IVORY)
+	c.Text("Lv." + g.level.ToString(), 171, 31, 17, GOLD)
+	c.Right("战力 " + g.power.ToString(), 294, 31, 16, MUTED)
+	Meter(c, 111, 58, 181, 17, a.hp, a.maxHp, 0xc84d48)
+	if a.shield > 0 {
+		c.Box(111, 58, 181 * a.shield / a.maxHp, 4, 0x8cebe5)
+	}
+	c.Label(a.hp.ToString() + "  /  " + a.maxHp.ToString(), 201, 57, 16, 0xfff8e4)
+	Meter(c, 111, 84, 181, 6, g.exp, g.level * 100, 0x4abab0)
+	if a.shield > 0 {
+		c.Box(50, 98, 198, 25, engine.Alpha(0x082031, 234))
+		c.Center("护盾  +" + a.shield.ToString(), 149, 100, 17, TEAL)
+	}
+}
+
+fun Boss(c: engine.Canvas, g: ^game.Session) {
+	let boss = match g.people.Get(play.BOSS_ID) {
+		.Some(a) => a
+		_ => return
+	}
+	let x = c.w / 2
+	let rage = g.phase == 2
+	Panel(c, x - 256, 18, 512, 78)
+	c.Text("遗迹守卫", x - 236, 28, 24, IVORY)
+	c.Text(if rage { "Ⅱ   双重落锤" } else { "Ⅰ   岩石之躯" }, x - 118, 32, 19, if rage { LOW } else { GOLD })
+	c.Right(TimeLabel(g.limit - (*g).Clock()), x + 234, 29, 22, IVORY)
+	Meter(c, x - 234, 61, 468, 17, boss.raw.hp, boss.raw.maxHp, if rage { 0xe26738 } else { 0xb9383e })
+	c.Label(boss.raw.hp.ToString() + "  /  " + boss.raw.maxHp.ToString(), x, 60, 17, 0xfff2d4)
+	if g.explode > 0 {
+		let remain = math.MaxI64(0, g.explode - (*g).Clock())
+		c.Box(x - 145, 100, 290, 42, engine.Alpha(0x351d20, 233))
+		c.Center("落锤   " + Tenths(remain) + " 秒     离开红圈", x, 107, 21, 0xffdf91)
+		Meter(c, x - 144, 138, 288, 4, g.windup - remain, g.windup, 0xfda34c)
+	}
+}
+
+fun SkillTip(c: engine.Canvas, x: I64, id: I64) {
+	let y = c.h - 212
+	let line = match id {
+		1 => "按住连续挥剑，点击怪物可追击"
+		2 => "重击目标，附加眩晕与持续流血"
+		3 => "旋转挥剑，攻击身边的所有敌人"
+		4 => "恢复生命并获得护盾，可指向队友"
+		_ => "朝移动或面朝方向冲刺，仍会受伤"
+	}
+	Panel(c, x - 165, y, 330, 95)
+	c.Text(game.SkillName(id), x - 148, y + 15, 23, GOLD)
+	c.Right("冷却 " + Tenths(game.Recovery(id)) + " 秒", x + 145, y + 18, 17, TEAL)
+	c.Center(line, x, y + 55, 17, IVORY)
+}
+
+def Hud {
+	fun Hotbar(var self, c: engine.Canvas, g: ^game.Session, enabled: Bool) {
+		let x = c.w / 2 - 196
+		let y = c.h - 104
+		Panel(c, x, y, 392, 90)
+		let keys = ["左键", "Q", "E", "R", "空格"]
+		var hover = 0
+		for i in [0, 1, 2, 3, 4] {
+			let u = x + 13 + i * 76
+			let v = y + 10
+			let id = i + 1
+			let over = enabled && c.Over(u, v, 62, 72)
+			let cd = (*g).Cool(id)
+			let recent = cd > game.Recovery(id) - 135
+			c.Box(u - 1, v - 1, 64, 64, if recent || over { GOLD } else { COPPER })
+			c.Box(u, v, 62, 62, 0x07131d)
+			c.Icon(i, u + 3, v + 3, 56)
+			if cd > 0 {
+				let h = math.ClampI64(cd * 56 / game.Recovery(id), 1, 56)
+				c.Box(u + 3, v + 3, 56, h, engine.Alpha(0x000817, 192))
+				c.Label(Tenths(cd), u + 31, v + 14, 23, IVORY)
+			}
+			if recent {
+				c.Glow(u + 31, v + 31, 54, engine.Alpha(0xffde73, 117))
+			}
+			let kw = if i == 0 || i == 4 { 44 } else { 26 }
+			Key(c, u + 31 - kw / 2, v + 48, kw, keys[i])
+			if over {
+				hover = id
+				c.Border(u + 1, v + 1, 60, 60, GOLD)
+				if c.click {
+					if id == 5 {
+						(*g).Move(g.dx, g.dy, true)
+					} else {
+						_ = (*g).Cast(id, 0, true)
+					}
+				}
+			}
+		}
+		if hover != self.hover {
+			self.hoveredAt = g.now
+			self.hover = hover
+		}
+		if hover > 0 && g.now - self.hoveredAt > 320 {
+			SkillTip(c, x + 44 + (hover - 1) * 76, hover)
+		}
+	}
+}

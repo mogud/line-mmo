@@ -1,0 +1,78 @@
+//! Pixel-edged dark glass, thin brass rules and large Chinese text.
+import core.math
+import mmo_client.engine
+import std.strings
+
+const IVORY: I64 = 0xfff1cf
+const MUTED: I64 = 0xadc1c5
+const GOLD: I64 = 0xf6cd80
+const COPPER: I64 = 0xa48857
+const DARK: I64 = 0x0d1b27
+const TEAL: I64 = 0x75dec7
+const LOW: I64 = 0xf6846d
+
+fun Panel(c: engine.Canvas, x: I64, y: I64, w: I64, h: I64) {
+	c.Box(x - 2, y + 4, w + 4, h, engine.Alpha(0x04131f, 95))
+	c.Box(x, y, w, h, engine.Alpha(0x0c1a27, 239))
+	c.Border(x, y, w, h, 0x0b1419)
+	c.Border(x + 2, y + 2, w - 4, h - 4, 0x907548)
+	c.Border(x + 4, y + 4, w - 8, h - 8, 0x2f4246)
+	for v in [y + 2, y + h - 5] {
+		c.Box(x + 2, v, 15, 2, GOLD)
+		c.Box(x + w - 17, v, 15, 2, GOLD)
+	}
+}
+
+fun Meter(c: engine.Canvas, x: I64, y: I64, w: I64, h: I64, value: I64, limit: I64, color: I64) {
+	let size = math.ClampI64(w * value / math.MaxI64(1, limit), 0, w)
+	c.Box(x - 1, y - 1, w + 2, h + 2, 0x060f1b)
+	c.Box(x, y, w, h, 0x35404a)
+	c.Box(x, y, size, h, color)
+	c.Box(x, y, size, 2, engine.Alpha(0xffffff, 65))
+	c.Box(x, y + h - 2, size, 2, engine.Alpha(DARK, 55))
+}
+
+fun Key(c: engine.Canvas, x: I64, y: I64, w: I64, key: String) {
+	c.Box(x, y + 1, w, 22, 0x081620)
+	c.Border(x, y, w, 22, 0x958462)
+	c.Center(key, x + w / 2, y + 2, 16, IVORY)
+}
+
+fun Button(c: engine.Canvas, x: I64, y: I64, w: I64, h: I64, title: String, main: Bool) -> Bool {
+	let over = c.Over(x, y, w, h)
+	let color = if main {
+		if over {
+			0xffdc90
+		} else {
+			0xe5b568
+		}
+	} else if over {
+		0x38535b
+	} else {
+		0x1d3442
+	}
+	c.Box(x, y + 2, w, h, 0x091621)
+	c.Box(x, y, w, h, color)
+	c.Border(x, y, w, h, if over || main { 0xffdf9d } else { 0x668083 })
+	c.Box(x + 1, y + 1, w - 2, 1, engine.Alpha(0xffffff, 58))
+	c.Center(title, x + w / 2, y + (h - 20) / 2, 19, if main { 0x211b19 } else { IVORY })
+	over && c.click
+}
+
+fun Heading(c: engine.Canvas, x: I64, y: I64, w: I64, title: String, subtitle: String) -> Bool {
+	c.Text(title, x + 25, y + 18, 30, GOLD)
+	c.Text(subtitle, x + 26, y + 55, 17, MUTED)
+	c.Box(x + 24, y + 85, w - 48, 1, 0x435054)
+	Button(c, x + w - 57, y + 21, 33, 31, "×", false)
+}
+
+fun TimeLabel(ms: I64) -> String {
+	let t = math.MaxI64(0, ms + 999) / 1000
+	let seconds = if t % 60 < 10 { "0" + (t % 60).ToString() } else { (t % 60).ToString() }
+	(t / 60).ToString() + ":" + seconds
+}
+
+fun Tenths(ms: I64) -> String {
+	let t = math.MaxI64(0, ms + 99) / 100
+	(t / 10).ToString() + "." + (t % 10).ToString()
+}

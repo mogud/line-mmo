@@ -6,3 +6,4 @@ description = "Headless MMOARPG validation suite built purely on the Line dual-c
 
 [dependencies]
 line = { path = "../line" }
+mmo_shared = { path = "shared" }

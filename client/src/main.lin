@@ -1,0 +1,175 @@
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_client.ui
+import mmo_client.view
+import mmo_shared as play
+import raylib
+import std.os
+import std.strings
+import std.time
+
+fun Main() {
+	var slot = 1
+	var port = play.PLAY_PORT
+	var smoke = false
+	var tour = false
+	var bench = false
+	var record = false
+	var width = 1280
+	var height = 720
+	for arg in os.Args() {
+		if arg.StartsWith("--slot=") {
+			slot = math.ClampI64(I64.Parse(arg.Slice(7, arg.Len())) ?? 1, 1, 9)
+		}
+		if arg.StartsWith("--port=") {
+			port = I64.Parse(arg.Slice(7, arg.Len())) ?? port
+		}
+		if arg == "--smoke" {
+			smoke = true
+		}
+		if arg == "--tour" {
+			tour = true
+		}
+		if arg == "--record" {
+			tour = true
+			record = true
+		}
+		if arg == "--benchmark" {
+			bench = true
+			smoke = true
+		}
+		if arg.StartsWith("--width=") {
+			width = math.ClampI64(I64.Parse(arg.Slice(8, arg.Len())) ?? width, 896, 4096)
+		}
+		if arg.StartsWith("--height=") {
+			height = math.ClampI64(I64.Parse(arg.Slice(9, arg.Len())) ?? height, 504, 2160)
+		}
+	}
+	let rl = match engine.LoadRuntime() {
+		.Ok(api) => api
+		.Err(e) => {
+			Println(e.ToString())
+			os.Exit(1)
+		}
+	}
+	_ = os.Chdir(engine.ProgramDir())
+	rl.SetTraceLogLevel(raylib.LOG_WARNING)
+	var flags = raylib.FLAG_WINDOW_RESIZABLE | raylib.FLAG_WINDOW_ALWAYS_RUN
+	if smoke || tour {
+		flags = flags | raylib.FLAG_WINDOW_HIDDEN
+	}
+	rl.SetConfigFlags(flags as U32)
+	let win = rl.OpenWindow(width as I32, height as I32, "风灯遗迹   /   STONEWARD    ·    " + play.PlayerName(10000 + slot))
+	defer {
+		win.Close()
+	}
+	unsafe engine.SetExitKey(0)
+	unsafe engine.MinSize(896, 504)
+	rl.SetTargetFPS(60)
+	let c = engine.Canvas.Load(rl)
+	defer {
+		(*c).Close()
+	}
+	var sound = engine.Mixer.Load(rl)
+	defer {
+		sound.Close()
+	}
+	if smoke || tour {
+		unsafe engine.MasterVolume(0.0)
+	}
+	var g = game.Session.New(port, slot)
+	defer {
+		(*g).Close()
+	}
+	let cam = box view.Camera{}
+	let hud = box ui.Hud.New()
+	var route = Tour{ record: record }
+	var video = engine.Recorder.New(record)
+	defer {
+		video.Finish()
+	}
+	var retries = 0
+	var nextAttempt = 0
+	let start = time.NowNanos()
+	var last = start / 1000000
+	var frameCount = 0
+	var stamp = 0
+	var cpuTime = 0
+	var renderTime = 0
+	var presentTime = 0
+	var peak = 0
+	for !win.ShouldClose() && !hud.quit {
+		let begin = time.NowNanos()
+		let now = begin / 1000000
+		let dt = math.ClampI64(now - last, 1, 60)
+		last = now
+		(*c).Resize()
+		(*g).Pump(now)
+		if tour {
+			route.Input(g, hud)
+		} else if !smoke {
+			(*hud).Input(*c, cam, g)
+		}
+		if g.disconnected && nextAttempt == 0 {
+			nextAttempt = now + 600
+		}
+		if hud.retry || g.disconnected && now >= nextAttempt && retries < 3 {
+			retries += 1
+			(*hud).retry = false
+			g = game.Session.New(port, slot)
+			nextAttempt = 0
+		}
+		if g.scene != 0 && !g.disconnected {
+			retries = 3
+		}
+		(*g).Advance(dt)
+		(*cam).Update(*c, g, dt)
+		let drawing = if bench { time.NowNanos() } else { 0 }
+		(*c).Begin()
+		if g.scene != 0 {
+			view.Draw(*c, *cam, g)
+		}
+		(*hud).Draw(*c, g)
+		let present = if bench { time.NowNanos() } else { 0 }
+		(*c).End()
+		if bench && g.scene != 0 && now - g.boundAt > 1000 {
+			if frameCount == 0 {
+				stamp = begin
+			}
+			frameCount += 1
+			cpuTime += drawing - begin
+			renderTime += present - drawing
+			presentTime += time.NowNanos() - present
+			peak = math.MaxI64(peak, time.NowNanos() - begin)
+			let total = time.NowNanos() - stamp
+			if total >= 4500000000 {
+				Println("fps " + (frameCount * 1000000000 / total).ToString() + ", avg tick/draw/present in us " + (cpuTime / frameCount / 1000).ToString() + "/" + (renderTime / frameCount / 1000).ToString() + "/" + (presentTime / frameCount / 1000).ToString() + ", max ms " + (peak / 1000000).ToString())
+				break
+			}
+		}
+		sound.Update(g.sounds, now, (*g).Instance(), g.me.walking && (*g).Ready())
+		if record {
+			video.Capture(now, g.sounds, g.me.walking, g.scene)
+		}
+		(*g).sounds = []
+		if smoke && !bench && g.scene != 0 && now - g.boundAt >= 800 {
+			engine.Screenshot("entry.png")
+			Println("Entry at " + (*g).X().ToString() + " " + (*g).Y().ToString())
+			break
+		}
+		if tour {
+			route.Observe(g, *cam, *c)
+			if route.complete {
+				if !g.success || g.crossings < 4 {
+					os.Exit(2)
+				}
+				break
+			}
+		}
+		if (smoke || tour) && (g.disconnected && retries >= 3 || time.ElapsedNanos(start) > 70000000000) {
+			Println("Smoke test failed: " + g.error)
+			os.Exit(1)
+		}
+	}
+}

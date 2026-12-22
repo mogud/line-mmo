@@ -3,6 +3,8 @@
 //! and clear (`dungeon_cleared`) vs wipe (`dungeon_wiped`) outcomes.
 
 import line.core
+import mmo_shared as play
+import std.strings
 
 pub const BOSS_POS_X: I64 = 200
 pub const BOSS_POS_Y: I64 = 200
@@ -11,6 +13,7 @@ pub const BOSS_AOE_WINDUP_MS: I64 = 500
 pub const BOSS_AOE_INTERVAL_MS: I64 = 1600
 
 pub struct PveDungeonConfig {
+	pub playable: Bool = false
 	pub roomId: I64
 	pub dungeonId: I64
 	pub bossId: I64
@@ -29,6 +32,7 @@ pub struct PveDungeonConfig {
 }
 
 struct DungeonPlayer {
+	drive: ^Drive
 	info: ParticipantRef
 	x: I64
 	y: I64
@@ -45,6 +49,12 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 		return .Err(core.Error.Invalid("pve-boss-hp", "bossMaxHp must be > 0"))
 	}
 
+	let bx = if cfg.playable { play.BOSS_X } else { BOSS_POS_X }
+	let by = if cfg.playable { play.BOSS_Y } else { BOSS_POS_Y }
+	let windup = if cfg.playable { 900 } else { BOSS_AOE_WINDUP_MS }
+	let interval = if cfg.playable { 3400 } else { BOSS_AOE_INTERVAL_MS }
+	let followUp = box false
+	let nextFrame = box 0
 	let playerIds: List[I64] = []
 	let players: Map[I64, DungeonPlayer] = [:]
 	let threat: Map[I64, I64] = [:]
@@ -55,9 +65,10 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 		playerIds.Push(p.playerId)
 		// Spawn players within melee range of Boss (200, 200).
 		players.Set(p.playerId, DungeonPlayer{
+			drive: Drive.New(bx - 45, by + slot * 20)
 			info: pRef
-			x: BOSS_POS_X - 45
-			y: BOSS_POS_Y + slot * 20
+			x: bx - 45
+			y: by + slot * 20
 			hp: stats.maxHp
 			effects: box StatusEffects.New()
 		})
@@ -73,13 +84,25 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 	let bossEffects = box StatusEffects.New()
 	let bossNextAtkMs = box 800
 	let aoePending = box false
-	let aoeCx = box BOSS_POS_X
-	let aoeCy = box BOSS_POS_Y
+	let aoeCx = box bx
+	let aoeCy = box by
 	let aoeExplodeAtMs = box 0
-	let nextAoeWarnMs = box BOSS_AOE_INTERVAL_MS
+	let nextAoeWarnMs = box interval
 	let nowMs = box 0
 	let rngSeed = box 1
 	let settled = box false
+	// Include the killing tick in settlement. An asynchronous FX push can be
+	// overtaken by a sealed stream, so it cannot be the source of these totals.
+	let damage: Map[I64, I64] = [:]
+	let dodges: Map[I64, I64] = [:]
+	let summary: () -> String = () => {
+		if !cfg.playable { return "" }
+		let rows: List[String] = []
+		for id in playerIds {
+			rows.Push("\"" + id.ToString() + "\":[" + (damage.Get(id) ?? 0).ToString() + "," + (dodges.Get(id) ?? 0).ToString() + "]")
+		}
+		",\"elapsed\":" + (*nowMs).ToString() + ",\"scores\":{" + String.Join(rows, ",") + "}"
+	}
 
 	let pickTopThreat: () -> I64 = () => {
 		var bestPid: I64 = 0
@@ -106,17 +129,39 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 		}
 	}
 
+	let snapshot: (DungeonPlayer) -> String = (p) => {
+		let rows: List[String] = []
+		for m in players.Values() {
+			rows.Push((*m.drive).View(cfg.roomId, m.info.playerId, m.hp, m.info.stats.maxHp, (*m.effects).shieldHp).Encode())
+		}
+		let boss = play.Actor{
+			id: cfg.bossId
+			kind: 9
+			x: bx
+			y: by
+			hp: *bossHp
+			maxHp: cfg.bossMaxHp
+			room: cfg.roomId
+			target: pickTopThreat()
+		}
+		rows.Push(boss.Encode())
+		let deadline = if *aoePending { *aoeExplodeAtMs } else { 0 }
+		let extra = ",\"phase\":" + (*bossPhase).ToString() + ",\"cx\":" + (*aoeCx).ToString() + ",\"cy\":" + (*aoeCy).ToString() + ",\"radius\":" + BOSS_AOE_RADIUS.ToString() + ",\"explodeAtMs\":" + deadline.ToString() + ",\"windup\":" + windup.ToString() + ",\"limit\":" + cfg.maxDurationMs.ToString()
+		(*p.drive).Snapshot(*nowMs, p.effects, String.Join(rows, ","), extra)
+	}
+
 	let hooks = core.RoomHooks{
 		onJoin: (pid, _) => {
 			let p = match players.Get(pid) {
 				.Some(v) => v
 				.None => return .Err(core.Error.Rejected("not-a-member", "player missing"))
 			}
+			if cfg.playable { return .Ok(snapshot(p)) }
 			let snap = "{\"dungeonId\":" + cfg.dungeonId.ToString() + ",\"bossId\":" + cfg.bossId.ToString() + ",\"bossHp\":" + (*bossHp).ToString() + ",\"bossMaxHp\":" + cfg.bossMaxHp.ToString() + ",\"phase\":" + (*bossPhase).ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + p.x.ToString() + ",\"y\":" + p.y.ToString() + ",\"hp\":" + p.hp.ToString() + "}"
 			.Ok(snap)
 		}
-		onInput: (pid, _, payload) => {
-			let inp = try ParseSceneInput(payload)
+		onInput: (pid, seq, payload) => {
+			let inp = try ParsePlayerInput(payload, cfg.playable)
 			var p = match players.Get(pid) {
 				.Some(v) => v
 				.None => return .Err(core.Error.Rejected("not-a-member", "player missing"))
@@ -129,6 +174,10 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 				return .Err(core.Error.Rejected("stunned", "player is stunned"))
 			}
 
+			if cfg.playable {
+				try (*p.drive).Input(inp, curNow, seq)
+				if inp.op == "walk" || inp.op == "dash" { return .Ok(.None) }
+			}
 			if inp.op == "move" {
 				let clamped = ClampMoveStep(p.x, p.y, inp.x, inp.y, p.info.stats.moveSpeed * 2)
 				var nx = clamped.x
@@ -184,6 +233,9 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 				(*tp.effects).ApplyShield(shieldAmt, curNow + spec.shieldDurationMs)
 				players.Set(targetPid, tp)
 				(*p.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+				if cfg.playable {
+					(*p.drive).Cast(spec.id, curNow)
+				}
 
 				let evBody = EncodeHealEvent(pid, targetPid, spec.id, tp.hp - prevHp, (*tp.effects).shieldHp, tp.hp)
 				let others: List[I64] = []
@@ -201,10 +253,13 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 			if *bossHp <= 0 {
 				return .Ok(.Some("{\"op\":\"boss_state\",\"bossHp\":0,\"cleared\":true}"))
 			}
-			if !InRange(p.x, p.y, BOSS_POS_X, BOSS_POS_Y, spec.range) {
+			if !InRange(p.x, p.y, bx, by, spec.range) {
 				return .Err(core.Error.Rejected("out-of-range", "boss out of skill range"))
 			}
 			(*p.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+			if cfg.playable {
+				(*p.drive).Cast(spec.id, curNow)
+			}
 			*rngSeed += 1
 			let calc = ComputeSkillDamage(p.info.stats.atk, spec.atkPct, bossDef, p.info.stats.critRatePct, *rngSeed)
 			let out = ApplyDamage(*bossHp, bossEffects, calc.amount, calc.crit, curNow)
@@ -218,6 +273,9 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 			}
 			let prevTh = threat.Get(pid) ?? 0
 			threat.Set(pid, prevTh + out.hpLost + 10)
+			if cfg.playable {
+				damage.Set(pid, (damage.Get(pid) ?? 0) + out.hpLost)
+			}
 			checkEnrage()
 
 			let clearedStr = if *bossHp == 0 { "true" } else { "false" }
@@ -234,12 +292,16 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 			.Ok(.Some(stateBody))
 		}
 		onTick: (elapsedMs) => {
+			let dt = elapsedMs - *nowMs
 			*nowMs = elapsedMs
 
 			if *bossHp > 0 {
 				let te = TickEffects(*bossHp, bossEffects, elapsedMs)
 				if te.bleedTicked {
 					*bossHp = te.remainingHp
+					if cfg.playable {
+						damage.Set(te.bleedSourceId, (damage.Get(te.bleedSourceId) ?? 0) + te.hpLost)
+					}
 					checkEnrage()
 					cfg.pushFn(playerIds, "combat_event", EncodeCombatEvent(te.bleedSourceId, cfg.bossId, SKILL_HEAVY_STUN, te.hpLost, false, te.absorbed, *bossHp))
 				}
@@ -257,7 +319,7 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 					rewardQty: cfg.rewardQty
 				}
 				cfg.onBossClear(ev)
-				let settleJson = "{\"dungeonId\":" + cfg.dungeonId.ToString() + ",\"bossId\":" + cfg.bossId.ToString() + ",\"exp\":" + cfg.exp.ToString() + ",\"gold\":" + cfg.gold.ToString() + ",\"rewardItemId\":" + cfg.rewardItemId.ToString() + ",\"rewardQty\":" + cfg.rewardQty.ToString() + "}"
+				let settleJson = "{\"dungeonId\":" + cfg.dungeonId.ToString() + ",\"bossId\":" + cfg.bossId.ToString() + ",\"exp\":" + cfg.exp.ToString() + ",\"gold\":" + cfg.gold.ToString() + ",\"rewardItemId\":" + cfg.rewardItemId.ToString() + ",\"rewardQty\":" + cfg.rewardQty.ToString() + summary() + "}"
 				return .Some(core.RoomOutcome{
 					roomId: cfg.roomId
 					reason: "dungeon_cleared"
@@ -269,6 +331,13 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 				if let .Some(p) = players.Get(pid) {
 					if p.hp > 0 {
 						_ = TickEffects(p.hp, p.effects, elapsedMs)
+						if cfg.playable {
+							(*p.drive).motion.Step(dt, true)
+							var moved = p
+							moved.x = (*p.drive).motion.X()
+							moved.y = (*p.drive).motion.Y()
+							players.Set(pid, moved)
+						}
 					}
 				}
 			}
@@ -280,7 +349,11 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 				for pid in playerIds {
 					if let .Some(p) = players.Get(pid) {
 						if p.hp <= 0 { continue }
-						if InRange(p.x, p.y, *aoeCx, *aoeCy, BOSS_AOE_RADIUS) {
+						if !InRange(p.x, p.y, *aoeCx, *aoeCy, BOSS_AOE_RADIUS) {
+							if cfg.playable {
+								dodges.Set(pid, (dodges.Get(pid) ?? 0) + 1)
+							}
+						} else {
 							*rngSeed += 1
 							let calc = ComputeSkillDamage(aoeRaw, 100, p.info.stats.defense, 0, *rngSeed)
 							let out = ApplyDamage(p.hp, p.effects, calc.amount, false, elapsedMs)
@@ -288,6 +361,9 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 							up.hp = out.remainingHp
 							players.Set(pid, up)
 							hitList.Push(pid)
+							if cfg.playable {
+								cfg.pushFn(playerIds, "combat_event", EncodeCombatEvent(cfg.bossId, pid, 0, out.hpLost, false, out.absorbed, out.remainingHp))
+							}
 							if out.killed {
 								cfg.pushFn(playerIds, "player_dead", EncodePlayerDead(pid, cfg.bossId))
 							}
@@ -302,30 +378,50 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 						*aoePending = true
 						*aoeCx = tp.x
 						*aoeCy = tp.y
-						*aoeExplodeAtMs = elapsedMs + BOSS_AOE_WINDUP_MS
-						*nextAoeWarnMs = elapsedMs + BOSS_AOE_INTERVAL_MS
+						*aoeExplodeAtMs = elapsedMs + windup
+						*nextAoeWarnMs = elapsedMs + interval
+						if cfg.playable && *bossPhase >= 2 {
+							if !(*followUp) {
+								*nextAoeWarnMs = elapsedMs + windup + 280
+							}
+							*followUp = !(*followUp)
+						}
 						cfg.pushFn(playerIds, "boss_aoe_warn", EncodeBossAoeWarn(cfg.bossId, *aoeCx, *aoeCy, BOSS_AOE_RADIUS, *aoeExplodeAtMs))
 					}
 				}
 			}
 
 			if !(*bossEffects).IsStunned(elapsedMs) && elapsedMs >= *bossNextAtkMs {
-				let atkCd = if *bossPhase >= 2 { 550 } else { 800 }
+				let atkCd = if cfg.playable {
+					1350
+				} else if *bossPhase >= 2 {
+					550
+				} else {
+					800
+				}
 				*bossNextAtkMs = elapsedMs + atkCd
 				let targetPid = pickTopThreat()
 				if targetPid > 0 {
 					if let .Some(tp) = players.Get(targetPid) {
-						*rngSeed += 1
-						let calc = ComputeSkillDamage(*bossAtk, 100, tp.info.stats.defense, 10, *rngSeed)
-						let out = ApplyDamage(tp.hp, tp.effects, calc.amount, calc.crit, elapsedMs)
-						var utp = tp
-						utp.hp = out.remainingHp
-						players.Set(targetPid, utp)
-						cfg.pushFn(playerIds, "combat_event", EncodeCombatEvent(cfg.bossId, targetPid, SKILL_BASIC, out.hpLost, out.crit, out.absorbed, out.remainingHp))
-						if out.killed {
-							cfg.pushFn(playerIds, "player_dead", EncodePlayerDead(targetPid, cfg.bossId))
+						if !cfg.playable || InRange(tp.x, tp.y, bx, by, 100) {
+							*rngSeed += 1
+							let calc = ComputeSkillDamage(*bossAtk, 100, tp.info.stats.defense, 10, *rngSeed)
+							let out = ApplyDamage(tp.hp, tp.effects, calc.amount, calc.crit, elapsedMs)
+							var utp = tp
+							utp.hp = out.remainingHp
+							players.Set(targetPid, utp)
+							cfg.pushFn(playerIds, "combat_event", EncodeCombatEvent(cfg.bossId, targetPid, SKILL_BASIC, out.hpLost, out.crit, out.absorbed, out.remainingHp))
+							if out.killed {
+								cfg.pushFn(playerIds, "player_dead", EncodePlayerDead(targetPid, cfg.bossId))
+							}
 						}
 					}
+				}
+			}
+			if cfg.playable && elapsedMs >= *nextFrame {
+				*nextFrame = elapsedMs + play.SNAPSHOT_MS
+				for p in players.Values() {
+					cfg.pushFn([p.info.playerId], play.SNAPSHOT, snapshot(p))
 				}
 			}
 
@@ -342,12 +438,20 @@ pub fun NewPveDungeonRoom(cfg: PveDungeonConfig) -> core.RoomEngine ! core.Error
 				return .Some(core.RoomOutcome{
 					roomId: cfg.roomId
 					reason: "dungeon_wiped"
-					settlementPayload: "{\"dungeonId\":" + cfg.dungeonId.ToString() + ",\"wiped\":true}"
+					settlementPayload: "{\"dungeonId\":" + cfg.dungeonId.ToString() + ",\"wiped\":true" + summary() + "}"
 				})
 			}
 			.None
 		}
-		onLeave: (_) => {}
+		onLeave: (leaving) => {
+			if cfg.playable {
+				if let .Some(p) = players.Get(leaving) {
+					var gone = p
+					gone.hp = 0
+					players.Set(leaving, gone)
+				}
+			}
+		}
 	}
 
 	core.RoomEngine.New(core.RoomConfig{

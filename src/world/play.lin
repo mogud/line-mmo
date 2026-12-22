@@ -1,0 +1,248 @@
+//! Presentation data for the opt-in desktop profile. Room state stays confined
+//! to its own loop. Adjacent hosts see immutable copies of visible actors.
+
+import core.math
+import line.core
+import mmo_shared as play
+import std.strings
+
+struct Drive {
+	motion: play.Motion
+	ack: I64 = 0
+	lockUntil: I64 = 0
+	skill: I64 = 0
+	castAt: I64 = 0
+	transit: Bool = false
+}
+
+def Drive {
+	fun New(x: I64, y: I64) -> ^Drive {
+		box Drive{ motion: play.Motion.Spawn(x, y) }
+	}
+
+	fun Input(var self, inp: SceneInput, now: I64, seq: I64) -> Unit ! core.Error {
+		self.ack = seq
+		if self.transit {
+			return .Err(core.Error.Retryable("travelling", "zone change in progress"))
+		}
+		if inp.op == "walk" || inp.op == "dash" {
+			if !self.motion.Steer(inp.x, inp.y, inp.op == "dash") {
+				return .Err(core.Error.Rejected("on-cooldown", "dash unavailable"))
+			}
+			return .Ok(.())
+		}
+		if inp.op == "move" {
+			return .Err(core.Error.Rejected("direction-only", "play inputs use directions"))
+		}
+		if inp.op == "cast" && (now < self.lockUntil || self.motion.boost > 0) {
+			return .Err(core.Error.Rejected("busy", "recovering from an action"))
+		}
+		.Ok(.())
+	}
+
+	fun Cast(var self, skill: I64, now: I64) {
+		self.skill = skill
+		self.castAt = now
+		self.lockUntil = now + (if skill == SKILL_BASIC { 320 } else { 425 })
+	}
+
+	fun View(self, room: I64, pid: I64, hp: I64, maxHp: I64, shield: I64) -> play.Actor {
+		play.Actor{
+			id: pid
+			kind: 0
+			room: room
+			hp: hp
+			maxHp: maxHp
+			shield: shield
+			x: self.motion.X()
+			y: self.motion.Y()
+			dash: self.motion.boost
+			skill: self.skill
+			castAt: self.castAt
+		}
+	}
+
+	fun Snapshot(self, now: I64, effects: ^StatusEffects, rows: String, extra: String) -> String {
+		let cd = StringBuilder.New()
+		for k in [SKILL_BASIC, SKILL_HEAVY_STUN, SKILL_WHIRLWIND, SKILL_HEAL_SHIELD] {
+			let ready = (*effects).cooldowns.Get(k) ?? 0
+			cd.Append(math.MaxI64(0, ready - now).ToString())
+			cd.Append(",")
+		}
+		cd.Append(self.motion.recovery.ToString())
+		"{\"at\":" + now.ToString() + ",\"ack\":" + self.ack.ToString() + ",\"cd\":[" + cd.Build() + "],\"actors\":[" + rows + "]" + extra + "}"
+	}
+}
+
+// A transfer never shares mutable effects between two room loops. Store the
+// durations relative to the source clock and rebase on the destination clock.
+struct Crossing {
+	room: I64
+	motion: play.Motion
+	cooldowns: Map[I64, I64]
+	lockMs: I64
+	shield: I64
+	shieldMs: I64
+}
+
+struct FieldState {
+	frames: Map[I64, List[play.Actor]]
+	crossings: Map[I64, Crossing]
+}
+
+pub struct PlayField {
+	state: Mutex[FieldState]
+}
+
+def PlayField {
+	pub fun New() -> PlayField {
+		PlayField{
+			state: Mutex[FieldState].New(FieldState{ frames: [:]; crossings: [:] })
+		}
+	}
+
+	fun Carry(self, player: ZonePlayer, next: I64, now: I64) {
+		let cd: Map[I64, I64] = [:]
+		let e = *player.effects
+		for k in e.cooldowns.Keys() {
+			let remaining = (e.cooldowns.Get(k) ?? 0) - now
+			if remaining > 0 {
+				cd.Set(k, remaining)
+			}
+		}
+		let unit = *player.drive
+		let crossing = Crossing{
+			room: next
+			motion: unit.motion
+			cooldowns: cd
+			lockMs: math.MaxI64(0, unit.lockUntil - now)
+			shield: e.shieldHp
+			shieldMs: e.shieldUntilMs - now
+		}
+		self.state.With((st) => { st.crossings.Set(player.playerId, crossing) })
+	}
+
+	fun Restore(self, pid: I64, room: I64, now: I64, drive: ^Drive, effects: ^StatusEffects) {
+		self.state.With((st) => {
+			if let .Some(cross) = st.crossings.Get(pid) {
+				_ = st.crossings.Delete(pid)
+				if cross.room != room { return }
+				(*drive).motion = cross.motion
+				(*drive).lockUntil = now + cross.lockMs
+				for k in cross.cooldowns.Keys() {
+					(*effects).SetCooldown(k, now + (cross.cooldowns.Get(k) ?? 0))
+				}
+				if cross.shieldMs > 0 {
+					(*effects).ApplyShield(cross.shield, now + cross.shieldMs)
+				}
+			}
+		})
+	}
+
+	fun Publish(self, room: I64, players: Map[I64, ZonePlayer], monsters: Map[I64, LiveMonster]) {
+		let rows: List[play.Actor] = []
+		for p in players.Values() {
+			if (*p.drive).transit { continue }
+			rows.Push((*p.drive).View(room, p.playerId, p.hp, p.stats.maxHp, (*p.effects).shieldHp))
+		}
+		for m in monsters.Values() {
+			if m.hp <= 0 { continue }
+			rows.Push(play.Actor{
+				id: m.cfg.id
+				kind: room - 1000
+				room: room
+				x: m.x
+				y: m.y
+				hp: m.hp
+				maxHp: m.cfg.maxHp
+				target: m.targetPlayerId
+			})
+		}
+		self.state.With((st) => { st.frames.Set(room, rows) })
+	}
+
+	// The camera extends beyond the server's ghost band. Copy the neighboring
+	// frames too, deduplicating real actors during the overlap of two ticks.
+	fun Nearby(self, pid: I64, room: I64, x: I64, y: I64) -> String {
+		let groups: List[List[play.Actor]] = []
+		self.state.With((st) => {
+			if let .Some(group) = st.frames.Get(room) {
+				groups.Push(group)
+			}
+			for rid in st.frames.Keys() {
+				if rid == room { continue }
+				if let .Some(group) = st.frames.Get(rid) {
+					groups.Push(group)
+				}
+			}
+		})
+		let seen: Map[I64, Bool] = [:]
+		let rows: List[String] = []
+		for group in groups {
+			for a in group {
+				if a.id == pid && a.room != room { continue }
+				if math.AbsI64(a.x - x) > 490 || math.AbsI64(a.y - y) > 340 || seen.Has(a.id) {
+					continue
+				}
+				seen.Set(a.id, true)
+				rows.Push(a.Encode())
+			}
+		}
+		String.Join(rows, ",")
+	}
+}
+
+/// Spread wildlife along the radial paths. Leave the camp and shared entrance safe.
+pub fun PlaySpawns(zone: I64) -> List[MonsterSpawn] {
+	let list: List[MonsterSpawn] = []
+	let xs: List[I64] = [264, 425, 705, 832, 576, 167, 481, 744, 345, 662, 140, 869, 535, 248, 875, 696, 936]
+	let ys: List[I64] = [262, 145, 192, 417, 514, 584, 826, 856, 684, 358, 835, 148, 265, 453, 645, 605, 764]
+	// Positions are offsets from the two central roads. A staggered outer
+	// grid fills the countryside without putting monsters on the beacons.
+	let offsets: List[Point2D] = []
+	var i = 0
+	for i < xs.Len() {
+		offsets.Push(Point2D{ x: 1000 - xs[i]; y: 1000 - ys[i] })
+		i += 1
+	}
+	var k = 0
+	for k < 81 {
+		let u = k % 9
+		let v = k / 9
+		k += 1
+		if u < 3 && v < 3 { continue }
+		let ox = 115 + u * 333 + (k * 209 + zone * 43) % 119
+		let oy = 121 + v * 333 + (k * 109 + zone * 57) % 127
+		if play.DistSq(ox, oy, 1930, 1930) < 146 * 146 { continue }
+		offsets.Push(Point2D{ x: ox; y: oy })
+	}
+	i = 0
+	for offset in offsets {
+		let x = if zone == ZONE_NE_ROOM_ID || zone == ZONE_SE_ROOM_ID { play.CENTER + offset.x - 1 } else { play.CENTER - offset.x }
+		let y = if zone == ZONE_SW_ROOM_ID || zone == ZONE_SE_ROOM_ID { play.CENTER + offset.y - 1 } else { play.CENTER - offset.y }
+		let elite = i == 4 || i == 10 || i >= 17 && i % 7 == 0
+		list.Push(MonsterSpawn{
+			id: 5000 + (zone - 1001) * 100 + i + 1
+			x: x
+			y: y
+			maxHp: if elite { 370 } else { 145 + 18 * (i % 3) }
+			atk: if elite { 45 } else { 27 + i % 4 }
+			defense: if elite { 10 } else { 5 }
+			exp: if elite { 95 } else { 42 }
+			gold: if elite { 55 } else { 16 }
+			dropItemId: 301 + zone - 1001
+			dropQty: if elite { 2 } else { 1 }
+			respawnMs: if elite { 22000 } else { 12500 }
+		})
+		i += 1
+	}
+	list
+}
+
+pub fun EncounterHp(members: List[ParticipantRef]) -> I64 {
+	var hp: I64 = 0
+	for p in members {
+		hp += p.stats.atk * 59
+	}
+	hp
+}

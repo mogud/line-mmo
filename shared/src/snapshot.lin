@@ -1,0 +1,70 @@
+//! Compact scene snapshots. Entity identity survives a change of scene host.
+//! kind: 0 player, 1..4 local wildlife, 9 dungeon guardian.
+
+import std.strings
+import std.json
+
+pub struct Actor {
+	pub id: I64
+	pub kind: I64
+	pub x: I64
+	pub y: I64
+	pub hp: I64
+	pub maxHp: I64
+	pub room: I64
+	pub shield: I64 = 0
+	pub target: I64 = 0
+	pub dash: I64 = 0
+	pub skill: I64 = 0
+	pub castAt: I64 = 0
+}
+
+def Actor {
+	pub fun Encode(self) -> String {
+		"[" + self.id.ToString() + "," + self.kind.ToString() + "," + self.x.ToString() + "," + self.y.ToString() + "," + self.hp.ToString() + "," + self.maxHp.ToString() + "," + self.room.ToString() + "," + self.shield.ToString() + "," + self.target.ToString() + "," + self.dash.ToString() + "," + self.skill.ToString() + "," + self.castAt.ToString() + "]"
+	}
+
+	pub fun Decode(node: json.JsonValue) -> ?Actor {
+		let a = Numbers(node)
+		if a.Len() != 12 || a[0] <= 0 || a[5] <= 0 { return .None }
+		.Some(Actor{
+			id: a[0]
+			kind: a[1]
+			x: a[2]
+			y: a[3]
+			hp: a[4]
+			maxHp: a[5]
+			room: a[6]
+			shield: a[7]
+			target: a[8]
+			dash: a[9]
+			skill: a[10]
+			castAt: a[11]
+		})
+	}
+}
+
+pub fun Numbers(value: json.JsonValue) -> List[I64] {
+	let nums: List[I64] = []
+	if let .Arr(values) = value {
+		for v in values {
+			match *v {
+				.Int(n) => nums.Push(n)
+				_ => return []
+			}
+		}
+	}
+	nums
+}
+
+pub fun Actors(obj: json.JsonValue) -> List[Actor] {
+	let views: List[Actor] = []
+	if let .Arr(rows) = *obj.Get("actors") {
+		for v in rows {
+			if let .Some(actor) = Actor.Decode(*v) {
+				views.Push(actor)
+			}
+		}
+	}
+	views
+}

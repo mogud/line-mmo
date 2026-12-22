@@ -1,0 +1,113 @@
+import mmo_client.engine
+import mmo_client.game
+import std.strings
+
+def Hud {
+	fun Help(var self, c: engine.Canvas, g: ^game.Session) {
+		let x = c.w / 2 - 344
+		let y = c.h / 2 - 257
+		Panel(c, x, y, 688, 514)
+		if Heading(c, x, y, 688, "风灯遗迹", "沿路点亮四境风灯，或前往中央石门挑战守卫。联机时游戏持续进行。") {
+			self.panel = ""
+		}
+		let keys = ["WASD", "左键", "Q   E", "R", "空格", "F", "M", "P", "B   J", "Enter", "F2   F3", "F11"]
+		let labels = ["行走，右键点地移动", "追击，按住或 K 连续普攻", "重击与旋风斩", "治疗自身或指向的队友", "向移动方向闪避落锤", "在遗迹入口发起挑战", "大地图，滚轮调整镜头", "组队，按 Y 接受邀请", "行囊与任务", "世界聊天，Esc 取消输入", "隐藏界面与调试信息", "切换全屏"]
+		var i = 0
+		for i < keys.Len() {
+			let u = x + 24 + i / 6 * 327
+			let v = y + 111 + i % 6 * 39
+			Key(c, u, v, 71, keys[i])
+			c.Text(labels[i], u + 85, v + 1, 17, IVORY)
+			i += 1
+		}
+		if Button(c, x + 25, y + 366, 147, 39, if self.muted { "V 开启声音" } else { "V 关闭声音" }, false) {
+			self.Muted()
+		}
+		if Button(c, x + 185, y + 366, 148, 39, "L 信箱", false) {
+			self.Toggle(g, "mail")
+		}
+		if Button(c, x + 346, y + 366, 148, 39, "Tab 战力榜", false) {
+			self.Toggle(g, "ranks")
+		}
+		if Button(c, x + 507, y + 366, 154, 39, "退出游戏", false) {
+			self.quit = true
+		}
+		if Button(c, x + 25, y + 431, 636, 52, "Esc    继续游戏", true) {
+			self.panel = ""
+		}
+	}
+
+	fun Result(var self, c: engine.Canvas, g: ^game.Session) {
+		let x = c.w / 2
+		let y = c.h / 2
+		let win = g.success
+		let leader = g.party == 0 || g.leader == g.pid
+		Panel(c, x - 259, y - 211, 518, 422)
+		c.Glow(x, y - 108, 158, engine.Alpha(if win { 0x408679 } else { 0x913939 }, 96))
+		c.Icon(if win { 7 } else { 1 }, x - 33, y - 181, 66)
+		c.Center(if win {
+			"遗迹守卫已击败"
+		} else if (*g).Clock() >= g.limit - 100 {
+			"挑战超时"
+		} else {
+			"小队倒下了"
+		}, x, y - 93, 32, if win { GOLD } else { LOW })
+		let details = "用时 " + TimeLabel(g.serverAt) + "    伤害 " + g.totalDamage.ToString() + "    躲避落锤 " + g.avoided.ToString() + " 次"
+		c.Center(details, x, y - 35, 19, IVORY)
+		if win {
+			c.Center(if g.credited { "守卫之心 × 1 已入账" } else { "正在确认奖励" }, x, y + 19, 23, TEAL)
+			if g.credited {
+				c.Center("经验 +" + g.prizeExp.ToString() + "     金币 +" + g.prizeGold.ToString(), x, y + 58, 20, GOLD)
+			}
+		} else {
+			c.Center("离开红圈后再回身，半血后留意第二锤。", x, y + 29, 19, MUTED)
+		}
+		if g.matching {
+			c.Center("正在集结", x, y + 136, 20, GOLD)
+			return
+		}
+		if Button(c, x - 225, y + 126, 210, 51, "Enter   返回大世界", false) {
+			(*g).Return()
+		}
+		if leader {
+			if Button(c, x + 15, y + 126, 210, 51, "F    再战一次", true) {
+				(*g).Challenge()
+			}
+		} else {
+			c.Center("等待队长发起再战", x + 119, y + 141, 19, MUTED)
+		}
+	}
+
+	fun Overlay(var self, c: engine.Canvas, g: ^game.Session) {
+		let x = c.w / 2
+		let y = c.h / 2
+		if g.finished != "" {
+			c.Box(0, 0, c.w, c.h, engine.Alpha(0x061323, 168))
+			self.Result(c, g)
+		} else if (*g).Dead() {
+			if (*g).World() {
+				c.Box(0, 0, c.w, c.h, engine.Alpha(0x081220, 141))
+				Panel(c, x - 209, y - 94, 418, 188)
+				c.Center("在旅途中倒下了", x, y - 56, 30, IVORY)
+				if Button(c, x - 162, y + 9, 324, 49, "Enter    返回营地复活", true) {
+					(*g).Respawn()
+				}
+			} else {
+				c.Label("你已倒下，正在观战", x, c.h - 149, 22, GOLD)
+			}
+		} else if g.matching {
+			c.Label("队伍正在集结", x, y - 115, 22, GOLD)
+		} else if self.panel != "" {
+			c.Box(0, 0, c.w, c.h, engine.Alpha(0x05101d, 134))
+			match self.panel {
+				"bag" => self.Bag(c, g)
+				"map" => self.MapPanel(c, g)
+				"party" => self.Party(c, g)
+				"quest" => self.Quest(c, g)
+				"ranks" => self.Ranks(c, g)
+				"mail" => self.Mail(c, g)
+				_ => self.Help(c, g)
+			}
+		}
+	}
+}

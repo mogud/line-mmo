@@ -118,9 +118,13 @@ pub fun EncodeRespawnInput() -> String {
 }
 
 pub fun ParseSceneInput(payload: String) -> SceneInput ! core.Error {
+	ParsePlayerInput(payload, false)
+}
+
+fun ParsePlayerInput(payload: String, playable: Bool) -> SceneInput ! core.Error {
 	let obj = try ParseJsonObj(payload)
 	let op = JsonGetStr(obj, "op")
-	if op != "move" && op != "cast" && op != "respawn" {
+	if op != "move" && op != "cast" && op != "respawn" && !(playable && (op == "walk" || op == "dash")) {
 		return .Err(core.Error.Invalid("scene-op", "unsupported op: " + op))
 	}
 	.Ok(SceneInput{

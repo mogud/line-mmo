@@ -1,0 +1,80 @@
+//! Loopback-only guest entry for a local play session. Gameplay continues on
+//! the same LogicGateway and SceneGateway used by the integration suite.
+
+import core.atomic
+import line.core
+import line.transport
+import line_mmo.protocol
+import mmo_shared as play
+import std.json
+import std.strings
+
+type EntryHandler = (I64, I64) -> String ! core.Error
+
+pub struct DesktopServer {
+	pub cluster: MmoCluster
+	gate: transport.Server
+	serial: ^atomic.I64
+}
+
+def DesktopServer {
+	pub fun Start(port: I64) -> DesktopServer ! core.Error {
+		let gate = try transport.Server.Listen(transport.ServerOptions{
+			host: "127.0.0.1"
+			port: port
+			maxConns: 16
+			readTimeoutMs: 2500
+			writeTimeoutMs: 2500
+		})
+		var cfg = ClusterConfig.DefaultMemory()
+		cfg.playable = true
+		cfg.bindHost = "127.0.0.1"
+		let cluster = match MmoCluster.Start(cfg) {
+			.Ok(v) => v
+			.Err(e) => {
+				gate.CloseAll()
+				return .Err(e)
+			}
+		}
+		let server = DesktopServer{ cluster: cluster; gate: gate; serial: box atomic.I64.New(1) }
+		gate.Start((conn) => { server.guest(conn) })
+		.Ok(server)
+	}
+
+	pub fun Port(self) -> I64 {
+		self.gate.Port()
+	}
+
+	pub fun Active(self) -> Bool {
+		self.cluster.chatHub.RealmPlayers(1).Len() > 0
+	}
+
+	fun guest(self, conn: transport.Conn) {
+		defer {
+			conn.Close()
+		}
+		let f = match conn.ReadFrame() {
+			.Ok(v) => v
+			.Err(_) => return
+		}
+		if f.kind != "guest" || f.body != play.PLAY_VERSION || f.id < 1 || f.id > 9 {
+			_ = conn.WriteFrame(core.Frame{ kind: "err"; id: 0; body: "unsupported client or slot" })
+			return
+		}
+		let pid = 10000 + f.id
+		let serial = (*self.serial).FetchAdd(1)
+		let token = "local-" + pid.ToString() + "-" + serial.ToString()
+		if let .Err(e) = self.cluster.IssueLoginTicket(pid, 1, token, 15000) {
+			_ = conn.WriteFrame(core.Frame{ kind: "err"; id: 0; body: e.ToString() })
+			return
+		}
+		// Never reuse a command receipt across reconnects.
+		let body = json.JsonValue.Obj([protocol.JStr("gatewayAddr", self.cluster.GatewayAddr(1)), protocol.JStr("token", token), protocol.JInt("base", serial * 1000000)]).Stringify()
+		_ = conn.WriteFrame(core.Frame{ kind: "guest"; id: pid; body: body })
+	}
+
+	pub fun Close(self) {
+		self.gate.CloseAll()
+		self.cluster.Stop()
+	}
+}

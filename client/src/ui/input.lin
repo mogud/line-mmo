@@ -1,0 +1,319 @@
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_client.view
+import mmo_shared as play
+import raylib
+import std.strings
+
+pub struct Hud {
+	pub panel: String = ""
+	pub quit: Bool = false
+	pub retry: Bool = false
+	pub muted: Bool = false
+	pub debug: Bool = false
+	pub minimal: Bool = false
+	pub navigate: Bool = false
+	pub typing: Bool = false
+	pub typed: List[String]
+	pub item: I64 = 0
+	pub hover: I64 = 0
+	pub hoveredAt: I64 = 0
+	pub lastRoom: I64 = 0
+	destX: I64 = 0
+	destY: I64 = 0
+	chase: I64 = 0
+}
+
+def Hud {
+	pub fun New() -> Hud {
+		Hud{ typed: [] }
+	}
+
+	pub fun Toggle(var self, g: ^game.Session, name: String) {
+		self.panel = if self.panel == name { "" } else { name }
+		self.typing = false
+		self.chase = 0
+		if self.panel == "map" || self.panel == "help" {
+			self.navigate = false
+		}
+		if self.panel == "bag" {
+			(*g).Refresh()
+		}
+		if self.panel == "ranks" {
+			(*g).Ranking()
+		}
+		if self.panel == "mail" {
+			(*g).ReadMail()
+		}
+		(*g).Cue("ui")
+	}
+
+	pub fun Mark(var self, g: ^game.Session, x: I64, y: I64, walk: Bool) {
+		(*g).marker = true
+		(*g).markerX = x
+		(*g).markerY = y
+		self.destX = x
+		self.destY = y
+		self.navigate = walk
+		self.chase = 0
+		self.panel = ""
+	}
+
+	fun Muted(var self) {
+		self.muted = !self.muted
+		unsafe engine.MasterVolume(if self.muted { 0.0 as F32 } else { 0.64 as F32 })
+	}
+
+	fun Chat(var self, c: engine.Canvas, g: ^game.Session) {
+		for true {
+			let code = unsafe engine.CharPressed()
+			if code == 0 { break }
+			if code >= 32 && self.typed.Len() < 24 {
+				if let .Some(ch) = Char.FromCode(code as I64) {
+					self.typed.Push(ch.ToString())
+				}
+			}
+		}
+		let rl = c.rl
+		if rl.IsKeyPressed(raylib.KEY_BACKSPACE) && self.typed.Len() > 0 {
+			_ = self.typed.Pop()
+		}
+		if rl.IsKeyPressed(raylib.KEY_ESCAPE) {
+			self.typing = false
+			self.typed = []
+		} else if rl.IsKeyPressed(raylib.KEY_ENTER) {
+			let s = String.Join(self.typed, "").Trim()
+			if s != "" {
+				(*g).Say(s)
+			}
+			self.typed = []
+			self.typing = false
+		}
+	}
+
+	fun Hovered(self, c: engine.Canvas, g: ^game.Session) -> Bool {
+		if self.panel != "" { return true }
+		if self.minimal { return false }
+		if c.Over(c.w / 2 - 205, c.h - 118, 410, 118) || c.Over(0, 0, 303, 200) || c.Over(c.w - 297, c.h - 95, 297, 95) {
+			return true
+		}
+		if c.Over(0, c.h - 100, 280, 100) || c.Over(c.w - 222, 0, 222, 248) {
+			return true
+		}
+		(*g).AtGate() && c.Over(c.w / 2 - 159, c.h - 168, 318, 50)
+	}
+
+	fun Keys(var self, c: engine.Canvas, g: ^game.Session) {
+		let rl = c.rl
+		if rl.IsKeyPressed(raylib.KEY_ESCAPE) {
+			if self.panel != "" {
+				self.panel = ""
+			} else if self.minimal {
+				self.minimal = false
+			} else if self.navigate || self.chase != 0 {
+				self.navigate = false
+				self.chase = 0
+			} else {
+				self.Toggle(g, "help")
+			}
+			return
+		}
+		if rl.IsKeyPressed(raylib.KEY_ENTER) {
+			if self.panel != "" {
+				self.panel = ""
+			} else {
+				self.typing = true
+				self.navigate = false
+				self.chase = 0
+				for unsafe engine.CharPressed() != 0 {
+				}
+			}
+		}
+		if rl.IsKeyPressed(raylib.KEY_F1) {
+			self.Toggle(g, "help")
+		}
+		if rl.IsKeyPressed(raylib.KEY_F2) {
+			self.minimal = !self.minimal
+			self.panel = ""
+		}
+		if rl.IsKeyPressed(raylib.KEY_F3) {
+			self.debug = !self.debug
+		}
+		if rl.IsKeyPressed(raylib.KEY_F11) {
+			unsafe engine.Borderless()
+		}
+		if rl.IsKeyPressed(raylib.KEY_V) {
+			self.Muted()
+		}
+		if rl.IsKeyPressed(raylib.KEY_B) {
+			self.Toggle(g, "bag")
+		}
+		if rl.IsKeyPressed(raylib.KEY_P) {
+			self.Toggle(g, "party")
+		}
+		if rl.IsKeyPressed(raylib.KEY_J) {
+			self.Toggle(g, "quest")
+		}
+		if rl.IsKeyPressed(raylib.KEY_M) && (*g).World() {
+			self.Toggle(g, "map")
+		}
+		if rl.IsKeyPressed(raylib.KEY_TAB) {
+			self.Toggle(g, "ranks")
+		}
+		if rl.IsKeyPressed(raylib.KEY_L) {
+			self.Toggle(g, "mail")
+		}
+		if rl.IsKeyPressed(raylib.KEY_Y) {
+			(*g).Join()
+		}
+		if rl.IsKeyPressed(raylib.KEY_N) {
+			(*g).invite = 0
+		}
+	}
+
+	pub fun Input(var self, c: engine.Canvas, cam: ^view.Camera, g: ^game.Session) {
+		let rl = c.rl
+		if !(unsafe engine.Focused()) {
+			self.navigate = false
+			self.chase = 0
+			(*g).Move(0, 0, false)
+			return
+		}
+		if g.disconnected {
+			if rl.IsKeyPressed(raylib.KEY_ENTER) {
+				self.retry = true
+			}
+			return
+		}
+		if g.loading { return }
+		if self.lastRoom != g.scene {
+			if self.lastRoom == 0 || self.lastRoom >= 2000 || g.scene >= 2000 {
+				self.panel = ""
+				self.chase = 0
+				self.navigate = false
+				self.typing = false
+			}
+			self.lastRoom = g.scene
+		}
+		if g.finished != "" {
+			if rl.IsKeyPressed(raylib.KEY_ENTER) {
+				(*g).Return()
+			}
+			if rl.IsKeyPressed(raylib.KEY_F) {
+				(*g).Challenge()
+			}
+			return
+		}
+		if (*g).Dead() {
+			self.panel = ""
+			self.chase = 0
+			self.navigate = false
+			if rl.IsKeyPressed(raylib.KEY_ENTER) {
+				(*g).Respawn()
+			}
+			return
+		}
+		if self.typing {
+			self.Chat(c, g)
+			(*g).Move(0, 0, false)
+			return
+		}
+		self.Keys(c, g)
+		if self.panel != "" || self.typing {
+			(*g).Move(0, 0, false)
+			return
+		}
+		if rl.IsKeyPressed(raylib.KEY_F) && (*g).World() {
+			(*g).Challenge()
+		}
+		let wheel = rl.MouseWheelMove()
+		if wheel != 0.0 {
+			(*cam).zoom = math.ClampI64(cam.zoom + (if wheel > 0.0 { 10 } else { -10 }), 165, 305)
+		}
+		var dx = 0
+		var dy = 0
+		if rl.IsKeyDown(raylib.KEY_W) || rl.IsKeyDown(raylib.KEY_UP) {
+			dy -= 1
+		}
+		if rl.IsKeyDown(raylib.KEY_S) || rl.IsKeyDown(raylib.KEY_DOWN) {
+			dy += 1
+		}
+		if rl.IsKeyDown(raylib.KEY_A) || rl.IsKeyDown(raylib.KEY_LEFT) {
+			dx -= 1
+		}
+		if rl.IsKeyDown(raylib.KEY_D) || rl.IsKeyDown(raylib.KEY_RIGHT) {
+			dx += 1
+		}
+		let dash = rl.IsKeyPressed(raylib.KEY_SPACE)
+		let manual = dx != 0 || dy != 0 || dash
+		let over = self.Hovered(c, g)
+		let aim = (*cam).Facing(g, c.mx, c.my)
+		if !over && rl.IsMouseButtonPressed(raylib.MOUSE_BUTTON_RIGHT) {
+			let edge = if (*g).World() { play.WORLD_SIZE - 1 } else { play.DUNGEON_EDGE }
+			self.destX = math.ClampI64((*cam).ScreenX(c.mx), 0, edge)
+			self.destY = math.ClampI64((*cam).ScreenY(c.my), 0, edge)
+			self.navigate = true
+			self.chase = 0
+			(*g).Place("move", self.destX, self.destY, 0, 490)
+		}
+		if !over && c.click {
+			self.chase = 0
+			self.navigate = false
+			if let .Some(a) = g.people.Get(aim) {
+				if a.raw.kind != 0 && a.raw.hp > 0 {
+					self.chase = aim
+					(*g).focus = aim
+				}
+			}
+		}
+		if manual {
+			self.chase = 0
+			self.navigate = false
+		}
+		if self.navigate || self.chase != 0 {
+			let tracking = self.chase != 0
+			var sameRoom = true
+			if tracking {
+				if let .Some(a) = g.people.Get(self.chase) {
+					sameRoom = a.raw.room == g.scene
+					self.destX = a.raw.x
+					self.destY = a.raw.y
+					if a.raw.hp <= 0 {
+						self.chase = 0
+					}
+				} else {
+					self.chase = 0
+				}
+			}
+			let stop = if tracking && sameRoom { 45 } else { 6 }
+			if play.DistSq((*g).X(), (*g).Y(), self.destX, self.destY) > stop * stop {
+				dx = self.destX - (*g).X()
+				dy = self.destY - (*g).Y()
+			} else {
+				self.navigate = false
+			}
+		}
+		(*g).Move(dx, dy, dash)
+		var skill = 0
+		if rl.IsKeyPressed(raylib.KEY_Q) {
+			skill = 2
+		}
+		if rl.IsKeyPressed(raylib.KEY_E) {
+			skill = 3
+		}
+		if rl.IsKeyPressed(raylib.KEY_R) {
+			skill = 4
+		}
+		if rl.IsKeyDown(raylib.KEY_K) && skill == 0 {
+			skill = 1
+		}
+		if skill == 0 && (!over && c.held || self.chase != 0) {
+			skill = 1
+		}
+		if skill > 0 {
+			let id = if skill != 4 && self.chase != 0 { self.chase } else { aim }
+			_ = (*g).Cast(skill, id, skill != 1 || c.click && self.chase == 0)
+		}
+	}
+}

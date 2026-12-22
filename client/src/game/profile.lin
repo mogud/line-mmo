@@ -1,0 +1,206 @@
+import line_mmo.protocol
+import mmo_shared as play
+import std.json
+import std.strings
+
+fun Flag(obj: json.JsonValue, key: String) -> Bool {
+	match *obj.Get(key) {
+		.Bool(v) => v
+		_ => false
+	}
+}
+
+def Session {
+	pub fun Refresh(self) {
+		for query in [protocol.QRY_GET_PROFILE, protocol.QRY_GET_BAG, protocol.QRY_GET_QUESTS] {
+			_ = (*self.client).Call("query", query, "{}")
+		}
+	}
+
+	pub fun ReadMail(self) {
+		_ = (*self.client).Call("cmd", protocol.CMD_MAIL_SYNC, "{}")
+	}
+
+	pub fun ClaimMail(self, id: I64) {
+		_ = (*self.client).Call("cmd", protocol.CMD_MAIL_CLAIM, protocol.EncodeMailClaim(id))
+	}
+
+	pub fun Ranking(self) {
+		_ = (*self.client).Call("query", protocol.QRY_GET_REALM_LEADERBOARD, protocol.EncodeLeaderboardQuery("power", 9))
+	}
+
+	pub fun Say(self, message: String) {
+		_ = (*self.client).Call("act", protocol.CMD_CHAT_WORLD, protocol.EncodeChatWorld(message))
+	}
+
+	pub fun ClaimQuest(self) {
+		if self.quest >= self.goal && !self.claimed {
+			_ = (*self.client).Call("cmd", protocol.CMD_QUEST_TURN_IN, protocol.EncodeQuestTurnIn(1))
+		}
+	}
+
+	pub fun Drink(self) {
+		for item in self.items {
+			if item.id == 1001 && item.count > 0 {
+				_ = (*self.client).Call("cmd", protocol.CMD_BAG_USE_ITEM, protocol.EncodeBagUseItem(1001, 1))
+				return
+			}
+		}
+	}
+
+	pub fun Invite(var self, id: I64) {
+		if id == 0 || id == self.pid { return }
+		if self.party == 0 {
+			self.pendingInvite = id
+			_ = (*self.client).Call("act", protocol.CMD_PARTY_CREATE, protocol.EncodePartyCreate())
+		} else {
+			_ = (*self.client).Call("act", protocol.CMD_PARTY_INVITE, protocol.EncodePartyInvite(id))
+		}
+	}
+
+	pub fun Join(var self) {
+		if self.invite == 0 { return }
+		_ = (*self.client).Call("act", protocol.CMD_PARTY_JOIN, protocol.EncodePartyJoin(self.invite))
+		self.invite = 0
+	}
+
+	pub fun Leave(self) {
+		if self.party != 0 {
+			_ = (*self.client).Call("act", protocol.CMD_PARTY_LEAVE, protocol.EncodePartyLeave())
+		}
+	}
+
+	fun PartyUpdate(var self, obj: json.JsonValue) {
+		let action = protocol.OptStr(obj, "action", "")
+		let id = protocol.OptInt(obj, "partyId", 0)
+		if action == "invited" {
+			self.invite = id
+			self.inviter = protocol.OptInt(obj, "leaderId", 0)
+			self.Alert(play.PlayerName(self.inviter) + " 邀请你加入小队   按 Y 接受")
+			self.Cue("loot")
+			return
+		}
+		self.party = if action == "disbanded" { 0 } else { id }
+		self.leader = protocol.OptInt(obj, "leaderId", 0)
+		self.members = []
+		if let .Arr(members) = *obj.Get("members") {
+			for person in members {
+				self.members.Push(protocol.OptInt(*person, "playerId", 0))
+			}
+		}
+		if action == "joined" {
+			self.Alert("小队已集结")
+			self.Cue("enter")
+		}
+		if action == "left" {
+			self.Alert("有队友离开了小队")
+		}
+	}
+
+	fun Profile(var self, request: String, obj: json.JsonValue) {
+		if request == protocol.CMD_SELECT_CHARACTER || request == protocol.QRY_GET_PROFILE {
+			self.level = protocol.OptInt(obj, "level", 1)
+			self.power = protocol.OptInt(obj, "power", 100)
+			self.exp = protocol.OptInt(obj, "exp", 0)
+			self.gold = protocol.OptInt(obj, "gold", 0)
+			if request == protocol.CMD_SELECT_CHARACTER {
+				self.Refresh()
+				_ = (*self.client).Call("query", protocol.QRY_GET_PARTY, "{}")
+			}
+		} else if request == protocol.QRY_GET_BAG {
+			self.items = []
+			if let .Arr(items) = *obj.Get("items") {
+				for it in items {
+					self.items.Push(Item{
+						id: protocol.OptInt(*it, "itemId", 0)
+						count: protocol.OptInt(*it, "count", 0)
+						power: protocol.OptInt(*it, "powerBonus", 0)
+					})
+				}
+			}
+		} else if request == protocol.QRY_GET_QUESTS {
+			var found = false
+			if let .Arr(quests) = *obj.Get("quests") {
+				for quest in quests {
+					if protocol.OptInt(*quest, "questId", 0) != 1 { continue }
+					found = true
+					self.goal = protocol.OptInt(*quest, "targetCount", 5)
+					self.quest = protocol.OptInt(*quest, "progress", 0)
+					self.claimed = Flag(*quest, "rewarded")
+				}
+			}
+			if !found && !self.questRequested {
+				self.questRequested = true
+				_ = (*self.client).Call("cmd", protocol.CMD_QUEST_ACCEPT, protocol.EncodeQuestAccept(1))
+			}
+		} else if request == protocol.CMD_QUEST_TURN_IN || request == protocol.CMD_BAG_USE_ITEM || request == protocol.CMD_MAIL_CLAIM {
+			if request == protocol.CMD_QUEST_TURN_IN {
+				self.Alert("巡林委托完成   获得巡林铁剑")
+			}
+			if request == protocol.CMD_BAG_USE_ITEM {
+				self.Alert("使用新手药水   经验 +25")
+			}
+			if request == protocol.CMD_MAIL_CLAIM {
+				self.Alert("邮件奖励已领取")
+				self.ReadMail()
+			}
+			self.Cue("loot")
+			self.Refresh()
+		} else if request == protocol.CMD_MAIL_SYNC {
+			_ = (*self.client).Call("query", protocol.QRY_GET_MAILS, "{}")
+		} else if request == protocol.QRY_GET_MAILS {
+			self.letters = []
+			if let .Arr(mails) = *obj.Get("mails") {
+				for entry in mails {
+					self.letters.Push(Letter{
+						id: protocol.OptInt(*entry, "mailId", 0)
+						claimed: Flag(*entry, "claimed")
+						title: protocol.OptStr(*entry, "title", "")
+						gold: protocol.OptInt(*entry, "gold", 0)
+					})
+				}
+			}
+		} else if request == protocol.QRY_GET_REALM_LEADERBOARD {
+			self.ranks = []
+			if let .Arr(entries) = *obj.Get("entries") {
+				for e in entries {
+					self.ranks.Push(Rank{
+						id: protocol.OptInt(*e, "playerId", 0)
+						level: protocol.OptInt(*e, "level", 1)
+						power: protocol.OptInt(*e, "power", 0)
+					})
+				}
+			}
+		} else if request == protocol.CMD_PARTY_CREATE || request == protocol.QRY_GET_PARTY || request == protocol.CMD_PARTY_JOIN {
+			self.PartyUpdate(obj)
+			if request == protocol.CMD_PARTY_CREATE && self.pendingInvite > 0 {
+				_ = (*self.client).Call("act", protocol.CMD_PARTY_INVITE, protocol.EncodePartyInvite(self.pendingInvite))
+				self.pendingInvite = 0
+			}
+		} else if request == protocol.CMD_PARTY_LEAVE {
+			self.members = []
+			self.party = 0
+			self.leader = 0
+			self.Alert("已离开小队")
+		} else if request == protocol.CMD_PARTY_INVITE {
+			self.Alert("邀请已送达")
+		}
+	}
+
+	fun Reward(var self, obj: json.JsonValue) {
+		let exp = protocol.OptInt(obj, "exp", 0)
+		let gold = protocol.OptInt(obj, "gold", 0)
+		if protocol.OptInt(obj, "bossId", 0) == play.BOSS_ID {
+			self.credited = true
+			self.prizeExp = exp
+			self.prizeGold = gold
+		} else if protocol.OptInt(obj, "monsterId", 0) > 0 {
+			self.kills += 1
+			let item = protocol.OptInt(obj, "dropItemId", 0)
+			let count = protocol.OptInt(obj, "dropQty", 1)
+			self.Alert(ItemName(item) + " × " + count.ToString() + "     经验 +" + exp.ToString() + "     金币 +" + gold.ToString())
+			self.Cue("loot")
+		}
+		self.Refresh()
+	}
+}

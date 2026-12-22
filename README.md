@@ -1,6 +1,12 @@
 # `line-mmo` — Dual-Channel MMOARPG Validation Suite for Line
 
-Standalone headless MMOARPG backend & 204-bot concurrent validation repository built purely on the public APIs of `line` (`line = { path = "../line" }`) using **Lin 0.19.4**.
+## Playable Windows client · 风灯遗迹
+
+See the [client and build guide](client/README.md) for the Lin desktop client, loopback memory server, controls, four-zone world, co-op dungeon and native smoke tests. Run `.\build-game.ps1 -Zip` and open `dist\Play.cmd` to play. Open `dist\Player2.cmd` for a second player.
+
+## Server and validation suite
+
+Standalone headless MMOARPG backend & 204-bot concurrent validation repository built on the public APIs of `line` (`line = { path = "../line" }`) using **Lin 0.19.4**.
 
 ## Architecture (M1 – M3)
 

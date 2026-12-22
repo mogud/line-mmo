@@ -1,0 +1,86 @@
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import std.strings
+
+def Hud {
+	fun Bag(var self, c: engine.Canvas, g: ^game.Session) {
+		let x = c.w / 2 - 309
+		let y = c.h / 2 - 226
+		Panel(c, x, y, 618, 452)
+		if Heading(c, x, y, 618, "旅人行囊", "战力 " + g.power.ToString() + "   /   金币 " + g.gold.ToString() + "   /   经验 " + g.exp.ToString() + " / " + (100 * g.level).ToString()) {
+			self.panel = ""
+		}
+		self.item = math.ClampI64(self.item, 0, math.MaxI64(0, g.items.Len() - 1))
+		var i = 0
+		for i < 16 {
+			let u = x + 25 + i % 4 * 76
+			let v = y + 110 + i / 4 * 76
+			let over = c.Over(u, v, 66, 66)
+			c.Box(u, v, 66, 66, if over { 0x263e4c } else { 0x132939 })
+			c.Border(u, v, 66, 66, if over { GOLD } else { 0x496069 })
+			if i < g.items.Len() {
+				let item = g.items[i]
+				c.Icon(game.IconFor(item.id), u + 6, v + 6, 54)
+				c.Box(u + 39, v + 39, 23, 23, engine.Alpha(DARK, 201))
+				c.Right(item.count.ToString(), u + 60, v + 40, 18, IVORY)
+				if self.item == i {
+					c.Border(u - 1, v - 1, 68, 68, GOLD)
+					c.Border(u, v, 66, 66, GOLD)
+				}
+				if over && c.click {
+					self.item = i
+					(*g).Cue("ui")
+				}
+			}
+			i += 1
+		}
+		c.Box(x + 337, y + 107, 1, 296, 0x455a5f)
+		let u = x + 362
+		if g.items.Len() == 0 {
+			c.Text("暂无物品", u, y + 125, 20, MUTED)
+			return
+		}
+		let entry = g.items[self.item]
+		c.Icon(game.IconFor(entry.id), u, y + 111, 65)
+		c.Text(game.ItemName(entry.id), u, y + 195, 25, GOLD)
+		c.Text("持有   " + entry.count.ToString(), u, y + 237, 19, IVORY)
+		if entry.id == 1001 {
+			c.Text("饮用增加 25 点经验。", u, y + 283, 18, MUTED)
+			if Button(c, u, y + 353, 226, 46, "使用一瓶", true) {
+				(*g).Drink()
+			}
+		} else {
+			c.Text("每件战力  +" + entry.power.ToString(), u, y + 280, 19, TEAL)
+			c.Text("放进行囊就会生效。", u, y + 323, 17, MUTED)
+			c.Text("下次进场时刷新战斗属性。", u, y + 353, 17, MUTED)
+		}
+	}
+
+	fun Mail(var self, c: engine.Canvas, g: ^game.Session) {
+		let x = c.w / 2 - 238
+		let y = c.h / 2 - 213
+		Panel(c, x, y, 476, 426)
+		if Heading(c, x, y, 476, "信箱", "旅人的邮件与赠礼") {
+			self.panel = ""
+		}
+		if g.letters.Len() == 0 {
+			c.Icon(15, c.w / 2 - 32, y + 175, 64)
+			c.Center("没有收到新的来信", c.w / 2, y + 263, 20, MUTED)
+		}
+		var k = 0
+		for letter in g.letters {
+			if k >= 5 { break }
+			let v = y + 108 + k * 58
+			c.Icon(15, x + 24, v, 38)
+			c.Text(letter.title, x + 77, v, 18, IVORY)
+			c.Text("金币  " + letter.gold.ToString(), x + 77, v + 21, 16, GOLD)
+			if letter.claimed {
+				c.Text("已领取", x + 371, v + 8, 18, MUTED)
+			} else if Button(c, x + 350, v, 102, 37, "领取", true) {
+				(*g).ClaimMail(letter.id)
+			}
+			k += 1
+		}
+	}
+}

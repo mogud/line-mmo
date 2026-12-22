@@ -1,0 +1,104 @@
+//! Both the client predictor and the authoritative room integrate the same
+//! direction. A held key renews its lease, a lost focus never leaves a runner.
+
+import core.math
+import std.strings
+
+pub const DASH_MS: I64 = 140
+pub const INPUT_LEASE: I64 = 320
+pub const DUNGEON_EDGE: I64 = 500
+
+pub struct Motion {
+	pub x: F64
+	pub y: F64
+	pub dx: F64 = 0.0
+	pub dy: F64 = 0.0
+	pub dashX: F64 = 0.0
+	pub dashY: F64 = 0.0
+	pub boost: I64 = 0
+	pub recovery: I64 = 0
+	pub lease: I64 = 0
+}
+
+def Motion {
+	pub fun Spawn(x: I64, y: I64) -> Motion {
+		Motion{ x: x as F64; y: y as F64 }
+	}
+
+	pub fun X(self) -> I64 {
+		math.Round(self.x) as I64
+	}
+
+	pub fun Y(self) -> I64 {
+		math.Round(self.y) as I64
+	}
+
+	pub fun Steer(var self, horizontal: I64, vertical: I64, dash: Bool) -> Bool {
+		// Clamp before squaring, including for untrusted input.
+		let hx = math.ClampI64(horizontal, -1000, 1000) as F64
+		let hy = math.ClampI64(vertical, -1000, 1000) as F64
+		let length = math.Sqrt(hx * hx + hy * hy)
+		let vx = if length > 0.0 { hx / length } else { 0.0 }
+		let vy = if length > 0.0 { hy / length } else { 0.0 }
+		if dash {
+			if self.recovery > 0 || length == 0.0 { return false }
+			self.boost = DASH_MS
+			self.recovery = DASH_CD
+			self.dashX = vx
+			self.dashY = vy
+		} else {
+			self.dx = vx
+			self.dy = vy
+			self.lease = INPUT_LEASE
+		}
+		true
+	}
+
+	pub fun Step(var self, elapsedMs: I64, dungeon: Bool) {
+		if elapsedMs <= 0 { return }
+		let fast = math.MinI64(elapsedMs, self.boost)
+		let normal = math.MaxI64(0, math.MinI64(elapsedMs, self.lease) - fast)
+		let stride = (normal * WALK_SPEED) as F64 / 1000.0
+		let jump = (fast * DASH_RANGE) as F64 / DASH_MS as F64
+		let limit = if dungeon { DUNGEON_EDGE as F64 } else { (WORLD_SIZE - 1) as F64 }
+		self.x = math.Clamp(self.x + self.dx * stride + self.dashX * jump, 0.0, limit)
+		self.y = math.Clamp(self.y + self.dy * stride + self.dashY * jump, 0.0, limit)
+		self.boost -= fast
+		self.recovery = math.MaxI64(0, self.recovery - elapsedMs)
+		self.lease = math.MaxI64(0, self.lease - elapsedMs)
+	}
+}
+
+pub fun Direction(dx: I64, dy: I64, dash: Bool) -> String {
+	let op = if dash { "dash" } else { "walk" }
+	"{\"op\":\"" + op + "\",\"x\":" + dx.ToString() + ",\"y\":" + dy.ToString() + "}"
+}
+
+pub fun Cast(skill: I64, target: I64) -> String {
+	"{\"op\":\"cast\",\"skillId\":" + skill.ToString() + ",\"targetId\":" + target.ToString() + "}"
+}
+
+pub fun PlayerName(pid: I64) -> String {
+	match pid % 10 {
+		1 => "行舟"
+		2 => "晚星"
+		3 => "青岚"
+		4 => "霜叶"
+		5 => "赤霄"
+		6 => "南风"
+		7 => "流萤"
+		8 => "山月"
+		9 => "北辰"
+		_ => "松露"
+	}
+}
+
+pub fun ZoneName(zone: I64) -> String {
+	match zone {
+		1001 => "青岚林地"
+		1002 => "金枫丘陵"
+		1003 => "萤光泽地"
+		1004 => "霜白雪原"
+		_ => "风灯遗迹"
+	}
+}

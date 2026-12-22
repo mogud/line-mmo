@@ -1,0 +1,280 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import line_mmo.server
+import mmo_shared as play
+import std.testing
+import std.strings
+import std.time
+
+fun Frame(g: ^Session, x: I64, y: I64, boost: Bool) {
+	let last = g.now
+	time.SleepMillis(14)
+	(*g).Pump(time.NowNanos() / 1000000)
+	(*g).Move(x, y, boost)
+	(*g).Advance(math.ClampI64(g.now - last, 1, 50))
+	(*g).sounds = []
+}
+
+fun WaitFor(g: ^Session, predicate: () -> Bool, ms: I64) -> Bool {
+	let start = time.NowNanos()
+	for time.ElapsedNanos(start) < ms * 1000000 && !g.disconnected {
+		Frame(g, 0, 0, false)
+		if predicate() { return true }
+	}
+	false
+}
+
+fun Approach(g: ^Session, x: I64, y: I64, ms: I64) -> Bool {
+	let start = time.NowNanos()
+	for time.ElapsedNanos(start) < ms * 1000000 && !g.disconnected {
+		let dx = x - (*g).X()
+		let dy = y - (*g).Y()
+		if dx * dx + dy * dy < 130 {
+			Frame(g, 0, 0, false)
+			return true
+		}
+		Frame(g, dx, dy, false)
+	}
+	false
+}
+
+fun Fight(g: ^Session) {
+	let a = g.me.raw
+	var dx = 0
+	var dy = 0
+	if g.explode > (*g).Clock() {
+		if play.DistSq(a.x, a.y, g.cx, g.cy) < 112 * 112 {
+			dx = if g.cx < play.BOSS_X { 1 } else { -1 }
+		}
+	} else if play.DistSq(a.x, a.y, play.BOSS_X, play.BOSS_Y) > 51 * 51 {
+		dx = play.BOSS_X - a.x
+		dy = play.BOSS_Y - a.y
+	}
+	Frame(g, dx, dy, false)
+	if a.hp < a.maxHp * 85 / 100 && (*g).Cast(4, 0, false) { return }
+	if (*g).Cast(2, 0, false) { return }
+	if (*g).Cast(3, 0, false) { return }
+	_ = (*g).Cast(1, 0, false)
+}
+
+@Test
+fun TestSessionSoloAndRetry(t: ^testing.Test) {
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let g = Session.New(app.Port(), 1)
+	defer {
+		(*g).Close()
+	}
+	if !WaitFor(g, () => g.scene == 1001 && g.items.Len() > 0, 4250) {
+		t.Fail("login " + g.error)
+		return
+	}
+	(*g).Drink()
+	t.Assert(WaitFor(g, () => g.exp == 25 && g.items[0].count == 2, 2300), "potion consumed")
+	if !Approach(g, play.CENTER, play.CENTER, 3000) {
+		t.Fail("move to entrance " + g.error)
+		return
+	}
+	(*g).Challenge()
+	if !WaitFor(g, () => g.scene >= 2000, 3600) {
+		t.Fail("dungeon " + g.error + " " + g.notice)
+		return
+	}
+	let start = time.NowNanos()
+	let firstRoom = g.scene
+	for g.finished == "" && !g.disconnected && time.ElapsedNanos(start) < 65000000000 {
+		Fight(g)
+	}
+	t.Assert(g.success, "outcome " + g.finished + " " + g.error + " damage " + g.totalDamage.ToString())
+	t.Assert(g.phase == 2 && g.avoided > 0, "missing boss phase or dodge")
+	if !g.success { return }
+	if let .Some(boss) = g.people.Get(play.BOSS_ID) {
+		t.Equal(g.totalDamage, boss.raw.maxHp)
+		t.Equal(boss.raw.hp, 0)
+	}
+	t.Assert(WaitFor(g, () => g.credited && g.items.Len() == 2, 3500), "missing settlement")
+	t.Equal(g.prizeExp, 300)
+	t.Equal(g.prizeGold, 150)
+	t.Equal(g.items[1].id, 401)
+	t.Equal(g.items[1].count, 1)
+	(*g).Challenge()
+	t.Assert(WaitFor(g, () => g.scene != firstRoom && (*g).Instance(), 4200), "retry " + g.error + " " + g.notice)
+	t.Assert(!g.credited && !g.success && g.phase == 1, "stale fight state")
+}
+
+@Test
+fun TestSessionLootPartyAndQuest(t: ^testing.Test) {
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let g = Session.New(app.Port(), 1)
+	let b = Session.New(app.Port(), 2)
+	defer {
+		(*g).Close()
+		(*b).Close()
+	}
+	if !WaitFor(g, () => g.scene == 1001 && g.items.Len() > 0, 4150) {
+		t.Fail(g.error)
+		return
+	}
+	if !WaitFor(b, () => b.scene == 1001, 4150) {
+		t.Fail(b.error)
+		return
+	}
+	(*g).Invite(b.pid)
+	t.Assert(WaitFor(g, () => {
+		Frame(b, 0, 0, false)
+		return b.invite > 0
+	}, 2400), "no invite " + g.notice)
+	(*b).Join()
+	t.Assert(WaitFor(g, () => {
+		Frame(b, 0, 0, false)
+		return g.members.Len() == 2 && b.party == g.party
+	}, 2400), "join " + b.notice)
+	(*g).Say("集合")
+	t.Assert(WaitFor(b, () => b.chat.Contains("集合"), 2000), "world chat")
+	(*g).Leave()
+	t.Assert(WaitFor(g, () => g.party == 0, 1400), "leave")
+	let goldBefore = g.gold
+	if !Approach(g, play.CENTER - 256, play.CENTER - 144, 3500) {
+		t.Fail("away " + g.error)
+		return
+	}
+	let start = time.NowNanos()
+	for g.kills == 0 && time.ElapsedNanos(start) < 5000000000 && !g.disconnected {
+		Frame(g, 0, 0, false)
+		if (*g).Cast(2, 0, false) { continue }
+		_ = (*g).Cast(1, 0, false)
+	}
+	t.Assert(WaitFor(g, () => g.items.Len() > 1 && g.quest > 0, 2200), "missing quest or drop " + g.error + " " + g.notice + " " + g.kills.ToString())
+	t.Equal(g.kills, 1)
+	t.Equal(g.quest, 1)
+	t.Equal(g.exp, 42)
+	t.Equal(g.gold, goldBefore + 16)
+}
+
+fun PairUntil(a: ^Session, b: ^Session, predicate: () -> Bool, ms: I64) -> Bool {
+	let start = time.NowNanos()
+	for time.ElapsedNanos(start) < ms * 1000000 && !a.disconnected && !b.disconnected {
+		Frame(a, 0, 0, false)
+		Frame(b, 0, 0, false)
+		if predicate() { return true }
+	}
+	false
+}
+
+fun Relics(g: ^Session) -> I64 {
+	for it in g.items {
+		if it.id == 401 { return it.count }
+	}
+	0
+}
+
+@Test
+fun TestSessionTeamClear(t: ^testing.Test) {
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let a = Session.New(app.Port(), 1)
+	let b = Session.New(app.Port(), 2)
+	defer {
+		(*a).Close()
+		(*b).Close()
+	}
+	if !PairUntil(a, b, () => a.scene == 1001 && b.scene == 1001, 4000) {
+		t.Fail("login " + a.error + b.error)
+		return
+	}
+	(*a).Invite(b.pid)
+	if !PairUntil(a, b, () => b.invite != 0, 3000) {
+		t.Fail("invite")
+		return
+	}
+	(*b).Join()
+	if !PairUntil(a, b, () => a.members.Len() == 2 && b.party == a.party, 3000) {
+		t.Fail("join")
+		return
+	}
+	if !Approach(a, play.CENTER, play.CENTER, 3000) {
+		t.Fail("gate")
+		return
+	}
+	(*a).Challenge()
+	if !PairUntil(a, b, () => a.scene >= 2000 && a.scene == b.scene, 4000) {
+		t.Fail("transport " + a.error + b.error)
+		return
+	}
+	t.Assert((*a).Cast(4, b.pid, true), "targeted shield refused")
+	t.Assert(PairUntil(a, b, () => b.me.raw.shield > 0 && a.me.raw.shield == 0, 1300), "ally shield didn't land")
+	let start = time.NowNanos()
+	for (a.finished == "" || b.finished == "") && time.ElapsedNanos(start) < 60000000000 && !a.disconnected && !b.disconnected {
+		Fight(a)
+		Fight(b)
+	}
+	t.Assert(a.success && b.success, "team outcome " + a.finished + " " + b.finished + " " + a.error + " " + b.error)
+	t.Assert(PairUntil(a, b, () => a.credited && b.credited && Relics(a) == 1 && Relics(b) == 1, 3400), "expected one reward per player")
+	t.Equal(a.serverAt, b.serverAt)
+	t.Assert(a.totalDamage > 0 && b.totalDamage > 0, "personal contributions")
+	if let .Some(boss) = a.people.Get(play.BOSS_ID) {
+		t.Equal(a.totalDamage + b.totalDamage, boss.raw.maxHp)
+	}
+	t.Assert(a.phase == 2 && b.phase == 2, "phase mismatch")
+	(*a).Return()
+	(*b).Return()
+	t.Assert(PairUntil(a, b, () => a.scene == 1001 && b.scene == 1001 && a.people.Has(b.pid), 3800), "return to field")
+	t.Equal(Relics(a), 1)
+	t.Equal(Relics(b), 1)
+}
+
+@Test
+fun TestSessionTravelBeyondOriginalBounds(t: ^testing.Test) {
+	let app = match server.DesktopServer.Start(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		app.Close()
+	}
+	let g = Session.New(app.Port(), 1)
+	defer {
+		(*g).Close()
+	}
+	if !WaitFor(g, () => g.scene == 1001, 4000) {
+		t.Fail(g.error)
+		return
+	}
+	if !Approach(g, BeaconX(1004), BeaconY(1004), 22600) {
+		t.Fail("travel " + g.error + " at " + (*g).X().ToString() + " " + (*g).Y().ToString())
+		return
+	}
+	t.Assert(g.beacons.Has(1004), "snow beacon")
+	t.Equal(g.scene, 1004)
+	t.Assert(g.crossings > 0, "expected actual host transfer")
+	t.Assert(play.DistSq(g.me.raw.x, g.me.raw.y, BeaconX(1004), BeaconY(1004)) < 46 * 46, "client and server positions diverged")
+}

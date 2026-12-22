@@ -1,0 +1,37 @@
+import line_mmo.server
+import mmo_shared as play
+import std.os
+import std.strings
+import std.time
+
+fun Main() {
+	var idle = false
+	var port = play.PLAY_PORT
+	for a in os.Args() {
+		if a == "--idle" {
+			idle = true
+		}
+		if a.StartsWith("--port=") {
+			port = I64.Parse(a.Slice(7, a.Len())) ?? port
+		}
+	}
+	let srv = match server.DesktopServer.Start(port) {
+		.Ok(v) => v
+		.Err(e) => {
+			Println("Could not start local game server: " + e.ToString())
+			os.Exit(1)
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	Println("Stoneward | 127.0.0.1:" + srv.Port().ToString() + " | 2 scene hosts, 4 zones, in-memory")
+	var last = time.NowNanos()
+	for true {
+		time.SleepMillis(500)
+		if srv.Active() {
+			last = time.NowNanos()
+		}
+		if idle && time.ElapsedNanos(last) >= 45000000000 { break }
+	}
+}

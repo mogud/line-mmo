@@ -1,0 +1,33 @@
+@file:When(BuildTarget.IS_TEST)
+
+import raylib
+import std.os
+import std.testing
+
+// This probes only the native API table. It must not create a desktop window,
+// request focus or start audio. Use the absolute path of the packaged DLL.
+@Test
+fun TestPackagedRaylibSymbols(t: ^testing.Test) {
+	let path = match os.LookupEnv("STONEWARD_TEST_DLL") {
+		.Some(v) => v
+		.None => {
+			t.Skip("set STONEWARD_TEST_DLL to the packaged raylib.dll")
+			return
+		}
+	}
+	let rl = match raylib.Raylib.LoadFrom(path) {
+		.Ok(api) => api
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(rl.Api().LibraryPath() == path, "did not load the requested runtime")
+	t.Assert(!rl.Api().IsWindowReady(), "unexpected window in a headless test")
+	if BuildTarget.OS == .Windows {
+		match LoadRuntime() {
+			.Ok(game) => t.Assert(game.Api().Handle() == rl.Api().Handle(), "game loaded a second Raylib instance")
+			.Err(e) => t.Fail(e.ToString())
+		}
+	}
+}

@@ -1,0 +1,98 @@
+import mmo_client.engine
+import mmo_client.game
+import mmo_shared as play
+import std.strings
+
+def Hud {
+	fun Party(var self, c: engine.Canvas, g: ^game.Session) {
+		let x = c.w / 2 - 262
+		let y = c.h / 2 - 257
+		Panel(c, x, y, 524, 514)
+		let leader = g.leader == g.pid
+		let title = if g.party == 0 { "与附近玩家同行" } else { "队长   " + play.PlayerName(g.leader) + "    /    " + g.members.Len().ToString() + " 人" }
+		if Heading(c, x, y, 524, "组队", title) {
+			self.panel = ""
+		}
+		let ids: Map[I64, Bool] = [:]
+		var v = y + 102
+		for member in g.members {
+			ids.Set(member, true)
+			c.Icon(8, x + 24, v, 34)
+			c.Text(play.PlayerName(member), x + 72, v + 4, 20, IVORY)
+			if member == g.leader {
+				c.Text("队长", x + 172, v + 6, 17, GOLD)
+			}
+			c.Right(if member == g.pid { "我" } else { "队友" }, x + 486, v + 5, 18, TEAL)
+			v += 43
+		}
+		if g.invite > 0 {
+			c.Text(play.PlayerName(g.inviter) + " 的组队邀请", x + 25, v + 9, 19, GOLD)
+			if Button(c, x + 273, v, 102, 40, "Y 接受", true) {
+				(*g).Join()
+			}
+			if Button(c, x + 389, v, 102, 40, "N 拒绝", false) {
+				(*g).invite = 0
+			}
+			v += 53
+		}
+		if (*g).World() && (leader || g.party == 0) {
+			var n = 0
+			c.Text("附近旅人", x + 26, v + 9, 20, MUTED)
+			v += 45
+			for a in g.people.Values() {
+				if a.raw.kind != 0 || a.raw.id == g.pid || ids.Has(a.raw.id) || v > y + 317 {
+					continue
+				}
+				c.Text(play.PlayerName(a.raw.id), x + 28, v + 7, 19, IVORY)
+				if Button(c, x + 337, v, 153, 35, "邀请入队", true) {
+					(*g).Invite(a.raw.id)
+				}
+				n += 1
+				v += 43
+			}
+			if n == 0 {
+				c.Text("附近还没有其他旅人。", x + 28, v + 9, 18, IVORY)
+				c.Text("可在本机启动第二位玩家。", x + 28, v + 38, 17, MUTED)
+			}
+		} else {
+			c.Text("由队长在遗迹入口发起挑战。", x + 26, v + 12, 19, IVORY)
+		}
+		c.Box(x + 24, y + 346, 476, 1, 0x45575a)
+		c.Text("世界喊话", x + 25, y + 365, 18, MUTED)
+		let words = ["来组队吧", "遗迹集合", "小心落锤"]
+		for i in [0, 1, 2] {
+			if Button(c, x + 25 + 161 * i, y + 396, 151, 35, words[i], false) {
+				(*g).Say(words[i])
+				self.panel = ""
+			}
+		}
+		if g.party != 0 && (*g).World() && Button(c, x + 25, y + 449, 474, 41, "离开小队", false) {
+			(*g).Leave()
+		}
+	}
+
+	fun Ranks(var self, c: engine.Canvas, g: ^game.Session) {
+		let x = c.w / 2 - 234
+		let y = c.h / 2 - 253
+		Panel(c, x, y, 468, 506)
+		if Heading(c, x, y, 468, "战力榜", "本服旅人   /   按战力排序") {
+			self.panel = ""
+		}
+		var i = 0
+		for entry in g.ranks {
+			let v = y + 104 + i * 43
+			let me = entry.id == g.pid
+			if me {
+				c.Box(x + 20, v - 4, 428, 36, 0x23414b)
+			}
+			c.Text((i + 1).ToString(), x + 36, v + 3, 19, if i < 3 { GOLD } else { MUTED })
+			c.Text(play.PlayerName(entry.id), x + 90, v + 3, 19, if me { TEAL } else { IVORY })
+			c.Text("Lv. " + entry.level.ToString(), x + 219, v + 4, 17, MUTED)
+			c.Right(entry.power.ToString(), x + 419, v + 2, 20, GOLD)
+			i += 1
+		}
+		if g.ranks.Len() == 0 {
+			c.Center("等待旅人上榜", c.w / 2, y + 246, 19, MUTED)
+		}
+	}
+}

@@ -1,0 +1,233 @@
+//! All positions are in logical pixels. UI and hit tests share a single transform.
+//! Use the full window, with at least a 1280x720 working area at any aspect ratio.
+
+import core.math
+import raylib
+import std.fs
+import std.strings
+
+pub const WHITE: I64 = 0xffffff
+
+pub fun Alpha(rgb: I64, a: I64) -> I64 {
+	rgb & 0xffffff | 255 - math.ClampI64(a, 0, 255) << 24
+}
+
+pub fun Ink(c: I64) -> raylib.Color {
+	raylib.Color{
+		r: (c >> 16 & 255) as U8
+		g: (c >> 8 & 255) as U8
+		b: (c & 255) as U8
+		a: (255 - (c >> 24 & 255)) as U8
+	}
+}
+
+pub fun Round(v: F64) -> I64 {
+	math.Round(v) as I64
+}
+
+pub fun Vector(x: I64, y: I64) -> raylib.Vector2 {
+	raylib.Vector2{ x: x as F32; y: y as F32 }
+}
+
+pub fun Rect(x: I64, y: I64, w: I64, h: I64) -> raylib.Rectangle {
+	raylib.Rectangle{
+		x: x as F32
+		y: y as F32
+		width: w as F32
+		height: h as F32
+	}
+}
+
+pub struct Prop {
+	pub id: I64
+	pub x: I64
+	pub y: I64
+}
+
+fun ReadProps() -> List[Prop] {
+	let result: List[Prop] = []
+	let body = match fs.ReadText("assets/world.csv") {
+		.Ok(s) => s
+		_ => return result
+	}
+	for row in body.Split("\n") {
+		let data = row.Trim().Split(",")
+		if data.Len() == 3 {
+			result.Push(Prop{
+				id: I64.Parse(data[0]) ?? 0
+				x: I64.Parse(data[1]) ?? 0
+				y: I64.Parse(data[2]) ?? 0
+			})
+		}
+	}
+	result
+}
+
+pub struct Canvas {
+	pub rl: raylib.Raylib
+	pub font: raylib.Font
+	pub ground: List[raylib.Texture]
+	pub vault: raylib.Texture
+	pub actors: raylib.Texture
+	pub props: raylib.Texture
+	pub scenery: List[Prop]
+	pub icons: raylib.Texture
+	pub chart: raylib.Texture
+	pub glow: raylib.Texture
+	pub shade: raylib.Texture
+	pub w: I64 = 1280
+	pub h: I64 = 720
+	pub scale: F64 = 1.0
+	pub mx: I64 = 0
+	pub my: I64 = 0
+	pub click: Bool = false
+	pub held: Bool = false
+}
+
+def Canvas {
+	pub fun Load(rl: raylib.Raylib) -> ^Canvas {
+		let chars = match fs.ReadText("assets/glyphs.txt") {
+			.Ok(s) => s
+			_ => " ?"
+		}
+		var path = "C:/Windows/Fonts/Dengb.ttf"
+		if !fs.Exists(path) {
+			path = "C:/Windows/Fonts/simhei.ttf"
+		}
+		let chart = rl.LoadTexture("assets/map.png")
+		unsafe TextureFilter(chart, 1)
+		box Canvas{
+			rl: rl
+			font: LoadChinese(path, chars)
+			ground: [rl.LoadTexture("assets/land0.png"), rl.LoadTexture("assets/land1.png"), rl.LoadTexture("assets/land2.png"), rl.LoadTexture("assets/land3.png")]
+			vault: rl.LoadTexture("assets/vault.png")
+			actors: rl.LoadTexture("assets/actors.png")
+			props: rl.LoadTexture("assets/props.png")
+			scenery: ReadProps()
+			icons: rl.LoadTexture("assets/icons.png")
+			chart: chart
+			glow: rl.LoadTexture("assets/glow.png")
+			shade: rl.LoadTexture("assets/vignette.png")
+		}
+	}
+
+	pub fun Close(self) {
+		for t in self.ground {
+			self.rl.UnloadTexture(t)
+		}
+		for t in [self.vault, self.actors, self.props, self.icons, self.chart, self.glow, self.shade] {
+			self.rl.UnloadTexture(t)
+		}
+		self.rl.UnloadFont(self.font)
+	}
+
+	pub fun Resize(var self) {
+		let w = self.rl.ScreenWidth() as F64
+		let h = self.rl.ScreenHeight() as F64
+		self.scale = math.Max(0.25, math.Min(w / 1280.0, h / 720.0))
+		self.w = Round(w / self.scale)
+		self.h = Round(h / self.scale)
+		self.mx = Round(self.rl.MouseX() as F64 / self.scale)
+		self.my = Round(self.rl.MouseY() as F64 / self.scale)
+		self.click = self.rl.IsMouseButtonPressed(0)
+		self.held = self.rl.IsMouseButtonDown(0)
+	}
+
+	// The scenery CSV is sorted by its ground contact. Skip entire rows
+	// above the camera before considering any visibility or depth tests.
+	pub fun FirstProp(self, y: I64) -> I64 {
+		var low = 0
+		var high = self.scenery.Len()
+		for low < high {
+			let mid = (high + low) / 2
+			if self.scenery[mid].y < y {
+				low = mid + 1
+			} else {
+				high = mid
+			}
+		}
+		low
+	}
+
+	pub fun Begin(self) {
+		self.rl.BeginDrawing()
+		self.rl.ClearBackground(Ink(0x112734))
+		self.rl.BeginMode2D(raylib.Camera2D{
+			offset: Vector(0, 0)
+			target: Vector(0, 0)
+			rotation: 0.0
+			zoom: self.scale as F32
+		})
+	}
+
+	pub fun End(self) {
+		self.rl.EndMode2D()
+		self.rl.EndDrawing()
+	}
+
+	pub fun Over(self, x: I64, y: I64, w: I64, h: I64) -> Bool {
+		self.mx >= x && self.mx < x + w && self.my >= y && self.my < y + h
+	}
+
+	pub fun Box(self, x: I64, y: I64, w: I64, h: I64, c: I64) {
+		if w <= 0 || h <= 0 { return }
+		self.rl.DrawRectangle(x as I32, y as I32, w as I32, h as I32, Ink(c))
+	}
+
+	pub fun Border(self, x: I64, y: I64, w: I64, h: I64, c: I64) {
+		self.rl.DrawRectangleLines(x as I32, y as I32, w as I32, h as I32, Ink(c))
+	}
+
+	pub fun Line(self, x: I64, y: I64, u: I64, v: I64, c: I64) {
+		self.rl.DrawLine(x as I32, y as I32, u as I32, v as I32, Ink(c))
+	}
+
+	pub fun Dot(self, x: I64, y: I64, r: I64, c: I64) {
+		if r > 0 {
+			self.rl.DrawCircle(x as I32, y as I32, r as F32, Ink(c))
+		}
+	}
+
+	pub fun Arc(self, x: I64, y: I64, r: I64, weight: I64, a: I64, b: I64, c: I64) {
+		if r < 1 || b <= a { return }
+		unsafe DrawRing(Vector(x, y), math.MaxI64(0, r - weight) as F32, r as F32, a as F32, b as F32, 72, Ink(c))
+	}
+
+	pub fun Ring(self, x: I64, y: I64, r: I64, weight: I64, c: I64) {
+		self.Arc(x, y, r, weight, 0, 360, c)
+	}
+
+	pub fun Tile(self, t: raylib.Texture, sx: I64, sy: I64, sw: I64, sh: I64, x: I64, y: I64, w: I64, h: I64, c: I64) {
+		unsafe Blit(t, Rect(sx, sy, sw, sh), Rect(x, y, w, h), Vector(0, 0), 0.0, Ink(c))
+	}
+
+	pub fun Icon(self, id: I64, x: I64, y: I64, size: I64) {
+		self.Tile(self.icons, id * 40, 0, 40, 40, x, y, size, size, WHITE)
+	}
+
+	pub fun Glow(self, x: I64, y: I64, r: I64, c: I64) {
+		self.Tile(self.glow, 0, 0, 128, 128, x - r, y - r, r * 2, r * 2, c)
+	}
+
+	pub fun Text(self, s: String, x: I64, y: I64, size: I64, c: I64) {
+		self.rl.DrawTextEx(self.font, s, Vector(x, y), size as F32, 1.0, Ink(c))
+	}
+
+	pub fun Measure(self, s: String, size: I64) -> I64 {
+		Round(Width(self.font, s, size as F32) as F64)
+	}
+
+	pub fun Center(self, s: String, x: I64, y: I64, size: I64, c: I64) {
+		self.Text(s, x - self.Measure(s, size) / 2, y, size, c)
+	}
+
+	pub fun Right(self, s: String, x: I64, y: I64, size: I64, c: I64) {
+		self.Text(s, x - self.Measure(s, size), y, size, c)
+	}
+
+	pub fun Label(self, s: String, x: I64, y: I64, size: I64, c: I64) {
+		let left = x - self.Measure(s, size) / 2
+		self.Text(s, left + 1, y + 2, size, Alpha(0x020d18, 215))
+		self.Text(s, left, y, size, c)
+	}
+}

@@ -1,0 +1,64 @@
+# 风灯遗迹
+
+Windows x64 俯视角动作 RPG。客户端用 Lin 编写，Raylib 负责窗口、图形、键鼠和音频。开发服和客户端是两个进程。开发服把逻辑网关、场景网关、两个场景主机和内存存储放在一起，只对本机开放。
+
+## 试玩
+
+解压整个 `Stoneward-win64.zip`，双击 `Play.cmd`。第一位玩家是行舟。另开 `Player2.cmd` 可以让晚星进入同一个世界。开发服在最后一名玩家离开 45 秒后自动关闭，关服会清空内存数据。手动运行 `StonewardServer.exe` 可以一直保留本次进程里的数据。
+
+| 体验 | 操作 |
+| --- | --- |
+| 找到四区交界处 | 按 M 查看地图，点「前往中央遗迹」。按 F3 可观察房间号与累计交接次数 |
+| 探索四境 | M 选择地标自动行走，左键标记，右键前往。WASD 或方向键接管，滚轮调整镜头 |
+| 打怪与成长 | 左键点怪追击，长按左键或 K 普攻。Q 重击，E 旋风斩，R 治疗并套盾，空格朝移动方向闪避 |
+| 领取委托 | 击败五只野外精灵后按 J 领取铁剑。B 查看行囊，经验药水每瓶加 25 经验。战力在下次进入战斗场景时换算为属性 |
+| 组队合作 | P 邀请附近角色，对方按 Y 接受。队长靠近石门按 F 进入副本。鼠标指向近处队友按 R 可给对方加盾 |
+| 挑战守卫 | 快速走出红圈，半血后留意第二锤。F 再战，Enter 返回世界。世界中倒下按 Enter 复活 |
+| 其他 | Enter 世界聊天，P 提供固定短句，L 信箱，Tab 战力榜，V 静音，F1 指引，F2 收起界面，F11 全屏 |
+
+UI 打开时服务器仍在推进。四盏风灯是本次客户端会话的探索记录。地面装饰为可穿过的软遮挡，自动行走采用直线移动。中文显示使用 Windows 等线粗体或黑体，字库由构建脚本按源码提取，自由聊天中的生僻字或字库外字符可能显示为问号。角色编号 1 至 9 供本机测试，不要让两个窗口占用相同编号。
+
+## 编译与打包
+
+在同一父目录放置 `line-mmo`、`line`、`raylib` 三个仓库。需要 Lin 0.19.4、Windows 自带的 PowerShell 和 tar，以及 PATH 上的 MinGW-w64 x64 GCC。游戏调用相邻仓库的 [Raylib 构建脚本](../../raylib/scripts/build_shared.ps1)。首次构建下载并校验 Raylib 5.5 源码，运行库缓存在 `raylib/.lin/native/win64`。打包时会将 DLL 和两份许可证复制到 `dist`。运行试玩包无需安装构建工具。
+
+```powershell
+# 在 line-mmo 根目录运行
+.\build-game.ps1 -Zip
+.\dist\Play.cmd
+.\dist\Player2.cmd
+```
+
+开发时可分别在终端启动 `.\dist\StonewardServer.exe --port=17410` 和 `.\dist\Stoneward.exe --port=17410 --slot=1`。客户端支持 `--width=1280 --height=720`。源码改动后先退出对应程序，单独重编客户端可用 `.\build-game.ps1 -ClientOnly`。
+
+### 无窗口测试
+
+```powershell
+$env:STONEWARD_TEST_DLL = (Resolve-Path .\dist\raylib.dll).Path
+lin test -v ./client/src/engine
+lin test -v ./shared
+lin test -v ./src/world
+lin test -v ./src/logic
+lin test -v -f TestMmoM1MemoryBackend ./src/server
+lin test -v -f TestPlay ./client/src/net --race --no-cache
+lin test -v -f TestSession ./client/src/game --race --no-cache
+```
+
+已有开发服运行时，使用空闲角色运行 `.\dist\Stoneward.exe --tour --slot=3`，可在隐藏窗口里穿越四区、进入副本、通关并保存实机截图。`--benchmark` 会在出生点预热后统计约 4.5 秒的帧率，期间不截图。`--smoke` 只做入场截图。三种模式都需要实际图形设备。
+
+### 架构
+
+- `shared/src` 共享世界常量、输入意图、方向运动、冲刺和快照。逻辑协议继续使用根包的 `line_mmo.protocol`。
+- `devserver/src` 启动试玩配置。普通内存服和压测沿用原有坐标及战斗配置。开发入口只签发本机测试登录票。
+- `src/net` 在后台收发逻辑、场景两条 TCP 连接。跨区使用既有场景连接，先发送源房间最后的输入确认再交接。独立副本切换时丢弃上一场景的迟到帧。
+- `src/game` 在主线程更新本地预测和远端插值。服务端每约 20 毫秒模拟一次，约 80 毫秒下发附近实体。交接延续位移、生命、护盾和冷却，结算按服务端总计，入账等待逻辑服确认。
+- `src/engine`、`src/view` 和 `src/ui` 管理资源、相机、深度、战斗特效和中文界面。整个世界为 6000 × 6000，四块纹理按同一世界坐标对齐。两台场景主机各承载两个分区，客户端持续显示相邻区域的实体。
+- `assets` 已含运行时美术和声音。可选离线工具 `tools/paint.cjs` 依赖 Node、@napi-rs/canvas 0.1.100 和 sharp 0.34.5，`tools/score.cjs` 只依赖 Node。另有开发用 `--record`，需先在 dist 建空的 capture 目录并预留 5 GB 空间，跑完后用 `node client/tools/encode.cjs` 和 FFmpeg 合成演示。
+
+### Windows 双窗口焦点
+
+Windows 版 Raylib 将原生 GLFW 编进了 `raylib.dll`。游戏不依赖独立的 `lin-community/glfw` 包。修饰键释放时的窗口归属检查和[非图形回归测试](../../raylib/scripts/tests/win32_poll.c) 由 `lin-community/raylib` 维护。客户端优先使用与引擎原生导入相同的 `raylib.dll`，避免全局 `LIN_RAYLIB_LIB` 指向另一份运行库。保留压缩包内的 DLL，系统中单独安装的 Raylib 可能没有此修复。
+
+在官方 5.5 MSVC x64 DLL 的一次本机转储中，异常代码为 `0xc0000005`，模块偏移 `0xAF941`。事件轮询获取的对象与该进程 GLFW 窗口链表的头对象不同，访问出错处对应左 Shift 状态。每个客户端只开一扇游戏窗口。该偏移只适用于当时使用的官方 DLL。修正版的查找逻辑及 DLL 加载已做非图形验证，桌面焦点切换还需复验。
+
+复验时保持两位玩家在线，交替切换焦点，尝试移动时切走、打开面板后切回、邀请和接受，再共同进入副本。确认后台角色停步，两个进程都保持运行，最后分别回到世界。单次通关或动态库符号检查无法代替此项。

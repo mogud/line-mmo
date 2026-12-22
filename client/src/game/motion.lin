@@ -1,0 +1,215 @@
+//! Movement prediction and short interpolation for non-owned entities.
+
+import core.math
+import line_mmo.protocol
+import mmo_shared as play
+import std.json
+import std.strings
+
+def Session {
+	fun Steer(var self, x: I64, y: I64, dash: Bool) -> Bool {
+		if !(*self.client).Input(play.Direction(x, y, dash)) { return false }
+		self.pending.Push(Intent{
+			seq: self.client.seq
+			time: self.now
+			dx: x
+			dy: y
+			dash: dash
+		})
+		return true
+	}
+
+	pub fun Move(var self, dx: I64, dy: I64, dash: Bool) {
+		if !self.Ready() { return }
+		let changed = self.dx != dx || self.dy != dy
+		self.dx = dx
+		self.dy = dy
+		if changed || self.unsent || (dx != 0 || dy != 0) && self.now >= self.refreshAt {
+			self.unsent = !self.Steer(dx, dy, false)
+			self.refreshAt = self.now + 75
+			_ = self.predicted.Steer(dx, dy, false)
+		}
+		if dx != 0 {
+			(*self.me).facing = if dx < 0 { -1 } else { 1 }
+		}
+		if dash && self.Cool(5) == 0 {
+			let x = if dx == 0 && dy == 0 { self.me.facing } else { dx }
+			if self.Steer(x, dy, true) && self.predicted.Steer(x, dy, true) {
+				self.cooldown[4] = self.now + play.DASH_CD
+				self.lockUntil = math.MaxI64(self.lockUntil, self.now + play.DASH_MS)
+				self.Place("dash", self.X(), self.Y(), self.me.facing, 265)
+				self.Cue("dash")
+			}
+		}
+	}
+
+	// Rebuild at the authoritative position and replay local inputs newer than
+	// the acknowledged sequence number. Blend correction over the next frames.
+	fun Correct(var self, a: play.Actor, ack: I64, snap: Bool) {
+		let left: List[Intent] = []
+		for cmd in self.pending {
+			if cmd.seq > ack {
+				left.Push(cmd)
+			}
+		}
+		self.pending = left
+		var auth = play.Motion.Spawn(a.x, a.y)
+		auth.boost = a.dash
+		auth.dashX = self.predicted.dashX
+		auth.dashY = self.predicted.dashY
+		var t = self.now
+		if left.Len() > 0 {
+			t = math.MaxI64(self.now - 240, left[0].time)
+		}
+		for cmd in left {
+			auth.Step(cmd.time - t, self.Instance())
+			_ = auth.Steer(cmd.dx, cmd.dy, cmd.dash)
+			t = math.MaxI64(t, cmd.time)
+		}
+		auth.Step(self.now - t, self.Instance())
+		auth.recovery = math.MaxI64(0, self.Cool(5))
+		if snap || a.hp == 0 || play.DistSq(auth.X(), auth.Y(), self.X(), self.Y()) > 170 * 170 {
+			self.predicted = auth
+			self.residualX = 0.0
+			self.residualY = 0.0
+		} else {
+			self.residualX = auth.x - self.predicted.x
+			self.residualY = auth.y - self.predicted.y
+			self.predicted.recovery = auth.recovery
+		}
+	}
+
+	fun Snapshot(var self, room: I64, bound: Bool, obj: json.JsonValue) {
+		let crossing = bound && self.World() && room >= 1001 && room <= 1004 && !self.loading
+		let reset = bound && !crossing
+		if bound {
+			self.scene = room
+			self.pending = []
+			self.unsent = true
+			self.loading = false
+			self.matching = false
+			self.waitingUntil = 0
+			if crossing {
+				self.crossings += 1
+			} else {
+				self.people = [:]
+				self.effects = []
+				self.boundAt = self.now
+				self.totalDamage = 0
+				self.avoided = 0
+				self.focus = 0
+				self.lastSkill = 0
+				self.lastHit = 0
+				self.lockUntil = 0
+				self.shake = 0
+				self.dx = 0
+				self.dy = 0
+				self.area = 0
+				self.explode = 0
+				self.phase = 1
+				self.changedAt = self.now
+				self.finished = ""
+				self.success = false
+				self.credited = false
+				self.prizeExp = 0
+				self.prizeGold = 0
+				self.Cue("enter")
+			}
+		}
+		self.stamp = self.now
+		self.lastFrame = self.now
+		self.serverAt = protocol.OptInt(obj, "at", 0)
+		let cd = play.Numbers(*obj.Get("cd"))
+		if cd.Len() == 5 {
+			var i = 0
+			for i < 5 {
+				if cd[i] > 0 || self.now - self.skillAt > 160 || bound {
+					self.cooldown[i] = self.now + cd[i]
+				}
+				i += 1
+			}
+		}
+		let next: Map[I64, ^Avatar] = [:]
+		for row in play.Actors(obj) {
+			let a = self.people.Get(row.id) ?? Avatar.New(row, self.now)
+			if row.id == self.pid {
+				let revived = a.raw.hp == 0 && row.hp > 0
+				(*a).raw = row
+				self.me = a
+				if revived {
+					self.unsent = true
+					self.boundAt = self.now
+				}
+				self.Correct(row, protocol.OptInt(obj, "ack", 0), reset || revived)
+				(*a).x = self.predicted.x
+				(*a).y = self.predicted.y
+			} else {
+				(*a).Sync(row, self.now)
+			}
+			next.Set(row.id, a)
+		}
+		// Keep an ally for a short grace period when two different room loops
+		// publish the frames either side of a handoff in opposite order.
+		for a in self.people.Values() {
+			if a.raw.kind == 0 && a.raw.id != self.pid && !next.Has(a.raw.id) && self.now - a.updated < 280 {
+				next.Set(a.raw.id, a)
+			}
+		}
+		self.people = next
+		if !next.Has(self.focus) {
+			self.focus = 0
+		}
+		if self.Instance() {
+			self.phase = protocol.OptInt(obj, "phase", 1)
+			self.limit = protocol.OptInt(obj, "limit", 90000)
+			self.windup = protocol.OptInt(obj, "windup", 900)
+			self.Warning(obj)
+		}
+	}
+
+	pub fun Advance(var self, elapsed: I64) {
+		if self.Ready() {
+			let blend = math.Min(1.0, elapsed as F64 / 95.0)
+			self.predicted.x += self.residualX * blend
+			self.predicted.y += self.residualY * blend
+			self.residualX *= 1.0 - blend
+			self.residualY *= 1.0 - blend
+			self.predicted.Step(elapsed, self.Instance())
+			(*self.me).x = self.predicted.x
+			(*self.me).y = self.predicted.y
+			(*self.me).walking = self.dx != 0 || self.dy != 0
+			if self.World() {
+				self.Explore()
+			}
+		}
+		for a in self.people.Values() {
+			if a.raw.id != self.pid {
+				(*a).Interpolate(self.now)
+			}
+		}
+		let live: List[Effect] = []
+		for e in self.effects {
+			if self.now - e.at < e.duration {
+				live.Push(e)
+			}
+		}
+		self.effects = live
+	}
+
+	fun Explore(var self) {
+		let zone = play.Zone(self.X(), self.Y())
+		if self.area != zone {
+			self.area = zone
+			self.changedAt = self.now
+		}
+		if !self.beacons.Has(zone) && play.DistSq(self.me.raw.x, self.me.raw.y, BeaconX(zone), BeaconY(zone)) < 78 * 78 {
+			self.beacons.Set(zone, true)
+			self.Place("beacon", BeaconX(zone), BeaconY(zone), zone, 1300)
+			self.Alert(play.ZoneName(zone) + "风灯已点亮   " + self.beacons.Len().ToString() + " / 4")
+			self.Cue("loot")
+		}
+		if self.marker && play.DistSq(self.X(), self.Y(), self.markerX, self.markerY) < 55 * 55 {
+			self.marker = false
+		}
+	}
+}

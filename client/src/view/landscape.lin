@@ -1,0 +1,224 @@
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_shared as play
+import std.strings
+
+fun Wave(t: I64, period: I64, amount: I64) -> I64 {
+	engine.Round(math.Sin((t % period) as F64 * 6.2831853 / period as F64) * amount as F64)
+}
+
+pub fun Hue(zone: I64) -> I64 {
+	match zone {
+		1001 => 0x9bea98
+		1002 => 0xffbf6b
+		1003 => 0xe6acff
+		1004 => 0xb6f6ff
+		_ => 0xffd786
+	}
+}
+
+fun Star(c: engine.Canvas, x: I64, y: I64, n: I64, color: I64) {
+	c.Box(x - n, y, n * 2 + 1, 1, color)
+	c.Box(x, y - n, 1, n * 2 + 1, color)
+	if n > 3 {
+		c.Box(x - 1, y - 1, 3, 3, color)
+	}
+}
+
+fun Portal(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	let x = cam.Wx(play.CENTER)
+	let y = cam.Wy(play.CENTER - 6)
+	let t = g.now
+	let r = cam.Size(25)
+	c.Glow(x, y - r, cam.Size(75), engine.Alpha(0x61ffea, 146 + Wave(t, 1720, 50)))
+	for i in [0, 1, 2, 3] {
+		let n = (t / 7 + i * 38) % 150
+		c.Arc(x, y - r, r - i * 3, 3, n * 4 - 80, n * 4 + 118, engine.Alpha(0xb3ffe3, 160 - i * 22))
+	}
+	for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
+		let z = (i * 17 + t / 20) % 69
+		let u = x + cam.Size(Wave(i * 333 + t, 2810, 21))
+		let v = y - cam.Size(z)
+		c.Glow(u, v, 10, engine.Alpha(0x60ffe3, 160))
+		Star(c, u, v, 2 + i % 3, 0xfff9c3)
+	}
+}
+
+fun Prop(c: engine.Canvas, cam: Camera, g: ^game.Session, p: engine.Prop) {
+	let x = cam.Wx(p.x)
+	let y = cam.Wy(p.y)
+	let width = cam.Size(128)
+	let height = cam.Size(144)
+	let id = p.id
+	var alpha = 255
+	let wide = if id == 20 || id >= 28 {
+		53
+	} else if id < 16 {
+		42
+	} else {
+		22
+	}
+	let tall = if id < 16 && id % 4 == 3 {
+		24
+	} else if id == 20 || id >= 24 || id < 16 {
+		95
+	} else {
+		51
+	}
+	if math.AbsI64((*g).X() - p.x) < wide + 9 && (*g).Y() <= p.y + 22 && (*g).Y() > p.y - tall {
+		alpha = 92
+	} else if id != 20 {
+		for a in g.people.Values() {
+			if math.AbsI64(a.raw.x - p.x) < wide && a.raw.y <= p.y + 12 && a.raw.y > p.y - tall {
+				alpha = 144
+				break
+			}
+		}
+	}
+	let tint = if id >= 24 && id < 28 && !g.beacons.Has(1001 + id - 24) { 0xaab5c9 } else { engine.WHITE }
+	c.Tile(c.props, id % 8 * 128, id / 8 * 144, 128, 144, x - width / 2, y - cam.Size(128), width, height, engine.Alpha(tint, alpha))
+	if id == 21 || id == 23 {
+		let time = g.now + p.y * 23
+		let u = if id == 23 { x + cam.Size(12) } else { x }
+		let v = if id == 23 { y - cam.Size(31) } else { y - cam.Size(51) }
+		c.Glow(u, v, cam.Size(36 + Wave(time, 420, 3)), engine.Alpha(0xffa532, 85 + Wave(time, 535, 32)))
+		for q in [0, 1, 2, 3] {
+			let rise = (time / 28 + q * 13) % 42
+			c.Box(u + Wave(q * 543 + time, 1310, 9), v - rise, 2, 3, engine.Alpha(0xffdb79, 216 - rise * 5))
+		}
+	} else if id >= 24 && id < 28 {
+		let zone = 1001 + id - 24
+		if g.beacons.Has(zone) {
+			c.Glow(x, y - cam.Size(62), cam.Size(74), engine.Alpha(Hue(zone), 138 + Wave(g.now, 1240, 58)))
+			c.Label("风灯已点亮", x, y - cam.Size(112), 17, 0xffeda8)
+		} else {
+			c.Label("靠近点亮风灯", x, y - cam.Size(112), 17, 0xffeda8)
+		}
+	}
+}
+
+fun Weather(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	let t = g.now
+	let dungeon = (*g).Instance()
+	let area = if dungeon { 0 } else { g.area }
+	let zone = if area == 0 { 1001 } else { area }
+	let count = if dungeon {
+		55
+	} else if zone == 1004 {
+		150
+	} else {
+		76
+	}
+	var i = 0
+	for i < count {
+		let speed = if zone == 1004 {
+			29
+		} else if dungeon {
+			-20
+		} else {
+			51
+		}
+		let offset = (t / 39 + 1321 * i + i * i * 3 + cam.originX / 4) % (c.w + 100)
+		let rise = (t / speed + 979 * i + i * i * 4 + cam.originY / 5) % (c.h + 120)
+		let u = offset - 50 + Wave(i * 51 + t, 2550 + i * 21, 24)
+		let v = rise - 60 + Wave(i * 22 + t, 1900 + i * 40, 14)
+		let amount = 126 + Wave(i * 126 + t, 1840 + i * 10, 98)
+		let color = engine.Alpha(if dungeon { 0xffd783 } else { Hue(zone) }, amount)
+		if zone == 1003 || dungeon || i % 9 == 0 {
+			c.Glow(u, v, 12, color)
+			Star(c, u, v, 2 + i % 3, engine.Alpha(0xffffc5, amount))
+		} else if zone == 1004 {
+			c.Box(u, v, 2 + i % 3, 2 + i % 3, color)
+		} else {
+			c.Box(u, v, 3 + i % 5, 3, color)
+			c.Box(u + 3, v - 2, 3, 2, color)
+		}
+		i += 1
+	}
+}
+
+pub fun Draw(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	let dungeon = (*g).Instance()
+	if dungeon {
+		c.Tile(c.vault, 0, 0, 820, 820, cam.Wx(-160), cam.Wy(-160), cam.Size(820), cam.Size(820), engine.WHITE)
+		Warning(c, cam, g)
+	} else {
+		// Both adjacent tiles use the same rounded endpoint at every zoom.
+		let span = play.CENTER + 152
+		for i in [0, 1, 2, 3] {
+			let u = i % 2 * span - 152
+			let v = i / 2 * span - 152
+			let left = cam.Wx(u)
+			let top = cam.Wy(v)
+			let right = cam.Wx(u + span)
+			let bottom = cam.Wy(v + span)
+			if left < c.w && right > 0 && top < c.h && bottom > 0 {
+				c.Tile(c.ground[i], 0, 0, span, span, left, top, right - left, bottom - top, engine.WHITE)
+			}
+		}
+		if math.AbsI64(cam.centerX - play.CENTER) < 560 && math.AbsI64(cam.centerY - play.CENTER) < 420 {
+			Portal(c, cam, g)
+		}
+		if g.marker {
+			let x = cam.Wx(g.markerX)
+			let y = cam.Wy(g.markerY)
+			c.Ring(x, y, 24 + Wave(g.now, 1160, 8), 2, 0xffdf91)
+			Star(c, x, y - 24, 11, 0xffde77)
+		}
+	}
+	let order: List[^game.Avatar] = []
+	for a in g.people.Values() {
+		if a.raw.id == g.pid || a.raw.hp <= 0 && a.raw.kind != 0 { continue }
+		var index = order.Len()
+		order.Push(a)
+		for index > 0 && order[index - 1].y > a.y {
+			order[index] = order[index - 1]
+			index -= 1
+		}
+		order[index] = a
+	}
+	var k = 0
+	if !dungeon {
+		var propIndex = c.FirstProp(cam.ScreenY(-44))
+		for propIndex < c.scenery.Len() {
+			let prop = c.scenery[propIndex]
+			propIndex += 1
+			let x = cam.Wx(prop.x)
+			let y = cam.Wy(prop.y)
+			if y > c.h + cam.Size(130) { break }
+			if y < -42 || x < -cam.Size(65) || x > c.w + cam.Size(65) { continue }
+			for k < order.Len() && order[k].y < prop.y as F64 {
+				Actor(c, cam, g, order[k])
+				k += 1
+			}
+			Prop(c, cam, g, prop)
+		}
+	}
+	for k < order.Len() {
+		Actor(c, cam, g, order[k])
+		k += 1
+	}
+	// Always keep the controlled hero readable, even underneath a canopy or a hammer.
+	Actor(c, cam, g, g.me)
+	Weather(c, cam, g)
+	c.Tile(c.shade, 0, 0, 512, 288, 0, 0, c.w, c.h, engine.WHITE)
+	if g.now - g.lastHit < 330 {
+		c.Tile(c.shade, 0, 0, 512, 288, 0, 0, c.w, c.h, engine.Alpha(0xff3429, 235 - (g.now - g.lastHit) * 235 / 330))
+	}
+	for a in order {
+		Tag(c, cam, g, a)
+	}
+	if !dungeon {
+		Tag(c, cam, g, g.me)
+	}
+	Effects(c, cam, g)
+	if !dungeon {
+		let x = cam.Wx(play.CENTER)
+		let y = cam.Wy(play.CENTER - 122)
+		if math.AbsI64(x - c.w / 2) < c.w / 2 - 65 && y > 75 && y < c.h - 110 {
+			c.Box(x - 73, y - 4, 146, 30, engine.Alpha(0x0e242f, 208))
+			c.Label(if (*g).AtGate() { "F  挑战守卫" } else { "风灯遗迹" }, x, y, 19, 0xffdb91)
+		}
+	}
+}

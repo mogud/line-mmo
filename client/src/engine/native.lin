@@ -1,0 +1,90 @@
+//! Small Raylib 5.5 extensions missing in the Lin wrapper. Window-thread use only.
+
+import raylib
+import std.ffi
+
+// Load the same DLL as the @Extern imports even if LIN_RAYLIB_LIB points
+// to another Raylib build. All rendering must share one native context.
+pub fun LoadRuntime() -> raylib.Raylib ! raylib.LoadError {
+	raylib.Raylib.LoadFrom("raylib.dll")
+}
+
+@Extern("SetExitKey", lib: "raylib")
+pub unsafe fun SetExitKey(key: I32)
+
+@Extern("IsWindowFocused", lib: "raylib")
+pub unsafe fun Focused() -> Bool
+
+@Extern("SetWindowMinSize", lib: "raylib")
+pub unsafe fun MinSize(w: I32, h: I32)
+
+@Extern("GetApplicationDirectory", lib: "raylib")
+unsafe fun ApplicationDir() -> *U8
+
+@Extern("TakeScreenshot", lib: "raylib")
+unsafe fun SaveShot(path: *U8)
+
+@Extern("DrawTexturePro", lib: "raylib")
+pub unsafe fun Blit(tex: raylib.Texture, src: raylib.Rectangle, dst: raylib.Rectangle, anchor: raylib.Vector2, rotation: F32, tint: raylib.Color)
+
+@Extern("DrawRing", lib: "raylib")
+pub unsafe fun DrawRing(center: raylib.Vector2, inner: F32, outer: F32, start: F32, end: F32, segments: I32, color: raylib.Color)
+
+@Extern("LoadCodepoints", lib: "raylib")
+unsafe fun LoadCodepoints(text: *U8, count: *I32) -> *I32
+
+@Extern("UnloadCodepoints", lib: "raylib")
+unsafe fun UnloadCodepoints(ptr: *I32)
+
+@Extern("LoadFontEx", lib: "raylib")
+unsafe fun LoadFontEx(path: *U8, height: I32, points: *I32, count: I32) -> raylib.Font
+
+@Extern("MeasureTextEx", lib: "raylib")
+unsafe fun MeasureTextEx(font: raylib.Font, text: *U8, size: F32, spacing: F32) -> raylib.Vector2
+
+@Extern("SetTextureFilter", lib: "raylib")
+unsafe fun TextureFilter(tex: raylib.Texture, filter: I32)
+
+pub fun ProgramDir() -> String {
+	unsafe {
+		ffi.StringFromC(ApplicationDir())
+	}
+}
+
+pub fun Screenshot(name: String) {
+	let path = unsafe ffi.ToCString(name)
+	unsafe SaveShot(path)
+	unsafe ffi.Free(path as *ffi.CVoid)
+}
+
+pub fun LoadChinese(path: String, chars: String) -> raylib.Font {
+	let p = unsafe ffi.ToCString(path)
+	let text = unsafe ffi.ToCString(chars)
+	var n: I32 = 0
+	let codes = unsafe { LoadCodepoints(text, &n) }
+	let font = unsafe LoadFontEx(p, 40, codes, n)
+	unsafe UnloadCodepoints(codes)
+	unsafe ffi.Free(p as *ffi.CVoid)
+	unsafe ffi.Free(text as *ffi.CVoid)
+	unsafe TextureFilter(font.texture, 1)
+	font
+}
+
+pub fun Width(font: raylib.Font, text: String, size: F32) -> F32 {
+	let chars = unsafe ffi.ToCString(text)
+	let measured = unsafe MeasureTextEx(font, chars, size, 1.0)
+	unsafe ffi.Free(chars as *ffi.CVoid)
+	measured.x
+}
+
+@Extern("DrawEllipse", lib: "raylib")
+pub unsafe fun Ellipse(x: I32, y: I32, rx: F32, ry: F32, color: raylib.Color)
+
+@Extern("GetCharPressed", lib: "raylib")
+pub unsafe fun CharPressed() -> I32
+
+@Extern("SetMasterVolume", lib: "raylib")
+pub unsafe fun MasterVolume(volume: F32)
+
+@Extern("ToggleBorderlessWindowed", lib: "raylib")
+pub unsafe fun Borderless()

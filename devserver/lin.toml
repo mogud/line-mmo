@@ -1,0 +1,9 @@
+[package]
+name = "mmo_devserver"
+version = "0.1.0"
+entry = "src"
+
+[dependencies]
+line = { path = "../../line" }
+line_mmo = { path = ".." }
+mmo_shared = { path = "../shared" }

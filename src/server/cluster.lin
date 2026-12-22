@@ -30,6 +30,7 @@ import line_mmo.domain
 import line_mmo.logic
 import line_mmo.protocol
 import line_mmo.world
+import mmo_shared as play
 import std.strings
 
 /// Selectable persistence & coordination backend mode.
@@ -40,6 +41,8 @@ pub enum BackendMode {
 
 /// Configuration for booting a multi-realm M2.6 `MmoCluster`.
 pub struct ClusterConfig {
+	/// Desktop gameplay is opt-in. Keep all stress and database defaults unchanged.
+	pub playable: Bool = false
 	pub mode: BackendMode
 	pub realmIds: List[I64]
 	pub bindHost: String
@@ -218,6 +221,8 @@ def MmoCluster {
 			}
 		}
 
+		let entry = Mutex[?EntryHandler].New(.None)
+		let field: ?world.PlayField = if cfg.playable { .Some(world.PlayField.New()) } else { .None }
 		let chatHub = logic.ChatHub.New()
 		let matchmaker = logic.Matchmaker.New((_) => {})
 		let realms: Map[I64, RealmNode] = [:]
@@ -225,9 +230,31 @@ def MmoCluster {
 
 		var idx = 0
 		for realmId in cfg.realmIds {
-			let reg = match logic.BuildMmoRegistryWithMatchmaker(realmId, chatHub, matchmaker) {
+			var reg = match logic.BuildMmoRegistryWithMatchmaker(realmId, chatHub, matchmaker) {
 				.Ok(r) => r
 				.Err(e) => {
+					ShutdownRealms(realms, realmOrder, store, coord)
+					return .Err(e)
+				}
+			}
+			if cfg.playable {
+				let rid = realmId
+				if let .Err(e) = reg.RegisterAction(core.ActionSpec{
+					name: play.ENTER_WORLD
+					handle: (pid, _) => {
+						if let .None = chatHub.GetOnlineMember(rid, pid) {
+							return .Err(core.Error.Rejected("no-character", "select a character first"))
+						}
+						let route = box Option[EntryHandler].None
+						entry.With((fn) => {
+							*route = *fn
+						})
+						match *route {
+							.Some(enter) => enter(rid, pid)
+							.None => .Err(core.Error.Retryable("boot", "world is starting"))
+						}
+					}
+				}) {
 					ShutdownRealms(realms, realmOrder, store, coord)
 					return .Err(e)
 				}
@@ -252,6 +279,9 @@ def MmoCluster {
 			let sRef = sched
 			chatHub.RegisterRealmPusher(realmId, (pid, frame) => sRef.PushToPlayer(pid, frame), (pids, frame) => sRef.PushToPlayers(pids, frame))
 			sched.SetOnDisconnect((rid, pid) => {
+				if cfg.playable {
+					_ = chatHub.LeaveParty(rid, pid)
+				}
 				chatHub.SetOffline(rid, pid)
 				_ = matchmaker.CancelPve(rid, pid)
 				_ = matchmaker.CancelPvp(rid, pid)
@@ -287,7 +317,11 @@ def MmoCluster {
 			let eid = (*eventSeq).FetchAdd(1)
 			if let .Some(node) = realms.Get(realmId) {
 				_ = spawn {
-					_ = node.scheduler.SubmitEvent(playerId, eid, eventName, payload)
+					if let .Ok(receipt) = node.scheduler.SubmitEvent(playerId, eid, eventName, payload) {
+						if cfg.playable && receipt.ok {
+							_ = chatHub.PushToRealmPlayer(realmId, playerId, play.REWARD, payload)
+						}
+					}
 				}
 			}
 		}
@@ -317,15 +351,19 @@ def MmoCluster {
 		}
 		let onZoneEnter: ?((I64, I64, I64) -> Unit) = .Some((rid, pid, zoneRoomId) => { chatHub.SetZone(rid, pid, zoneRoomId) })
 
-		// 2x2 4-Zone Seamless Open World:
-		// Host A: NW (1001: [0,1000)x[0,1000)), SW (1003: [0,1000)x[1000,2000))
-		// Host B: NE (1002: [1000,2000)x[0,1000)), SE (1004: [1000,2000)x[1000,2000))
+		// West runs on host A, east on B. The desktop profile uses the
+		// extended map without changing the original bot/test coordinates.
+		let splitX = if cfg.playable { play.CENTER } else { world.ZONE_BOUNDARY_X }
+		let splitY = if cfg.playable { play.CENTER } else { world.ZONE_BOUNDARY_Y }
+		let endX = if cfg.playable { play.WORLD_SIZE } else { world.WORLD_MAX_X }
+		let endY = if cfg.playable { play.WORLD_SIZE } else { world.WORLD_MAX_Y }
 		let zoneNW = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
+			field: field
 			roomId: world.ZONE_NW_ROOM_ID
 			minX: 0
-			maxX: world.ZONE_BOUNDARY_X
+			maxX: splitX
 			minY: 0
-			maxY: world.ZONE_BOUNDARY_Y
+			maxY: splitY
 			tickMs: 20
 			monsters: [world.MonsterSpawn{
 				id: 5001
@@ -357,11 +395,12 @@ def MmoCluster {
 		})
 
 		let zoneNE = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
+			field: field
 			roomId: world.ZONE_NE_ROOM_ID
-			minX: world.ZONE_BOUNDARY_X
-			maxX: world.WORLD_MAX_X
+			minX: splitX
+			maxX: endX
 			minY: 0
-			maxY: world.ZONE_BOUNDARY_Y
+			maxY: splitY
 			tickMs: 20
 			monsters: [world.MonsterSpawn{
 				id: 5002
@@ -393,11 +432,12 @@ def MmoCluster {
 		})
 
 		let zoneSW = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
+			field: field
 			roomId: world.ZONE_SW_ROOM_ID
 			minX: 0
-			maxX: world.ZONE_BOUNDARY_X
-			minY: world.ZONE_BOUNDARY_Y
-			maxY: world.WORLD_MAX_Y
+			maxX: splitX
+			minY: splitY
+			maxY: endY
 			tickMs: 20
 			monsters: [world.MonsterSpawn{
 				id: 5003
@@ -429,11 +469,12 @@ def MmoCluster {
 		})
 
 		let zoneSE = world.OpenWorldZone.New(world.OpenWorldZoneConfig{
+			field: field
 			roomId: world.ZONE_SE_ROOM_ID
-			minX: world.ZONE_BOUNDARY_X
-			maxX: world.WORLD_MAX_X
-			minY: world.ZONE_BOUNDARY_Y
-			maxY: world.WORLD_MAX_Y
+			minX: splitX
+			maxX: endX
+			minY: splitY
+			maxY: endY
 			tickMs: 20
 			monsters: [world.MonsterSpawn{
 				id: 5004
@@ -637,8 +678,9 @@ def MmoCluster {
 					world.NewPveDungeonRoom(world.PveDungeonConfig{
 						roomId: res.roomId
 						dungeonId: 1
-						bossId: 9001
-						bossMaxHp: 260
+						bossId: play.BOSS_ID
+						playable: cfg.playable
+						bossMaxHp: if cfg.playable { world.EncounterHp(parts) } else { 260 }
 						bossAtk: 24
 						bossDef: 6
 						exp: 300
@@ -646,7 +688,7 @@ def MmoCluster {
 						rewardItemId: 401
 						rewardQty: 1
 						tickMs: 20
-						maxDurationMs: 60000
+						maxDurationMs: if cfg.playable { 90000 } else { 60000 }
 						participants: parts
 						pushFn: (pids, kind, body) => { hRef.PushToRoomPlayers(res.roomId, pids, kind, body) }
 						onBossClear: (ev) => {
@@ -728,7 +770,7 @@ def MmoCluster {
 			}
 		}
 
-		.Ok(MmoCluster{
+		let cluster = MmoCluster{
 			mode: cfg.mode
 			store: store
 			coord: coord
@@ -749,7 +791,17 @@ def MmoCluster {
 			hostAAddr: hostAAddr
 			hostBAddr: hostBAddr
 			ticketSeq: ticketSeq
-		})
+		}
+		if cfg.playable {
+			let handle: EntryHandler = (rid, pid) => {
+				let ticket = try cluster.EnterOpenWorld(rid, pid, play.START_X + (pid - 1) % 3 * 22, play.START_Y)
+				.Ok(protocol.EncodeMatchFoundPush(0, "world", ticket.roomId, ticket.hostAddr, ticket.gatewayAddr, ticket.token, 0))
+			}
+			entry.With((fn) => {
+				*fn = .Some(handle)
+			})
+		}
+		.Ok(cluster)
 	}
 
 	pub fun StartMemory() -> MmoCluster ! core.Error {
@@ -810,8 +862,8 @@ def MmoCluster {
 	/// Pre-registers `(playerId, realmId, x, y)` with server-authoritative `CombatStats`
 	/// on the matching 2×2 quadrant (`NW`, `NE`, `SW`, `SE`) and issues a single-use scene ticket.
 	pub fun EnterOpenWorld(self, realmId: I64, playerId: I64, x: I64, y: I64) -> OpenWorldTicket ! core.Error {
-		let west = x < world.ZONE_BOUNDARY_X
-		let north = y < world.ZONE_BOUNDARY_Y
+		let west = x < self.zoneNW.cfg.maxX
+		let north = y < self.zoneNW.cfg.maxY
 		let stats = self.LoadPlayerCombatStats(realmId, playerId)
 
 		var roomId = world.ZONE_NW_ROOM_ID

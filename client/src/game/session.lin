@@ -1,0 +1,357 @@
+//! Single-writer world model. UI actions, authoritative frames and animation
+//! all advance on the window thread. Nothing in this package needs a GPU.
+
+import core.math
+import mmo_client.net
+import mmo_shared as play
+import std.strings
+
+pub struct Avatar {
+	pub raw: play.Actor
+	pub x: F64
+	pub y: F64
+	pub fromX: F64
+	pub fromY: F64
+	pub updated: I64
+	pub facing: I64 = 1
+	pub walking: Bool = false
+	pub flash: I64 = 0
+	pub swing: I64 = 0
+	pub action: I64 = 0
+}
+
+def Avatar {
+	pub fun New(a: play.Actor, now: I64) -> ^Avatar {
+		box Avatar{
+			raw: a
+			x: a.x as F64
+			y: a.y as F64
+			fromX: a.x as F64
+			fromY: a.y as F64
+			updated: now
+		}
+	}
+
+	pub fun X(self) -> I64 {
+		math.Round(self.x) as I64
+	}
+
+	pub fun Y(self) -> I64 {
+		math.Round(self.y) as I64
+	}
+
+	fun Sync(var self, a: play.Actor, now: I64) {
+		self.fromX = self.x
+		self.fromY = self.y
+		self.walking = a.x != self.raw.x || a.y != self.raw.y
+		if a.x != self.raw.x {
+			self.facing = if a.x < self.raw.x { -1 } else { 1 }
+		}
+		if a.skill > 0 && a.castAt != self.raw.castAt {
+			self.action = a.skill
+			self.swing = now
+		}
+		self.updated = now
+		self.raw = a
+	}
+
+	fun Interpolate(var self, now: I64) {
+		let delta = math.Clamp((now - self.updated) as F64 / play.SNAPSHOT_MS as F64, 0.0, 1.0)
+		self.x = self.fromX + (self.raw.x as F64 - self.fromX) * delta
+		self.y = self.fromY + (self.raw.y as F64 - self.fromY) * delta
+	}
+}
+
+pub struct Item {
+	pub id: I64
+	pub count: I64
+	pub power: I64
+}
+
+pub struct Letter {
+	pub id: I64
+	pub claimed: Bool
+	pub gold: I64
+	pub title: String
+}
+
+pub struct Rank {
+	pub id: I64
+	pub level: I64
+	pub power: I64
+}
+
+pub struct Effect {
+	pub kind: String
+	pub x: I64
+	pub y: I64
+	pub at: I64
+	pub duration: I64
+	pub amount: I64 = 0
+	pub face: I64 = 1
+	pub label: String = ""
+}
+
+struct Intent {
+	seq: I64
+	time: I64
+	dx: I64
+	dy: I64
+	dash: Bool
+}
+
+pub struct Session {
+	pub client: ^net.Client
+	pub pid: I64
+	pub now: I64 = 0
+	pub scene: I64 = 0
+	pub boundAt: I64 = 0
+	pub changedAt: I64 = 0
+	pub crossings: I64 = 0
+	pub area: I64 = 0
+	pub stamp: I64 = 0
+	pub serverAt: I64 = 0
+	pub lastFrame: I64 = 0
+	pub loading: Bool = true
+	pub disconnected: Bool = false
+	pub error: String = ""
+	pub matching: Bool = false
+	pub finished: String = ""
+	pub success: Bool = false
+	pub credited: Bool = false
+	pub prizeExp: I64 = 0
+	pub prizeGold: I64 = 0
+	pub totalDamage: I64 = 0
+	pub avoided: I64 = 0
+	pub people: Map[I64, ^Avatar]
+	pub me: ^Avatar
+	pub predicted: play.Motion
+	pub dx: I64 = 0
+	pub dy: I64 = 0
+	pub lockUntil: I64 = 0
+	pub cooldown: List[I64]
+	pub focus: I64 = 0
+	pub phase: I64 = 1
+	pub radius: I64 = 0
+	pub cx: I64 = 0
+	pub cy: I64 = 0
+	pub windup: I64 = 900
+	pub explode: I64 = 0
+	pub limit: I64 = 90000
+	pub level: I64 = 1
+	pub power: I64 = 100
+	pub exp: I64 = 0
+	pub gold: I64 = 0
+	pub items: List[Item]
+	pub letters: List[Letter]
+	pub ranks: List[Rank]
+	pub quest: I64 = 0
+	pub goal: I64 = 5
+	pub claimed: Bool = false
+	pub kills: I64 = 0
+	pub party: I64 = 0
+	pub leader: I64 = 0
+	pub members: List[I64]
+	pub invite: I64 = 0
+	pub inviter: I64 = 0
+	pub chat: String = ""
+	pub chatUntil: I64 = 0
+	pub notice: String = ""
+	pub noticeUntil: I64 = 0
+	pub lastHit: I64 = 0
+	pub shake: I64 = 0
+	pub effects: List[Effect]
+	pub sounds: List[String]
+	pub beacons: Map[I64, Bool]
+	pub marker: Bool = false
+	pub markerX: I64 = 0
+	pub markerY: I64 = 0
+	pub lastSkill: I64 = 0
+	pub skillAt: I64 = 0
+	unsent: Bool = true
+	refreshAt: I64 = 0
+	pending: List[Intent]
+	residualX: F64 = 0.0
+	residualY: F64 = 0.0
+	pendingInvite: I64 = 0
+	joinedAt: I64 = 0
+	waitingUntil: I64 = 0
+	questRequested: Bool = false
+}
+
+def Session {
+	pub fun New(port: I64, slot: I64) -> ^Session {
+		let c = box net.Client.Open(port, slot)
+		let a = play.Actor{
+			id: c.pid
+			kind: 0
+			x: play.START_X
+			y: play.START_Y
+			hp: 1
+			maxHp: 1
+			room: 0
+		}
+		box Session{
+			client: c
+			pid: c.pid
+			people: [:]
+			me: Avatar.New(a, 0)
+			predicted: play.Motion.Spawn(a.x, a.y)
+			cooldown: [0, 0, 0, 0, 0]
+			items: []
+			letters: []
+			ranks: []
+			members: []
+			effects: []
+			sounds: []
+			pending: []
+			beacons: [:]
+		}
+	}
+
+	pub fun Close(self) {
+		(*self.client).Close()
+	}
+
+	pub fun Instance(self) -> Bool {
+		self.scene >= 2000
+	}
+
+	pub fun Dead(self) -> Bool {
+		self.me.raw.hp <= 0
+	}
+
+	pub fun Clock(self) -> I64 {
+		self.serverAt + math.ClampI64(self.now - self.stamp, 0, 240)
+	}
+
+	pub fun World(self) -> Bool {
+		self.scene >= 1001 && self.scene <= 1004
+	}
+
+	pub fun Active(self) -> Bool {
+		!self.loading && self.finished == "" && !self.disconnected && self.scene != 0
+	}
+
+	pub fun Ready(self) -> Bool {
+		self.Active() && !self.Dead() && !self.matching
+	}
+
+	pub fun AtGate(self) -> Bool {
+		self.World() && play.AtGate(self.me.raw.x, self.me.raw.y)
+	}
+
+	pub fun Cool(self, slot: I64) -> I64 {
+		math.MaxI64(0, self.cooldown[slot - 1] - self.now)
+	}
+
+	pub fun X(self) -> I64 {
+		self.predicted.X()
+	}
+
+	pub fun Y(self) -> I64 {
+		self.predicted.Y()
+	}
+
+	pub fun Closest(self, friendly: Bool, range: I64) -> I64 {
+		var id: I64 = 0
+		var best = range * range
+		for a in self.people.Values() {
+			if a.raw.id == self.pid || a.raw.hp <= 0 || a.raw.kind == 0 != friendly || a.raw.room != self.scene {
+				continue
+			}
+			let d = play.DistSq(a.raw.x, a.raw.y, self.me.raw.x, self.me.raw.y)
+			if d <= best {
+				best = d
+				id = a.raw.id
+			}
+		}
+		id
+	}
+
+	pub fun Alert(var self, text: String) {
+		self.notice = text
+		self.noticeUntil = self.now + 1950
+	}
+
+	pub fun Cue(self, name: String) {
+		self.sounds.Push(name)
+	}
+
+	pub fun Place(self, what: String, x: I64, y: I64, amount: I64, ms: I64) {
+		self.effects.Push(Effect{
+			kind: what
+			x: x
+			y: y
+			at: self.now
+			amount: amount
+			duration: ms
+		})
+	}
+}
+
+pub fun BeaconX(zone: I64) -> I64 {
+	if zone % 2 == 1 {
+		play.CENTER - 1930
+	} else {
+		play.CENTER + 1930
+	}
+}
+
+pub fun BeaconY(zone: I64) -> I64 {
+	if zone <= 1002 {
+		play.CENTER - 1930
+	} else {
+		play.CENTER + 1930
+	}
+}
+
+pub fun ItemName(id: I64) -> String {
+	match id {
+		1001 => "新手经验药水"
+		2001 => "巡林铁剑"
+		301 => "青岚叶晶"
+		302 => "金枫火晶"
+		303 => "萤光紫晶"
+		304 => "霜白冰晶"
+		401 => "守卫之心"
+		_ => "遗迹藏品"
+	}
+}
+
+pub fun IconFor(id: I64) -> I64 {
+	if id >= 301 && id <= 304 { return 10 + id - 301 }
+	if id == 1001 { return 6 }
+	if id == 2001 { return 0 }
+	7
+}
+
+pub fun SkillName(skill: I64) -> String {
+	match skill {
+		1 => "普攻"
+		2 => "重击"
+		3 => "旋风斩"
+		4 => "治疗护盾"
+		_ => "闪避"
+	}
+}
+
+pub fun Reach(skill: I64) -> I64 {
+	match skill {
+		1 => 65
+		2 => 75
+		3 => 95
+		4 => 120
+		_ => play.DASH_RANGE
+	}
+}
+
+pub fun Recovery(skill: I64) -> I64 {
+	match skill {
+		1 => 350
+		2 => 1800
+		3 => 2000
+		4 => 3500
+		_ => play.DASH_CD
+	}
+}

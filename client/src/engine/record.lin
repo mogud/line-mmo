@@ -1,0 +1,60 @@
+//! Optional frame dump for the local developer tour. Files and event notes go
+//! into an existing capture/ directory next to the executable.
+import raylib
+import std.ffi
+import std.fs
+import std.strings
+
+@Extern("LoadImageFromScreen", lib: "raylib")
+unsafe fun ReadFrame() -> raylib.Image
+
+@Extern("ExportImage", lib: "raylib")
+unsafe fun WriteFrame(frame: raylib.Image, path: *U8) -> Bool
+
+@Extern("UnloadImage", lib: "raylib")
+unsafe fun FreeFrame(frame: raylib.Image)
+
+pub struct Recorder {
+	pub enabled: Bool = false
+	first: I64 = 0
+	next: I64 = 0
+	events: List[String]
+}
+
+def Recorder {
+	pub fun New(enabled: Bool) -> Recorder {
+		Recorder{ events: []; enabled: enabled && fs.Exists("capture") }
+	}
+
+	pub fun Capture(var self, ms: I64, cues: List[String], walking: Bool, room: I64) {
+		if !self.enabled || room == 0 { return }
+		if self.first == 0 {
+			self.first = ms
+		}
+		let t = ms - self.first
+		for sound in cues {
+			self.events.Push(t.ToString() + " " + sound)
+		}
+		let n = t * 30 / 1000
+		if n < self.next { return }
+		self.next = n + 1
+		let label = "capture/" + n.ToString() + ".bmp"
+		let path = unsafe ffi.ToCString(label)
+		let frame = unsafe ReadFrame()
+		let ok = unsafe WriteFrame(frame, path)
+		unsafe FreeFrame(frame)
+		unsafe ffi.Free(path as *ffi.CVoid)
+		if !ok {
+			Println("Frame export failed")
+			self.enabled = false
+			return
+		}
+		self.events.Push(t.ToString() + " frame " + n.ToString() + " " + room.ToString() + " " + walking.ToString())
+	}
+
+	pub fun Finish(self) {
+		if self.enabled {
+			_ = fs.WriteText("capture/track.txt", String.Join(self.events, "\n"))
+		}
+	}
+}

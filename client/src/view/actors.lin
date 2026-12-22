@@ -1,0 +1,183 @@
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_shared as play
+import std.strings
+
+fun Sprite(c: engine.Canvas, x: I64, y: I64, scale: I64, row: I64, frame: I64, facing: I64, tint: I64) {
+	let w = scale * 192 / 100
+	let h = scale * 128 / 100
+	c.Tile(c.actors, frame * 192, row * 128, 192 * facing, 128, x - w / 2, y - scale * 116 / 100, w, h, tint)
+}
+
+fun Skill(c: engine.Canvas, cam: Camera, x: I64, y: I64, action: I64, left: Bool, age: I64) {
+	if age < 0 || age > 350 || action < 1 { return }
+	let a = if left { 180 } else { 0 }
+	let opacity = math.MinI64(235, (350 - age) * 2)
+	if action == 1 || action == 2 {
+		let heavy = action == 2
+		let angle = math.MinI64(135, age * 3 / 5)
+		let begin = if left { a + 65 - angle } else { a - 178 + angle }
+		let r = cam.Size(if heavy { 66 } else { 47 })
+		let color = if heavy { 0xffa33f } else { 0x85e4f5 }
+		c.Arc(x, y, r + 3, 15, begin, begin + 103, engine.Alpha(color, opacity / 3))
+		c.Arc(x, y, r, 6, begin + 15, begin + 94, engine.Alpha(color, opacity))
+		c.Arc(x, y, r - 2, 3, begin + 24, begin + 88, engine.Alpha(0xfffada, opacity))
+		if heavy {
+			c.Arc(x, y, r - 13, 4, begin + 40, begin + 116, engine.Alpha(0xf07137, opacity))
+			c.Glow(x, y, 81, engine.Alpha(0xff8b37, opacity / 2))
+		}
+	} else if action == 3 {
+		for d in [0, 120, 240] {
+			let r = cam.Size(45 + age * 50 / 350)
+			c.Arc(x, y, r, 16, d + age, d + age + 95, engine.Alpha(0x21badd, opacity / 2))
+			c.Arc(x, y, r - 7, 5, d + age + 10, d + age + 105, engine.Alpha(0xd8ffff, opacity))
+			c.Arc(x, y, r - 23, 3, d + age + 39, d + age + 116, engine.Alpha(0x76e3e2, opacity))
+		}
+	}
+}
+
+fun Actor(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar) {
+	let me = a.raw.id == g.pid
+	let x = if me { c.w / 2 + engine.Round((a.x - cam.x) * cam.scale as F64 / 100.0) } else { cam.Wx((*a).X()) }
+	let y = if me { c.h / 2 + engine.Round((a.y - cam.y) * cam.scale as F64 / 100.0) } else { cam.Wy((*a).Y()) }
+	if x < -240 || y < -80 || x > c.w + 240 || y > c.h + 275 { return }
+	let id = a.raw.id
+	let player = a.raw.kind == 0
+	let boss = a.raw.kind == 9
+	let elite = !player && !boss && a.raw.maxHp > 290
+	let face = if boss { 1 } else { a.facing }
+	let row = if player {
+		(id - 10001) % 3
+	} else if boss {
+		6 + g.phase
+	} else {
+		2 + a.raw.kind
+	}
+	let t = g.now + id * 103
+	let age = g.now - a.swing
+	var frame = if player { t / 500 % 2 } else { t / 156 % 4 }
+	let scale = if elite {
+		cam.scale * 143 / 100
+	} else if boss {
+		cam.scale * 108 / 100
+	} else {
+		cam.scale
+	}
+	let radius = if boss {
+		44
+	} else if elite {
+		24
+	} else {
+		15
+	}
+	let shadow = cam.Size(radius)
+	unsafe engine.Ellipse(x as I32, y as I32, shadow as F32, (shadow / 4) as F32, engine.Ink(engine.Alpha(0x071d2b, 142)))
+	if a.raw.hp <= 0 {
+		c.Label("倒下", x, y - 30, 17, 0xffb4a0)
+		return
+	}
+	if me {
+		c.Arc(x, y, cam.Size(19), 2, 14, 166, engine.Alpha(0xa5fff1, 138))
+	}
+	if a.raw.shield > 0 {
+		c.Ring(x, y - cam.Size(17), cam.Size(26), 3, engine.Alpha(0x72ffe4, 185))
+		c.Dot(x, y - cam.Size(17), cam.Size(26), engine.Alpha(0x4bfcc0, 50))
+	}
+	if player {
+		if a.walking {
+			frame = 2 + t / 88 % 4
+		}
+		if age < 270 {
+			frame = 5 + math.MinI64(2, age / 90)
+		}
+		if me && g.predicted.boost > 0 || !me && a.raw.dash > 0 {
+			frame = 7
+			for i in [3, 2, 1] {
+				let off = cam.Size(i * 11)
+				let u = if me { engine.Round(g.predicted.dashX * off as F64) } else { off * face }
+				let v = if me { engine.Round(g.predicted.dashY * off as F64) } else { 0 }
+				Sprite(c, x - u, y - v, scale, row, frame, face, engine.Alpha(0x9ab8ff, 165 - i * 38))
+			}
+		}
+	} else if boss {
+		if g.explode > 0 {
+			frame = if g.explode - (*g).Clock() > 500 { 4 } else { 5 }
+		} else if age < 260 {
+			frame = 6 + age / 130
+		}
+		if g.phase == 2 {
+			c.Glow(x, y - cam.Size(35), cam.Size(87), engine.Alpha(0xff6439, 116 + Wave(t, 780, 41)))
+		}
+	} else if age < 180 {
+		frame = 6
+	}
+	let flash = a.flash > g.now
+	let u = if flash { x + Wave(g.now, 73, 5) } else { x }
+	Sprite(c, u, y, scale, row, frame, face, if flash { 0xffaa91 } else { engine.WHITE })
+	if flash {
+		c.Glow(x, y - cam.Size(if boss { 40 } else { 14 }), cam.Size(40), engine.Alpha(0xffceb2, 156))
+	}
+	if elite {
+		let v = y - cam.Size(49)
+		Star(c, x, v, 7, 0xffdc73)
+		Star(c, x - 11, v + 4, 3, 0xffdc73)
+		Star(c, x + 11, v + 4, 3, 0xffdc73)
+	}
+	if player {
+		Skill(c, cam, x, y - cam.Size(12), a.action, a.facing < 0, age)
+	}
+}
+
+pub fun MonsterName(kind: I64) -> String {
+	match kind {
+		1 => "芽灵"
+		2 => "焰灵"
+		3 => "夜蝠"
+		4 => "霜灵"
+		_ => "遗迹守卫"
+	}
+}
+
+fun Tag(c: engine.Canvas, cam: Camera, g: ^game.Session, a: ^game.Avatar) {
+	if a.raw.hp <= 0 || a.raw.kind == 9 { return }
+	let me = a.raw.id == g.pid
+	let player = a.raw.kind == 0
+	let elite = !player && a.raw.maxHp > 290
+	let x = cam.Wx((*a).X())
+	let y = cam.Wy((*a).Y()) - cam.Size(if player {
+		56
+	} else if elite {
+		69
+	} else {
+		49
+	})
+	let targeted = g.focus == a.raw.id || a.raw.target == g.pid
+	if x < -80 || x > c.w + 80 || y < -40 || y > c.h { return }
+	let color = if me {
+		0xfff0bf
+	} else if player {
+		0x7afbea
+	} else if elite {
+		0xffcf6a
+	} else {
+		0xffede0
+	}
+	var text = if player { play.PlayerName(a.raw.id) } else { MonsterName(a.raw.kind) }
+	if elite {
+		text = "精英 · " + text
+	}
+	if !player && !targeted && !elite && a.raw.hp == a.raw.maxHp && !c.Over(x - 43, y, 86, 111) {
+		return
+	}
+	c.Label(text, x, y, 18, color)
+	if !me {
+		let w = if elite { 84 } else { 62 }
+		c.Box(x - w / 2 - 2, y + 21, w + 4, 8, engine.Alpha(0x061520, 214))
+		c.Box(x - w / 2, y + 23, w * a.raw.hp / a.raw.maxHp, 4, if player { 0x7dea9f } else { 0xe75d4c })
+		if targeted {
+			c.Line(x - 5, y - 10, x, y - 5, 0xffcd6b)
+			c.Line(x + 5, y - 10, x, y - 5, 0xffcd6b)
+		}
+	}
+}

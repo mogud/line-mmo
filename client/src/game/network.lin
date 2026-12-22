@@ -1,0 +1,159 @@
+import line_mmo.protocol
+import mmo_client.net
+import mmo_shared as play
+import std.json
+import std.strings
+
+def Session {
+	pub fun Challenge(var self) {
+		if self.matching || self.loading || self.disconnected { return }
+		if self.finished == "" && !self.AtGate() {
+			self.marker = true
+			self.markerX = play.CENTER
+			self.markerY = play.CENTER
+			self.Alert("已标记遗迹入口   靠近石门按 F")
+			return
+		}
+		if self.party > 0 && self.leader != self.pid {
+			self.Alert("请等队长发起挑战")
+			return
+		}
+		if self.Dead() && self.finished == "" { return }
+		let n = if self.members.Len() > 0 { self.members.Len() } else { 1 }
+		if (*self.client).Call("act", protocol.CMD_MATCH_PVE_ENQUEUE, protocol.EncodeMatchPveEnqueue(n)) {
+			self.matching = true
+			self.waitingUntil = self.now + 8000
+		}
+	}
+
+	pub fun Return(var self) {
+		if self.disconnected || self.loading || self.matching { return }
+		if (*self.client).EnterWorld() {
+			self.loading = true
+			self.finished = ""
+			self.waitingUntil = self.now + 8000
+		}
+	}
+
+	fun Failed(var self, cause: String) {
+		self.disconnected = true
+		self.error = cause
+		self.loading = false
+		self.matching = false
+		self.Close()
+	}
+
+	fun Rejected(var self, m: net.Message) {
+		if m.scene {
+			if m.body.Contains("busy") || m.body.Contains("on-cooldown") || m.body.Contains("travelling") {
+				return
+			}
+			if m.body.Contains("out-of-range") {
+				self.Alert("距离太远了")
+				return
+			}
+			if m.body.Contains("monster-dead") || m.body.Contains("player-dead") { return }
+			self.Alert("当前无法使用这个动作")
+			return
+		}
+		if m.request == play.ENTER_WORLD || m.request == protocol.CMD_SELECT_CHARACTER || m.request == protocol.CMD_CREATE_CHARACTER {
+			self.Failed(m.body)
+			return
+		}
+		if m.request == protocol.CMD_MATCH_PVE_ENQUEUE {
+			self.matching = false
+			self.waitingUntil = 0
+			self.Alert("暂时无法进入遗迹   请检查队伍状态")
+			return
+		}
+		if m.request == protocol.CMD_PARTY_INVITE || m.request == protocol.CMD_PARTY_JOIN {
+			self.Alert("邀请已失效或对方已加入队伍")
+			return
+		}
+		self.Alert("操作未生效，请稍后重试")
+	}
+
+	fun Receive(var self, m: net.Message) {
+		if m.kind == "closed" {
+			self.Failed(m.body)
+			return
+		}
+		if m.kind == "err" {
+			self.Rejected(m)
+			return
+		}
+		if m.kind == "loading" {
+			self.loading = true
+			self.waitingUntil = self.now + 8000
+			return
+		}
+		if m.kind == "sealed" {
+			let lines = m.body.Split("\n")
+			self.finished = lines[0]
+			self.success = self.finished == "dungeon_cleared"
+			self.explode = 0
+			if self.success {
+				if let .Some(b) = self.people.Get(play.BOSS_ID) {
+					(*b).raw.hp = 0
+				}
+			}
+			if lines.Len() > 1 {
+				let result = *json.JsonValue.Parse(lines[1])
+				self.serverAt = protocol.OptInt(result, "elapsed", self.serverAt)
+				let scores = *result.Get("scores")
+				let entry = play.Numbers(*scores.Get(self.pid.ToString()))
+				if entry.Len() == 2 {
+					self.totalDamage = entry[0]
+					self.avoided = entry[1]
+				}
+			}
+			self.Cue(if self.success { "win" } else { "fail" })
+			self.Refresh()
+			return
+		}
+		if m.body == "" { return }
+		let obj = *json.JsonValue.Parse(m.body)
+		if m.scene {
+			if m.kind == "bound" || m.kind == play.SNAPSHOT {
+				self.Snapshot(m.id, m.kind == "bound", obj)
+			} else {
+				self.Event(m.kind, obj)
+			}
+		} else if m.kind == "ok" {
+			self.Profile(m.request, obj)
+		} else if m.kind == protocol.PUSH_PARTY_UPDATE {
+			self.PartyUpdate(obj)
+		} else if m.kind == play.REWARD {
+			self.Reward(obj)
+		} else if m.kind == protocol.PUSH_CHAT_WORLD {
+			self.chat = protocol.OptStr(obj, "fromName", "旅人") + "   " + protocol.OptStr(obj, "message", "")
+			self.chatUntil = self.now + 6300
+		}
+	}
+
+	pub fun Pump(var self, now: I64) {
+		self.now = now
+		if self.disconnected { return }
+		if self.joinedAt == 0 {
+			self.joinedAt = now
+			self.waitingUntil = now + 10000
+		}
+		(*self.client).Heartbeat(now)
+		var count = 0
+		for count < 256 && !self.disconnected {
+			let packet = match (*self.client).Poll() {
+				.Some(msg) => msg
+				_ => break
+			}
+			self.Receive(packet)
+			count += 1
+		}
+		if self.disconnected { return }
+		if self.waitingUntil > 0 && now > self.waitingUntil {
+			self.Failed("timeout")
+		}
+		if self.Active() && now - self.lastFrame > 6500 {
+			self.Failed("stall")
+		}
+	}
+}

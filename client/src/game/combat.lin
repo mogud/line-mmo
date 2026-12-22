@@ -1,0 +1,180 @@
+import core.math
+import line_mmo.protocol
+import mmo_shared as play
+import std.json
+import std.strings
+
+def Session {
+	// Holding primary attack opportunistically targets nearby enemies. A
+	// player under the pointer can instead receive a deliberately aimed heal.
+	pub fun Cast(var self, skill: I64, aim: I64, pressed: Bool) -> Bool {
+		if !self.Ready() || skill < 1 || skill > 4 || self.Cool(skill) > 0 || self.now < self.lockUntil {
+			return false
+		}
+		var target = if skill == 4 { self.pid } else { self.Closest(false, Reach(skill)) }
+		if let .Some(a) = self.people.Get(aim) {
+			if a.raw.hp > 0 && a.raw.room == self.scene && a.raw.kind == 0 == (skill == 4) {
+				if play.DistSq(self.me.raw.x, self.me.raw.y, a.raw.x, a.raw.y) <= Reach(skill) * Reach(skill) {
+					target = aim
+				} else if skill == 4 {
+					if pressed {
+						self.Alert("靠近队友后再施放")
+					}
+					return false
+				}
+			}
+		}
+		if target == 0 {
+			if pressed {
+				self.Alert("靠近目标后再出招")
+			}
+			return false
+		}
+		if !(*self.client).Input(play.Cast(skill, target)) { return false }
+		if let .Some(a) = self.people.Get(target) {
+			if a.raw.x != self.me.raw.x {
+				(*self.me).facing = if a.raw.x >= self.me.raw.x { 1 } else { -1 }
+			}
+		}
+		if skill != 4 {
+			self.focus = target
+		}
+		self.lastSkill = skill
+		self.skillAt = self.now
+		self.cooldown[skill - 1] = self.now + Recovery(skill)
+		self.lockUntil = self.now + (if skill == 1 { 335 } else { 443 })
+		(*self.me).action = skill
+		(*self.me).swing = self.now
+		self.Cue(match skill {
+			1 => "slash"
+			2 => "heavy"
+			3 => "whirl"
+			_ => "heal"
+		})
+		true
+	}
+
+	pub fun Respawn(var self) {
+		if self.Active() && self.World() && self.Dead() {
+			_ = (*self.client).Input("{\"op\":\"respawn\"}")
+		}
+	}
+
+	fun Warning(var self, obj: json.JsonValue) {
+		let deadline = protocol.OptInt(obj, "explodeAtMs", 0)
+		if deadline != self.explode && deadline > 0 {
+			self.Cue("warning")
+		}
+		self.explode = deadline
+		self.cx = protocol.OptInt(obj, "cx", 0)
+		self.cy = protocol.OptInt(obj, "cy", 0)
+		self.radius = protocol.OptInt(obj, "radius", 0)
+	}
+
+	fun Combat(var self, obj: json.JsonValue, source: I64, target: I64) {
+		if target == 0 { return }
+		let a = match self.people.Get(target) {
+			.Some(v) => v
+			_ => return
+		}
+		let hp = protocol.OptInt(obj, "targetHp", protocol.OptInt(obj, "bossHp", a.raw.hp))
+		let damage = protocol.OptInt(obj, "dmg", 0)
+		let heal = protocol.OptInt(obj, "healed", -1)
+		let blocked = protocol.OptInt(obj, "absorbed", 0)
+		let crit = match *obj.Get("crit") {
+			.Bool(b) => b
+			_ => false
+		}
+		let x = (*a).X()
+		let y = (*a).Y()
+		(*a).raw.hp = hp
+		if source == self.pid {
+			self.totalDamage += damage
+		}
+		if heal >= 0 {
+			(*a).raw.shield = protocol.OptInt(obj, "shieldHp", 0)
+			self.Place("heal", x, y, heal, 1050)
+			return
+		}
+		if blocked > 0 {
+			(*a).raw.shield = math.MaxI64(0, a.raw.shield - blocked)
+			self.Place("absorb", x - 16, y - 6, blocked, 710)
+			if a.raw.shield == 0 && self.pid == target {
+				self.Cue("break")
+			}
+		}
+		if damage <= 0 { return }
+		(*a).flash = self.now + 110
+		if a.raw.kind == 0 {
+			self.Place("hurt", x, y, damage, 740)
+			if self.pid == target {
+				self.lastHit = self.now
+				self.shake = self.now + 86
+				self.Cue("hurt")
+			}
+			if let .Some(mob) = self.people.Get(source) {
+				if mob.raw.kind != 0 {
+					(*mob).swing = self.now
+					(*mob).facing = if mob.raw.x < x { 1 } else { -1 }
+				}
+			}
+		} else {
+			self.Place(if crit { "crit" } else { "hit" }, x, y - (if a.raw.kind == 9 { 22 } else { 0 }), damage, 680)
+			if source == self.pid {
+				self.Cue("impact")
+				if self.lastSkill == 2 && self.now - self.skillAt < 160 {
+					self.shake = self.now + 82
+				}
+			}
+		}
+	}
+
+	fun Event(var self, kind: String, obj: json.JsonValue) {
+		let op = protocol.OptStr(obj, "op", kind)
+		if op == "combat_event" {
+			self.Combat(obj, protocol.OptInt(obj, "actorId", 0), protocol.OptInt(obj, "targetId", 0))
+		} else if op == "boss_state" {
+			self.Combat(obj, protocol.OptInt(obj, "attackerId", 0), play.BOSS_ID)
+		} else if op == "boss_aoe_warn" {
+			self.Warning(obj)
+		} else if op == "boss_phase" {
+			self.phase = 2
+			self.Alert("守卫狂怒   留意第二次落锤")
+			self.Cue("phase")
+			self.Place("phase", play.BOSS_X, play.BOSS_Y, 0, 870)
+		} else if op == "boss_aoe_hit" {
+			self.explode = 0
+			self.shake = self.now + 165
+			self.Place("slam", protocol.OptInt(obj, "cx", self.cx), protocol.OptInt(obj, "cy", self.cy), protocol.OptInt(obj, "radius", 90), 560)
+			var gotHit = false
+			for pid in play.Numbers(*obj.Get("hits")) {
+				if pid == self.pid {
+					gotHit = true
+				}
+			}
+			if !gotHit && !self.Dead() {
+				self.avoided += 1
+				self.Place("dodge", self.X(), self.Y(), 0, 650)
+			}
+			self.Cue("slam")
+		} else if op == "monster_dead" {
+			let id = protocol.OptInt(obj, "monsterId", 0)
+			if let .Some(mob) = self.people.Get(id) {
+				(*mob).raw.hp = 0
+				self.Place("defeat", mob.raw.x, mob.raw.y, mob.raw.kind, 550)
+			}
+		} else if op == "player_dead" {
+			if let .Some(a) = self.people.Get(protocol.OptInt(obj, "playerId", 0)) {
+				(*a).raw.hp = 0
+				if a.raw.id == self.pid {
+					self.Cue("fail")
+				}
+			}
+		} else if op == "player_respawn" {
+			if protocol.OptInt(obj, "playerId", 0) == self.pid {
+				self.Cue("enter")
+				self.Alert("已在营地复活")
+			}
+		}
+	}
+}

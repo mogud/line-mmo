@@ -1,0 +1,36 @@
+//! Play session constants and wire names. The regular stress profile stays untouched.
+
+pub const PLAY_VERSION: String = "ruins-1"
+pub const PLAY_PORT: I64 = 17410
+pub const ENTER_WORLD: String = "play.enter"
+pub const SNAPSHOT: String = "play.snapshot"
+pub const CROSSING: String = "play.crossing"
+pub const CROSS_ACK: String = "{\"op\":\"cross\"}"
+pub const REWARD: String = "push.play.reward"
+pub const START_X: I64 = 2859
+pub const START_Y: I64 = 2897
+pub const CENTER: I64 = 3000
+pub const WORLD_SIZE: I64 = 6000
+pub const GATE_RADIUS: I64 = 98
+pub const BOSS_ID: I64 = 9001
+pub const BOSS_X: I64 = 250
+pub const BOSS_Y: I64 = 230
+pub const STEP_MS: I64 = 20
+pub const SNAPSHOT_MS: I64 = 80
+pub const DASH_CD: I64 = 1650
+pub const DASH_RANGE: I64 = 112
+pub const WALK_SPEED: I64 = 176
+
+pub fun Zone(x: I64, y: I64) -> I64 {
+	1001 + (if x >= CENTER { 1 } else { 0 }) + (if y >= CENTER { 2 } else { 0 })
+}
+
+pub fun DistSq(x: I64, y: I64, ox: I64, oy: I64) -> I64 {
+	let dx = x - ox
+	let dy = y - oy
+	dx * dx + dy * dy
+}
+
+pub fun AtGate(x: I64, y: I64) -> Bool {
+	DistSq(x, y, CENTER, CENTER) <= GATE_RADIUS * GATE_RADIUS
+}

@@ -1,0 +1,115 @@
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_shared as play
+import std.strings
+
+fun Warning(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	if g.explode <= 0 || g.radius <= 0 { return }
+	let x = cam.Wx(g.cx)
+	let y = cam.Wy(g.cy)
+	let r = cam.Size(g.radius)
+	let left = math.ClampI64(g.explode - (*g).Clock(), 0, g.windup)
+	let passed = (g.windup - left) * r / g.windup
+	c.Dot(x, y, r, engine.Alpha(0xe94631, 72 + passed * 39 / r))
+	c.Ring(x, y, r, 6, 0xba3527)
+	c.Ring(x, y, r - 3, 3, 0xffda77)
+	c.Ring(x, y, r - passed, 4, engine.Alpha(0xfff1ba, 221))
+	c.Glow(x, y, r, engine.Alpha(0xf5532d, 115))
+	for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+		let a = i * 100
+		let u = Wave(a, 1600, r)
+		let v = Wave(a + 400, 1600, r)
+		c.Line(x + u, y + v, x + u * 9 / 10, y + v * 9 / 10, 0xffb760)
+	}
+	c.Box(x - 12, y - 1, 24, 3, 0xffe197)
+	c.Box(x - 1, y - 12, 3, 24, 0xffe197)
+}
+
+fun Effects(c: engine.Canvas, cam: Camera, g: ^game.Session) {
+	for e in g.effects {
+		let x = cam.Wx(e.x)
+		let y = cam.Wy(e.y)
+		let age = g.now - e.at
+		let f = age * 100 / e.duration
+		let alpha = math.MinI64(255, (100 - f) * 7)
+		let k = e.kind
+		if k == "move" {
+			c.Ring(x, y, 12 + f / 4, 3, engine.Alpha(0xffe39d, alpha))
+			continue
+		}
+		if k == "dash" {
+			c.Ring(x, y - 31, 26 + f / 3, 3, engine.Alpha(0x9fb5ff, alpha / 2))
+			continue
+		}
+		if k == "slam" || k == "phase" || k == "beacon" {
+			let r = if k == "slam" { cam.Size(e.amount) } else { cam.Size(94) }
+			let color = if k == "beacon" { Hue(e.amount) } else { 0xff8d42 }
+			c.Ring(x, y, r / 2 + r * f / 160, 9, engine.Alpha(color, 205 - f * 2))
+			c.Ring(x, y, r / 2 + r * f / 190, 4, engine.Alpha(0xfff5ce, 210 - f * 2))
+			c.Glow(x, y, r, engine.Alpha(color, 255 - f * 2))
+			for m in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+				let u = x + Wave(m * 137, 1600, r * f / 110)
+				let v = y + Wave(m * 137 + 400, 1600, r * f / 110) - f * (100 - f) / 38
+				c.Box(u, v, 6, 6, engine.Alpha(color, alpha))
+			}
+			continue
+		}
+		if k == "defeat" {
+			c.Glow(x, y - 20, 68, engine.Alpha(0xffd575, 206 - f * 2))
+			c.Icon(10 + e.amount - 1, x - 15, y - 32 - f * (160 - f) / 160, 30)
+			continue
+		}
+		var color = 0xffe69c
+		var label = e.amount.ToString()
+		var size = 27
+		var dx = 15 + Wave(e.at, 900, 15)
+		var dy = cam.Size(39) + f * 4 / 5
+		if k == "heal" {
+			color = 0x87ffab
+			label = if e.amount == 0 { "护盾" } else { "+" + label }
+			c.Ring(x, y - 28, 42 + f / 2, 3, engine.Alpha(color, 191 - f))
+			c.Glow(x, y - 32, 94, engine.Alpha(color, 159 - f))
+			for d in [1, 2, 3, 4, 5] {
+				Star(c, x + Wave(d * 119, 600, 39), y - 19 - f + d * 3, 5, engine.Alpha(color, alpha))
+			}
+		} else if k == "dodge" {
+			color = 0x9fffd5
+			label = "已闪避"
+			size = 21
+			dx = 0
+		} else if k == "hurt" {
+			color = 0xff826d
+			label = "-" + label
+			dx = -dx - 22
+		} else if k == "absorb" {
+			color = 0x8fe4ff
+			label = "吸收 " + label
+			size = 20
+			dy += 28
+		} else {
+			if (*g).Instance() {
+				dx = if (*g).X() >= play.BOSS_X { -83 - Wave(e.at, 920, 23) } else { 89 + Wave(e.at, 920, 23) }
+				dy = cam.Size(28) + f
+			}
+			if k == "crit" {
+				color = 0xffb451
+				size = 36
+				label = label + "!"
+			}
+			if age < 180 {
+				let v = y - cam.Size(17)
+				Star(c, x, v, 21 - age / 11, engine.Alpha(0xffffae, alpha))
+				for m in [0, 1, 2, 3, 4, 5, 6, 7] {
+					let spark = age / 4 + 8
+					let u = Wave(m * 100, 800, spark)
+					let w = Wave(m * 100 + 200, 800, spark)
+					c.Line(x + u, y - 28 + w, x + u * 3 / 2, y - 28 + w * 3 / 2, 0xffe5a2)
+				}
+			}
+		}
+		let u = x + dx - c.Measure(label, size) / 2
+		c.Text(label, u + 1, y - dy + 2, size, engine.Alpha(0x15212c, alpha))
+		c.Text(label, u, y - dy, size, engine.Alpha(color, alpha))
+	}
+}

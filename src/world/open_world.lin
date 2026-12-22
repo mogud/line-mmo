@@ -11,6 +11,7 @@
 //! - Server-authoritative 4-skill ARPG combat + `bleedSourceRealm` attribution + `onZoneEnter` hook
 
 import line.core
+import mmo_shared as play
 import std.strings
 
 pub const ZONE_NW_ROOM_ID: I64 = 1001
@@ -77,6 +78,7 @@ pub struct NeighborZoneLink {
 
 /// Configuration for a single seamless open-world zone.
 pub struct OpenWorldZoneConfig {
+	pub field: ?PlayField = .None
 	pub roomId: I64
 	pub minX: I64
 	pub maxX: I64
@@ -104,6 +106,7 @@ struct PendingEntry {
 }
 
 struct ZonePlayer {
+	drive: ^Drive
 	playerId: I64
 	realmId: I64
 	x: I64
@@ -253,7 +256,12 @@ def OpenWorldZone {
 		let players: Map[I64, ZonePlayer] = [:]
 		let ghosts: Map[I64, GhostEntity] = [:]
 		let monsters: Map[I64, LiveMonster] = [:]
-		for m in self.cfg.monsters {
+		let playable = match self.cfg.field {
+			.Some(_) => true
+			.None => false
+		}
+		let spawns = if playable { PlaySpawns(self.cfg.roomId) } else { self.cfg.monsters }
+		for m in spawns {
 			let atk = if m.atk > 0 { m.atk } else { 22 }
 			let defVal = if m.defense >= 0 { m.defense } else { 5 }
 			var mCfg = m
@@ -417,7 +425,7 @@ def OpenWorldZone {
 			var bestThreat: I64 = -1
 			for tid in m.threat.Keys() {
 				if let .Some(p) = players.Get(tid) {
-					if p.hp > 0 {
+					if p.hp > 0 && !(*p.drive).transit {
 						let th = m.threat.Get(tid) ?? 0
 						if th > bestThreat {
 							bestThreat = th
@@ -427,6 +435,102 @@ def OpenWorldZone {
 				}
 			}
 			bestPid
+		}
+
+		let nextFrame = box 0
+		let transfers: Map[I64, () -> Unit] = [:]
+		let retryAt: Map[I64, I64] = [:]
+		let failedMoves = Channel[I64].New(64)
+		let endX = if playable { play.WORLD_SIZE } else { WORLD_MAX_X }
+		let endY = if playable { play.WORLD_SIZE } else { WORLD_MAX_Y }
+		let movePlayer: (I64, ZonePlayer, Point2D) -> ?String = (pid, zp, target) => {
+			var nx = target.x
+			var ny = target.y
+			if nx < WORLD_MIN_X {
+				nx = WORLD_MIN_X
+			}
+			if nx >= endX {
+				nx = endX - 1
+			}
+			if ny < WORLD_MIN_Y {
+				ny = WORLD_MIN_Y
+			}
+			if ny >= endY {
+				ny = endY - 1
+			}
+
+			let outHysteresis = nx < self.cfg.minX - HYSTERESIS_MARGIN || nx >= self.cfg.maxX + HYSTERESIS_MARGIN || ny < self.cfg.minY - HYSTERESIS_MARGIN || ny >= self.cfg.maxY + HYSTERESIS_MARGIN
+			if outHysteresis {
+				let nbs = snapshotNeighbors()
+				var targetNb = Option[NeighborZoneLink].None
+				for nb in nbs {
+					if PointInNeighbor(nb, nx, ny) {
+						targetNb = .Some(nb)
+						break
+					}
+				}
+				if let .Some(nb) = targetNb {
+					let targetX = nx
+					let targetY = ny
+					let targetRealm = zp.realmId
+					let carryHp = zp.hp
+					let carryStats = zp.stats
+					if let .Some(field) = self.cfg.field {
+						(*zp.drive).transit = true
+						field.Carry(zp, nb.roomId, *nowMs)
+					}
+					let issueFn = self.cfg.issueHandoffTicket
+					let handoffFn = self.cfg.handoffFn
+					let failures = failedMoves
+					let transfer = () => {
+						match issueFn(nb.roomId, pid, nb.hostAddr) {
+							.Ok(nextTok) => {
+								nb.prepareEntry(pid, targetRealm, targetX, targetY, carryHp, carryStats)
+								if !handoffFn(pid, nb.hostAddr, nb.roomId, nextTok) {
+									_ = failures.TrySend(pid)
+								}
+							}
+							.Err(_) => {
+								_ = failures.TrySend(pid)
+							}
+						}
+					}
+					if playable {
+						transfers.Set(pid, transfer)
+						retryAt.Set(pid, *nowMs + 500)
+						self.cfg.pushFn([pid], play.CROSSING, "")
+					} else {
+						_ = spawn { transfer() }
+					}
+					return .None
+				}
+			}
+
+			var updated = zp
+			updated.x = nx
+			updated.y = ny
+			updated.mirroredTo = syncGhostMirrors(updated)
+			players.Set(pid, updated)
+
+			let diff = (*aoi).Move(pid, nx, ny)
+			let realLeft = filterRealPlayers(diff.left)
+			if realLeft.Len() > 0 {
+				let leaveBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + "}"
+				self.cfg.pushFn(realLeft, "aoi_leave", leaveBody)
+			}
+			let realEntered = filterRealPlayers(diff.entered)
+			if realEntered.Len() > 0 {
+				let enterBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + nx.ToString() + ",\"y\":" + ny.ToString() + ",\"hp\":" + updated.hp.ToString() + "}"
+				self.cfg.pushFn(realEntered, "aoi_enter", enterBody)
+			}
+			let realStay = filterRealPlayers(diff.stay)
+			if realStay.Len() > 0 {
+				let moveBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + nx.ToString() + ",\"y\":" + ny.ToString() + "}"
+				self.cfg.pushFn(realStay, "aoi_move", moveBody)
+			}
+			if playable { return .None }
+			let rep = "{\"op\":\"move\",\"zone\":" + self.cfg.roomId.ToString() + ",\"x\":" + nx.ToString() + ",\"y\":" + ny.ToString() + ",\"entered\":" + EncodeIntListJson(diff.entered) + ",\"left\":" + EncodeIntListJson(diff.left) + "}"
+			.Some(rep)
 		}
 
 		let hooks = core.RoomHooks{
@@ -454,6 +558,7 @@ def OpenWorldZone {
 					_ = ghosts.Delete(pid)
 				}
 				var zp = ZonePlayer{
+					drive: Drive.New(entry.x, entry.y)
 					playerId: pid
 					realmId: entry.realmId
 					x: entry.x
@@ -462,6 +567,9 @@ def OpenWorldZone {
 					stats: entry.stats
 					effects: box StatusEffects.New()
 					mirroredTo: []
+				}
+				if let .Some(field) = self.cfg.field {
+					field.Restore(pid, self.cfg.roomId, *nowMs, zp.drive, zp.effects)
 				}
 				zp.mirroredTo = syncGhostMirrors(zp)
 				players.Set(pid, zp)
@@ -477,17 +585,32 @@ def OpenWorldZone {
 					let zid = self.cfg.roomId
 					_ = spawn { onEnter(rid, pid, zid) }
 				}
+				if let .Some(field) = self.cfg.field {
+					field.Publish(self.cfg.roomId, players, monsters)
+					let rows = field.Nearby(pid, self.cfg.roomId, zp.x, zp.y)
+					return .Ok((*zp.drive).Snapshot(*nowMs, zp.effects, rows, ""))
+				}
 				let visibleNeighbors = (*aoi).Neighbors(pid)
 				let snap = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + entry.x.ToString() + ",\"y\":" + entry.y.ToString() + ",\"hp\":" + entry.hp.ToString() + ",\"maxHp\":" + entry.stats.maxHp.ToString() + ",\"atk\":" + entry.stats.atk.ToString() + ",\"neighbors\":" + EncodeIntListJson(visibleNeighbors) + "}"
 				.Ok(snap)
 			}
-			onInput: (pid, _, payload) => {
+			onInput: (pid, seq, payload) => {
 				drainGhostOps()
-				let inp = try ParseSceneInput(payload)
 				let zp = match players.Get(pid) {
 					.Some(p) => p
 					.None => return .Err(core.Error.Rejected("not-in-zone", "player not in zone"))
 				}
+				if playable && (*zp.drive).transit {
+					if payload == play.CROSS_ACK {
+						if let .Some(start) = transfers.Get(pid) {
+							_ = transfers.Delete(pid)
+							_ = retryAt.Delete(pid)
+							_ = spawn { start() }
+						}
+					}
+					return .Ok(.None)
+				}
+				let inp = try ParsePlayerInput(payload, playable)
 				let curNow = *nowMs
 
 				if inp.op == "respawn" {
@@ -497,6 +620,11 @@ def OpenWorldZone {
 					var revived = zp
 					revived.x = self.cfg.minX + 50
 					revived.y = self.cfg.minY + 50
+					if playable {
+						revived.x = if self.cfg.minX == 0 { play.CENTER - 46 } else { play.CENTER + 46 }
+						revived.y = if self.cfg.minY == 0 { play.CENTER - 46 } else { play.CENTER + 46 }
+						revived.drive = Drive.New(revived.x, revived.y)
+					}
 					revived.hp = revived.stats.maxHp
 					(*revived.effects).ClearAll()
 					revived.mirroredTo = syncGhostMirrors(revived)
@@ -531,79 +659,13 @@ def OpenWorldZone {
 					return .Err(core.Error.Rejected("stunned", "player is stunned"))
 				}
 
+				if playable {
+					try (*zp.drive).Input(inp, curNow, seq)
+					if inp.op == "walk" || inp.op == "dash" { return .Ok(.None) }
+				}
 				if inp.op == "move" {
 					let maxStep = if zp.stats.moveSpeed > 0 { zp.stats.moveSpeed * 2 } else { 160 }
-					let clamped = ClampMoveStep(zp.x, zp.y, inp.x, inp.y, maxStep)
-					var nx = clamped.x
-					var ny = clamped.y
-					if nx < WORLD_MIN_X {
-						nx = WORLD_MIN_X
-					}
-					if nx >= WORLD_MAX_X {
-						nx = WORLD_MAX_X - 1
-					}
-					if ny < WORLD_MIN_Y {
-						ny = WORLD_MIN_Y
-					}
-					if ny >= WORLD_MAX_Y {
-						ny = WORLD_MAX_Y - 1
-					}
-
-					let outHysteresis = nx < self.cfg.minX - HYSTERESIS_MARGIN || nx >= self.cfg.maxX + HYSTERESIS_MARGIN || ny < self.cfg.minY - HYSTERESIS_MARGIN || ny >= self.cfg.maxY + HYSTERESIS_MARGIN
-					if outHysteresis {
-						let nbs = snapshotNeighbors()
-						var targetNb = Option[NeighborZoneLink].None
-						for nb in nbs {
-							if PointInNeighbor(nb, nx, ny) {
-								targetNb = .Some(nb)
-								break
-							}
-						}
-						if let .Some(nb) = targetNb {
-							let targetX = nx
-							let targetY = ny
-							let targetRealm = zp.realmId
-							let carryHp = zp.hp
-							let carryStats = zp.stats
-							let issueFn = self.cfg.issueHandoffTicket
-							let handoffFn = self.cfg.handoffFn
-							_ = spawn {
-								match issueFn(nb.roomId, pid, nb.hostAddr) {
-									.Ok(nextTok) => {
-										nb.prepareEntry(pid, targetRealm, targetX, targetY, carryHp, carryStats)
-										_ = handoffFn(pid, nb.hostAddr, nb.roomId, nextTok)
-									}
-									.Err(_) => {}
-								}
-							}
-							return .Ok(.None)
-						}
-					}
-
-					var updated = zp
-					updated.x = nx
-					updated.y = ny
-					updated.mirroredTo = syncGhostMirrors(updated)
-					players.Set(pid, updated)
-
-					let diff = (*aoi).Move(pid, nx, ny)
-					let realLeft = filterRealPlayers(diff.left)
-					if realLeft.Len() > 0 {
-						let leaveBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + "}"
-						self.cfg.pushFn(realLeft, "aoi_leave", leaveBody)
-					}
-					let realEntered = filterRealPlayers(diff.entered)
-					if realEntered.Len() > 0 {
-						let enterBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + nx.ToString() + ",\"y\":" + ny.ToString() + ",\"hp\":" + updated.hp.ToString() + "}"
-						self.cfg.pushFn(realEntered, "aoi_enter", enterBody)
-					}
-					let realStay = filterRealPlayers(diff.stay)
-					if realStay.Len() > 0 {
-						let moveBody = "{\"zone\":" + self.cfg.roomId.ToString() + ",\"playerId\":" + pid.ToString() + ",\"x\":" + nx.ToString() + ",\"y\":" + ny.ToString() + "}"
-						self.cfg.pushFn(realStay, "aoi_move", moveBody)
-					}
-					let rep = "{\"op\":\"move\",\"zone\":" + self.cfg.roomId.ToString() + ",\"x\":" + nx.ToString() + ",\"y\":" + ny.ToString() + ",\"entered\":" + EncodeIntListJson(diff.entered) + ",\"left\":" + EncodeIntListJson(diff.left) + "}"
-					return .Ok(.Some(rep))
+					return .Ok(movePlayer(pid, zp, ClampMoveStep(zp.x, zp.y, inp.x, inp.y, maxStep)))
 				}
 
 				let spec = match LookupSkill(inp.skillId) {
@@ -636,6 +698,9 @@ def OpenWorldZone {
 					(*targetP.effects).ApplyShield(shieldAmt, curNow + spec.shieldDurationMs)
 					players.Set(targetPid, targetP)
 					(*zp.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+					if playable {
+						(*zp.drive).Cast(spec.id, curNow)
+					}
 
 					let evBody = EncodeHealEvent(pid, targetPid, spec.id, targetP.hp - prevHp, (*targetP.effects).shieldHp, targetP.hp)
 					let neighbors = filterRealPlayers((*aoi).Neighbors(pid))
@@ -647,6 +712,9 @@ def OpenWorldZone {
 
 				if spec.isAoe {
 					(*zp.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+					if playable {
+						(*zp.drive).Cast(spec.id, curNow)
+					}
 					let hitIds: List[I64] = []
 					var totalDmg: I64 = 0
 					for mid in monsters.Keys() {
@@ -693,6 +761,9 @@ def OpenWorldZone {
 					return .Err(core.Error.Rejected("out-of-range", "monster out of skill range"))
 				}
 				(*zp.effects).SetCooldown(spec.id, curNow + spec.cooldownMs)
+				if playable {
+					(*zp.drive).Cast(spec.id, curNow)
+				}
 				*rngSeed += 1
 				let calc = ComputeSkillDamage(zp.stats.atk, spec.atkPct, lm.cfg.defense, zp.stats.critRatePct, *rngSeed)
 				let out = ApplyDamage(lm.hp, lm.effects, calc.amount, calc.crit, curNow)
@@ -737,13 +808,45 @@ def OpenWorldZone {
 				let deltaMs = if elapsedMs > prevNow { elapsedMs - prevNow } else { self.cfg.tickMs }
 
 				drainGhostOps()
+				if playable {
+					for true {
+						match failedMoves.TryRecv() {
+							.Ok(pid) => {
+								if let .Some(p) = players.Get(pid) {
+									(*p.drive).transit = false
+									(*p.drive).motion = play.Motion.Spawn(p.x, p.y)
+									self.cfg.pushFn([pid], "play.resume", "")
+								}
+							}
+							_ => break
+						}
+					}
+				}
 
 				for pid in players.Keys() {
 					if let .Some(p) = players.Get(pid) {
 						if p.hp <= 0 { continue }
+						if playable {
+							if (*p.drive).transit {
+								if let .Some(retry) = retryAt.Get(pid) {
+									if elapsedMs >= retry {
+										self.cfg.pushFn([pid], play.CROSSING, "")
+										retryAt.Set(pid, elapsedMs + 500)
+									}
+								}
+								continue
+							}
+							(*p.drive).motion.Step(deltaMs, false)
+							let nx = (*p.drive).motion.X()
+							let ny = (*p.drive).motion.Y()
+							if nx != p.x || ny != p.y {
+								_ = movePlayer(pid, p, Point2D{ x: nx; y: ny })
+								if (*p.drive).transit { continue }
+							}
+						}
 						let te = TickEffects(p.hp, p.effects, elapsedMs)
 						if te.bleedTicked {
-							var up = p
+							var up = players.Get(pid) ?? p
 							up.hp = te.remainingHp
 							players.Set(pid, up)
 							if te.killed {
@@ -816,7 +919,7 @@ def OpenWorldZone {
 							var closestDistSq: I64 = MONSTER_AGGRO_RADIUS * MONSTER_AGGRO_RADIUS + 1
 							for pid in near {
 								if let .Some(p) = players.Get(pid) {
-									if p.hp <= 0 { continue }
+									if p.hp <= 0 || (*p.drive).transit { continue }
 									let dsq = DistSq(m.x, m.y, p.x, p.y)
 									if dsq <= MONSTER_AGGRO_RADIUS * MONSTER_AGGRO_RADIUS && dsq < closestDistSq {
 										closestDistSq = dsq
@@ -889,15 +992,32 @@ def OpenWorldZone {
 							}
 						} else {
 							let nextPt = StepToward(m.x, m.y, targetP.x, targetP.y, moveStep)
-							m.x = nextPt.x
-							m.y = nextPt.y
+							if playable && (nextPt.x < self.cfg.minX + 60 || nextPt.y < self.cfg.minY + 60 || nextPt.x > self.cfg.maxX - 60 || nextPt.y > self.cfg.maxY - 60) {
+								m.aiState = AI_LEASH
+							} else {
+								m.x = nextPt.x
+								m.y = nextPt.y
+							}
 						}
 						monsters.Set(mid, m)
+					}
+				}
+				if let .Some(field) = self.cfg.field {
+					if elapsedMs >= *nextFrame {
+						*nextFrame = elapsedMs + play.SNAPSHOT_MS
+						field.Publish(self.cfg.roomId, players, monsters)
+						for p in players.Values() {
+							if (*p.drive).transit { continue }
+							let rows = field.Nearby(p.playerId, self.cfg.roomId, p.x, p.y)
+							self.cfg.pushFn([p.playerId], play.SNAPSHOT, (*p.drive).Snapshot(elapsedMs, p.effects, rows, ""))
+						}
 					}
 				}
 				.None
 			}
 			onLeave: (pid) => {
+				_ = transfers.Delete(pid)
+				_ = retryAt.Delete(pid)
 				if let .Some(zp) = players.Get(pid) {
 					clearGhostMirrors(pid, zp.mirroredTo)
 					_ = players.Delete(pid)

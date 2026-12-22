@@ -1,0 +1,71 @@
+//! Raylib audio is optional. All resources are unloaded before device shutdown.
+
+import raylib
+
+@Extern("StopMusicStream", lib: "raylib")
+unsafe fun StopSong(song: raylib.Music)
+
+pub struct Mixer {
+	device: raylib.Audio
+	rl: raylib.Raylib
+	fx: Map[String, raylib.Sound]
+	music: List[raylib.Music]
+	current: I64 = -1
+	nextStep: I64 = 0
+}
+
+def Mixer {
+	pub fun Load(rl: raylib.Raylib) -> Mixer {
+		let device = rl.OpenAudio()
+		let mixer = Mixer{
+			rl: rl
+			device: device
+			fx: [:]
+			music: []
+		}
+		if device.IsReady() {
+			unsafe MasterVolume(0.64)
+			for name in ["ui", "impact", "hurt", "step", "dash", "slash", "heavy", "whirl", "heal", "enter", "phase", "warning", "slam", "fail", "break", "loot", "win"] {
+				mixer.fx.Set(name, rl.LoadSound("assets/" + name + ".wav"))
+			}
+			mixer.music.Push(rl.LoadMusicStream("assets/meadow.wav"))
+			mixer.music.Push(rl.LoadMusicStream("assets/citadel.wav"))
+		}
+		mixer
+	}
+
+	pub fun Update(var self, sounds: List[String], now: I64, instance: Bool, walking: Bool) {
+		if self.music.Len() == 0 { return }
+		let track = if instance { 1 } else { 0 }
+		if self.current != track {
+			if self.current >= 0 {
+				unsafe StopSong(self.music[self.current])
+			}
+			self.current = track
+			self.rl.PlayMusicStream(self.music[self.current])
+		}
+		self.rl.UpdateMusicStream(self.music[self.current])
+		if walking && now >= self.nextStep {
+			if let .Some(step) = self.fx.Get("step") {
+				self.rl.PlaySound(step)
+			}
+			self.nextStep = now + 241
+		}
+		for id in sounds {
+			if let .Some(sound) = self.fx.Get(id) {
+				self.rl.PlaySound(sound)
+			}
+		}
+	}
+
+	pub fun Close(self) {
+		if !self.device.IsReady() { return }
+		for s in self.fx.Values() {
+			self.rl.UnloadSound(s)
+		}
+		for song in self.music {
+			self.rl.UnloadMusicStream(song)
+		}
+		self.device.Close()
+	}
+}

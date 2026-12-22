@@ -1,0 +1,89 @@
+//! One continuous camera across scene host handoffs. Only a fresh spawn,
+//! a respawn or a separate encounter changes the reference frame.
+
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_shared as play
+
+pub struct Camera {
+	pub x: F64 = 0.0
+	pub y: F64 = 0.0
+	pub scale: I64 = 200
+	pub centerX: I64 = 0
+	pub centerY: I64 = 0
+	pub originX: I64 = 0
+	pub originY: I64 = 0
+	pub epoch: I64 = 0
+	pub zoom: I64 = 200
+}
+
+def Camera {
+	pub fun Wx(self, x: I64) -> I64 {
+		self.originX + x * self.scale / 100
+	}
+
+	pub fun Wy(self, y: I64) -> I64 {
+		self.originY + y * self.scale / 100
+	}
+
+	pub fun ScreenX(self, x: I64) -> I64 {
+		(x - self.originX) * 100 / self.scale
+	}
+
+	pub fun ScreenY(self, y: I64) -> I64 {
+		(y - self.originY) * 100 / self.scale
+	}
+
+	pub fun Size(self, n: I64) -> I64 {
+		n * self.scale / 100
+	}
+
+	pub fun Facing(self, g: ^game.Session, x: I64, y: I64) -> I64 {
+		let wx = self.ScreenX(x)
+		let wy = self.ScreenY(y)
+		var best: I64 = 3000
+		var id = 0
+		for a in g.people.Values() {
+			if a.raw.id == g.pid || a.raw.hp <= 0 { continue }
+			let target = if a.raw.kind == 9 { 44 } else { 22 }
+			let d = play.DistSq((*a).X(), (*a).Y() - target / 2, wx, wy)
+			if d < best && d < target * target {
+				best = d
+				id = a.raw.id
+			}
+		}
+		id
+	}
+
+	pub fun Update(var self, c: engine.Canvas, g: ^game.Session, dt: I64) {
+		let dungeon = (*g).Instance()
+		let span = if dungeon { play.DUNGEON_EDGE } else { play.WORLD_SIZE }
+		let pad = if dungeon { 152 } else { 146 }
+		let minZoom = math.MaxI64(c.w, c.h) * 100 / (span + pad * 2) + 1
+		self.scale = math.MaxI64(minZoom, if dungeon { self.zoom + 35 } else { self.zoom })
+		let gapX = math.ClampI64(c.w * 50 / self.scale - pad, 0, span / 2)
+		let gapY = math.ClampI64(c.h * 50 / self.scale - pad, 0, span / 2)
+		var x = g.me.x
+		var y = g.me.y - 9.0
+		if dungeon {
+			x += math.Clamp((play.BOSS_X as F64 - x) * 0.44, -66.0, 66.0)
+			y += math.Clamp((play.BOSS_Y as F64 - y) * 0.4, -36.0, 36.0) - 9.0
+		}
+		let vx = math.Clamp(x, gapX as F64, (span - gapX) as F64)
+		let vy = math.Clamp(y, gapY as F64, (span - gapY) as F64)
+		let easing = if self.epoch != g.boundAt { 1.0 } else { 1.0 - math.Exp(-(dt as F64) / 68.0) }
+		self.epoch = g.boundAt
+		self.x += (vx - self.x) * easing
+		self.y += (vy - self.y) * easing
+		self.centerX = engine.Round(self.x)
+		self.centerY = engine.Round(self.y)
+		self.originX = c.w / 2 - engine.Round(self.x * self.scale as F64 / 100.0)
+		self.originY = c.h / 2 - engine.Round(self.y * self.scale as F64 / 100.0)
+		if g.shake > g.now {
+			let amount = math.MinI64(5, (g.shake - g.now) / 21)
+			self.originX += engine.Round(math.Sin((g.now % 997) as F64 * 0.21) * amount as F64)
+			self.originY += engine.Round(math.Cos((g.now % 997) as F64 * 0.31) * amount as F64)
+		}
+	}
+}

@@ -1,0 +1,117 @@
+import core.math
+import mmo_client.engine
+import mmo_client.game
+import mmo_client.view
+import mmo_shared as play
+import std.strings
+
+fun MapTitle(c: engine.Canvas, x: I64, y: I64, s: String, hue: I64) {
+	let w = c.Measure(s, 20) + 24
+	c.Box(x - w / 2, y - 5, w, 33, engine.Alpha(DARK, 205))
+	c.Center(s, x, y, 20, hue)
+}
+
+def Hud {
+	fun MapPanel(var self, c: engine.Canvas, g: ^game.Session) {
+		let x = c.w / 2 - 451
+		let y = c.h / 2 - 307
+		Panel(c, x, y, 902, 614)
+		let u = x + 21
+		let v = y + 22
+		let w = 568
+		c.Tile(c.chart, 0, 0, 1200, 1200, u, v, w, w, 0xe1e3de)
+		c.Border(u - 1, v - 1, w + 2, w + 2, COPPER)
+		for z in [1001, 1002, 1003, 1004] {
+			let sx = u + game.BeaconX(z) * w / play.WORLD_SIZE
+			let sy = v + game.BeaconY(z) * w / play.WORLD_SIZE
+			let tint = view.Hue(z)
+			MapTitle(c, sx, if z < 1003 { sy - 65 } else { sy + 28 }, play.ZoneName(z), tint)
+			c.Ring(sx, sy - 12, 16, 2, if g.beacons.Has(z) { GOLD } else { IVORY })
+			if g.beacons.Has(z) {
+				c.Glow(sx, sy - 12, 32, tint)
+			}
+		}
+		MapTitle(c, u + w / 2, v + w / 2 - 59, "风灯遗迹", GOLD)
+		for a in g.people.Values() {
+			if a.raw.id == g.pid || a.raw.hp <= 0 { continue }
+			let px = u + w * a.raw.x / play.WORLD_SIZE
+			let py = v + w * a.raw.y / play.WORLD_SIZE
+			let friendly = a.raw.kind == 0
+			c.Dot(px, py, if friendly { 6 } else { 4 }, DARK)
+			c.Dot(px, py, if friendly { 4 } else { 3 }, if friendly { TEAL } else { LOW })
+		}
+		let px = u + w * (*g).X() / play.WORLD_SIZE
+		let py = v + w * (*g).Y() / play.WORLD_SIZE
+		if g.marker {
+			let tx = u + g.markerX * w / play.WORLD_SIZE
+			let ty = v + g.markerY * w / play.WORLD_SIZE
+			c.Line(px, py, tx, ty, 0xffdb73)
+			c.Dot(tx, ty, 9, DARK)
+			c.Dot(tx, ty, 6, GOLD)
+		}
+		c.Dot(px, py, 9, DARK)
+		c.Dot(px, py, 7, 0xffffff)
+		c.Dot(px, py, 4, 0x20c7ad)
+		let r = x + 612
+		c.Text("四境行图", r, y + 29, 32, GOLD)
+		if Button(c, x + 846, y + 24, 35, 34, "×", false) {
+			self.panel = ""
+		}
+		c.Text(play.ZoneName(g.area) + "   " + (*g).X().ToString() + " , " + (*g).Y().ToString(), r, y + 78, 19, MUTED)
+		c.Box(r, y + 117, 260, 1, 0x405559)
+		c.Text("风灯足迹", r, y + 136, 22, IVORY)
+		c.Right(g.beacons.Len().ToString() + " / 4", x + 863, y + 138, 19, TEAL)
+		for i in [0, 1, 2, 3] {
+			let z = 1001 + i
+			let ry = y + 173 + i * 48
+			if Button(c, r, ry, 257, 39, play.ZoneName(z) + "     " + (if g.beacons.Has(z) { "已点亮" } else { "前往" }), false) {
+				self.Mark(g, game.BeaconX(z), game.BeaconY(z), true)
+			}
+			c.Icon(10 + i, r + 8, ry + 6, 27)
+		}
+		if Button(c, r, y + 379, 257, 44, "前往中央遗迹", true) {
+			self.Mark(g, play.CENTER, play.CENTER, true)
+		}
+		c.Text("左键标记位置", r, y + 457, 18, IVORY)
+		c.Text("右键或选择地标自动行走", r, y + 486, 18, IVORY)
+		c.Text("方向键可随时接管", r, y + 515, 17, MUTED)
+		let gx = math.ClampI64((c.mx - u) * play.WORLD_SIZE / w, 0, play.WORLD_SIZE - 1)
+		let gy = math.ClampI64((c.my - v) * play.WORLD_SIZE / w, 0, play.WORLD_SIZE - 1)
+		if c.Over(u, v, w, w) {
+			c.Text(gx.ToString() + " , " + gy.ToString(), r, y + 554, 19, GOLD)
+			c.Ring(c.mx, c.my, 8, 2, GOLD)
+			if c.click || c.rl.IsMouseButtonPressed(1) {
+				self.Mark(g, gx, gy, !c.click)
+			}
+		}
+	}
+
+	fun Quest(var self, c: engine.Canvas, g: ^game.Session) {
+		let x = c.w / 2 - 244
+		let y = c.h / 2 - 224
+		Panel(c, x, y, 488, 448)
+		if Heading(c, x, y, 488, "旅人委托", "青岚营地   /   巡林队") {
+			self.panel = ""
+		}
+		c.Text("击败野外精灵", x + 26, y + 107, 23, IVORY)
+		c.Right(g.quest.ToString() + " / " + g.goal.ToString(), x + 461, y + 110, 20, GOLD)
+		Meter(c, x + 26, y + 150, 436, 9, g.quest, g.goal, 0x64c595)
+		c.Icon(0, x + 26, y + 182, 51)
+		c.Text("巡林铁剑   战力 +35", x + 94, y + 183, 20, GOLD)
+		c.Text("另得 120 经验和 150 金币", x + 94, y + 213, 17, MUTED)
+		if g.claimed {
+			c.Text("已领取", x + 382, y + 190, 19, TEAL)
+		} else if g.quest >= g.goal {
+			if Button(c, x + 351, y + 183, 111, 44, "领取", true) {
+				(*g).ClaimQuest()
+			}
+		}
+		c.Box(x + 26, y + 262, 436, 1, 0x425258)
+		c.Text("点亮四境风灯", x + 26, y + 283, 23, IVORY)
+		c.Right(g.beacons.Len().ToString() + " / 4", x + 461, y + 287, 20, TEAL)
+		c.Text("沿路靠近水晶，记录本次旅途的足迹。", x + 26, y + 325, 18, MUTED)
+		if (*g).World() && Button(c, x + 26, y + 372, 436, 46, "M    打开世界地图", true) {
+			self.Toggle(g, "map")
+		}
+	}
+}

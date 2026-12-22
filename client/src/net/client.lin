@@ -1,0 +1,357 @@
+//! All socket operations live in background tasks. The render thread owns
+//! request IDs, pending calls, scene generations and the input sequence.
+
+import line.core
+import line.transport
+import line_mmo.protocol
+import mmo_shared as play
+import std.strings
+
+pub struct Message {
+	pub scene: Bool
+	pub kind: String
+	pub body: String
+	pub id: I64 = 0
+	pub request: String = ""
+}
+
+struct Link {
+	conn: transport.Conn
+	outbox: Channel[core.Frame]
+}
+
+struct Packet {
+	generation: I64
+	msg: Message
+	link: ?Link = .None
+}
+
+fun Deliver(q: Channel[Packet], gen: I64, msg: Message) -> Bool {
+	match q.TrySend(Packet{ generation: gen; msg: msg }) {
+		.Ok => true
+		_ => false
+	}
+}
+
+def Link {
+	fun New(c: transport.Conn) -> Link {
+		Link{ conn: c; outbox: Channel[core.Frame].New(128) }
+	}
+
+	fun Send(self, kind: String, id: I64, body: String) -> Bool {
+		match self.outbox.TrySend(core.Frame{ kind: kind; id: id; body: body }) {
+			.Ok => true
+			_ => false
+		}
+	}
+
+	fun Start(self, q: Channel[Packet], gen: I64) {
+		let c = self.conn
+		let out = self.outbox
+		_ = spawn {
+			for true {
+				match <-out {
+					.Some(f) => if let .Err(_) = c.WriteFrame(f) {
+						c.Close()
+						break
+					}
+					.None => break
+				}
+			}
+		}
+		_ = spawn {
+			for true {
+				let frame = match c.ReadFrame() {
+					.Ok(f) => f
+					.Err(e) => {
+						_ = Deliver(q, gen, Message{ scene: gen > 0; kind: "closed"; body: e.ToString() })
+						break
+					}
+				}
+				if !Deliver(q, gen, Message{
+					scene: gen > 0
+					kind: frame.kind
+					id: frame.id
+					body: frame.body
+				}) {
+					c.Close()
+					break
+				}
+				if frame.kind == "sealed" { break }
+			}
+		}
+	}
+
+	fun Close(self) {
+		var tx = self.outbox
+		tx.Close()
+		self.conn.Close()
+	}
+}
+
+fun Dial(port: I64) -> transport.Conn ! core.Error {
+	transport.Conn.DialWithOptions("127.0.0.1", port, transport.ConnOptions{ readTimeoutMs: 12000; writeTimeoutMs: 4000 })
+}
+
+fun Guest(port: I64, slot: I64) -> core.Frame ! core.Error {
+	let conn = try Dial(port)
+	defer {
+		conn.Close()
+	}
+	try conn.WriteFrame(core.Frame{ kind: "guest"; id: slot; body: play.PLAY_VERSION })
+	let info = try conn.ReadFrame()
+	if info.kind != "guest" || info.id != 10000 + slot {
+		return .Err(core.Error.Rejected("guest", info.body))
+	}
+	.Ok(info)
+}
+
+fun Route(pid: I64, gen: I64, body: String) -> Link ! core.Error {
+	let obj = try protocol.ParseObject(body)
+	let addr = try protocol.ReqStr(obj, "gatewayAddr")
+	let pieces = addr.Split(":")
+	if pieces.Len() != 2 || pieces[0] != "127.0.0.1" {
+		return .Err(core.Error.Invalid("gateway", "expected local play server"))
+	}
+	let token = try protocol.ReqStr(obj, "token")
+	var frame = core.Frame{ kind: "login"; id: pid; body: token }
+	if gen > 0 {
+		let room = try protocol.ReqInt(obj, "roomId")
+		let host = try protocol.ReqStr(obj, "hostAddr")
+		frame = core.Frame{
+			kind: "enter"
+			id: room
+			body: host + "\n" + pid.ToString() + "\n" + token
+		}
+	}
+	let c = try Dial(I64.Parse(pieces[1]) ?? 0)
+	if let .Err(e) = c.WriteFrame(frame) {
+		c.Close()
+		return .Err(e)
+	}
+	return .Ok(Link.New(c))
+}
+
+fun Connect(q: Channel[Packet], gen: I64, id: I64, body: String) {
+	let link = match Route(id, gen, body) {
+		.Ok(v) => v
+		.Err(e) => {
+			_ = Deliver(q, gen, Message{ scene: gen > 0; kind: "closed"; body: e.ToString() })
+			return
+		}
+	}
+	let msg = Message{
+		scene: gen > 0
+		kind: "connected"
+		body: body
+		id: id
+	}
+	match q.TrySend(Packet{ generation: gen; msg: msg; link: .Some(link) }) {
+		.Ok => {}
+		_ => link.Close()
+	}
+}
+
+pub struct Client {
+	pub pid: I64
+	pub room: I64 = 0
+	pub seq: I64 = 0
+	pub ready: Bool = false
+	inbox: Channel[Packet]
+	logic: ?Link = .None
+	scene: ?Link = .None
+	gen: I64 = 0
+	crossing: Bool = false
+	id: I64 = 0
+	lastPing: I64 = 0
+	pending: Map[I64, String]
+}
+
+def Client {
+	pub fun Open(port: I64, slot: I64) -> Client {
+		let q = Channel[Packet].New(1024)
+		_ = spawn {
+			match Guest(port, slot) {
+				.Ok(f) => Connect(q, 0, f.id, f.body)
+				.Err(e) => {
+					_ = Deliver(q, 0, Message{ scene: false; kind: "closed"; body: e.ToString() })
+				}
+			}
+		}
+		Client{ pid: 10000 + slot; inbox: q; pending: [:] }
+	}
+
+	pub fun Heartbeat(var self, now: I64) {
+		if now - self.lastPing < 4000 { return }
+		self.lastPing = now
+		if let .Some(conn) = self.logic {
+			_ = conn.Send("ping", now, "")
+		}
+		if let .Some(conn) = self.scene {
+			_ = conn.Send("ping", now, "")
+		}
+	}
+
+	pub fun Call(var self, kind: String, name: String, body: String) -> Bool {
+		if let .Some(link) = self.logic {
+			self.id += 1
+			if link.Send(kind, self.id, name + "\n" + body) {
+				self.pending.Set(self.id, name)
+				return true
+			}
+		}
+		false
+	}
+
+	pub fun Input(var self, body: String) -> Bool {
+		if self.room == 0 || self.crossing { return false }
+		if let .Some(link) = self.scene {
+			if link.Send("in", self.seq + 1, body) {
+				self.seq += 1
+				return true
+			}
+		}
+		false
+	}
+
+	fun DropScene(var self) {
+		self.gen += 1
+		self.crossing = false
+		self.room = 0
+		self.seq = 0
+		if let .Some(link) = self.scene {
+			link.Close()
+		}
+		self.scene = .None
+	}
+
+	pub fun EnterWorld(var self) -> Bool {
+		self.DropScene()
+		self.Call("act", play.ENTER_WORLD, "{}")
+	}
+
+	// Poll never performs a blocking read, write or channel wait.
+	pub fun Poll(var self) -> ?Message {
+		for true {
+			let packet = match self.inbox.TryRecv() {
+				.Ok(v) => v
+				_ => return .None
+			}
+			var m = packet.msg
+			if m.scene && packet.generation != self.gen {
+				if let .Some(link) = packet.link {
+					link.Close()
+				}
+				continue
+			}
+			if let .Some(link) = packet.link {
+				if m.scene {
+					self.scene = .Some(link)
+				} else {
+					self.logic = .Some(link)
+					if let .Ok(obj) = protocol.ParseObject(m.body) {
+						self.id = protocol.OptInt(obj, "base", 0)
+					}
+				}
+				link.Start(self.inbox, packet.generation)
+				continue
+			}
+			if m.kind == "pong" { continue }
+			if m.kind == "closed" {
+				if m.scene {
+					self.DropScene()
+				} else {
+					self.ready = false
+				}
+				return .Some(m)
+			}
+			if m.scene {
+				// The acknowledgement is last in this stream's FIFO. No old
+				// sequence can arrive at the new host after it resets to 1.
+				if m.kind == play.CROSSING {
+					if !self.crossing && m.id == self.room && self.Input(play.CROSS_ACK) {
+						self.crossing = true
+					}
+					continue
+				}
+				if m.kind == "play.resume" {
+					self.crossing = false
+					continue
+				}
+				if m.kind == "bound" || m.kind == "state" {
+					let sep = m.body.IndexOf("\n")
+					if sep < 0 { continue }
+					if m.kind == "bound" {
+						self.room = m.id
+						self.seq = 0
+						self.crossing = false
+					}
+					m.body = m.body.Slice(sep + 1, m.body.Len())
+				}
+				if m.kind == "sealed" {
+					self.DropScene()
+				}
+				return .Some(m)
+			}
+			if m.kind == "ok" || m.kind == "err" {
+				if !self.ready {
+					if m.kind == "err" {
+						m.kind = "closed"
+						return .Some(m)
+					}
+					self.ready = true
+					_ = self.Call("cmd", protocol.CMD_SELECT_REALM, protocol.EncodeSelectRealm(1))
+					continue
+				}
+				m.request = self.pending.Get(m.id) ?? ""
+				_ = self.pending.Delete(m.id)
+				if m.kind == "err" {
+					if m.request == protocol.CMD_SELECT_CHARACTER && m.body.Contains("character-not-found") {
+						_ = self.Call("cmd", protocol.CMD_CREATE_CHARACTER, protocol.EncodeCreateCharacter(play.PlayerName(self.pid), "warrior"))
+						continue
+					}
+					return .Some(m)
+				}
+				if m.request == protocol.CMD_SELECT_REALM || m.request == protocol.CMD_CREATE_CHARACTER {
+					_ = self.Call("cmd", protocol.CMD_SELECT_CHARACTER, protocol.EncodeSelectCharacter())
+					continue
+				}
+				if m.request == protocol.CMD_SELECT_CHARACTER {
+					_ = self.EnterWorld()
+				}
+			}
+			if m.request == play.ENTER_WORLD || m.kind == protocol.PUSH_MATCH_FOUND {
+				self.DropScene()
+				let q = self.inbox
+				let g = self.gen
+				let pid = self.pid
+				let data = m.body
+				_ = spawn { Connect(q, g, pid, data) }
+				m.kind = "loading"
+				m.body = ""
+			}
+			return .Some(m)
+		}
+		.None
+	}
+
+	pub fun Close(var self) {
+		self.inbox.Close()
+		self.DropScene()
+		if let .Some(link) = self.logic {
+			link.Close()
+		}
+		self.logic = .None
+		self.ready = false
+		for true {
+			match self.inbox.TryRecv() {
+				.Ok(p) => {
+					if let .Some(link) = p.link {
+						link.Close()
+					}
+				}
+				_ => break
+			}
+		}
+	}
+}
