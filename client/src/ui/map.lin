@@ -93,7 +93,7 @@ def Hud {
 		if Heading(c, x, y, 488, "旅人委托", "青岚营地   /   巡林队") {
 			self.panel = ""
 		}
-		c.Text("击败野外精灵", x + 26, y + 107, 23, IVORY)
+		c.Text("击败野外精灵或遗迹守卫", x + 26, y + 107, 23, IVORY)
 		c.Right(g.quest.ToString() + " / " + g.goal.ToString(), x + 461, y + 110, 20, GOLD)
 		Meter(c, x + 26, y + 150, 436, 9, g.quest, g.goal, 0x64c595)
 		c.Icon(0, x + 26, y + 182, 51)

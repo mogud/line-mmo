@@ -19,7 +19,7 @@ fun Tracker(c: engine.Canvas, g: ^game.Session) {
 	} else if ready {
 		"领取巡林铁剑"
 	} else {
-		"击败野外精灵"
+		"击败精灵或守卫"
 	}
 	c.Text(tip, x + 15, y + 44, 18, if ready && !g.claimed { TEAL } else { IVORY })
 	c.Right(count, x + 215, y + 44, 18, IVORY)

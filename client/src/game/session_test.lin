@@ -236,6 +236,7 @@ fun TestSessionTeamClear(t: ^testing.Test) {
 	}
 	t.Assert(a.success && b.success, "team outcome " + a.finished + " " + b.finished + " " + a.error + " " + b.error)
 	t.Assert(PairUntil(a, b, () => a.credited && b.credited && Relics(a) == 1 && Relics(b) == 1, 3400), "expected one reward per player")
+	t.Assert(PairUntil(a, b, () => a.quest == 1 && b.quest == 1, 2000), "a clear should advance each player's quest once")
 	t.Equal(a.serverAt, b.serverAt)
 	t.Assert(a.totalDamage > 0 && b.totalDamage > 0, "personal contributions")
 	if let .Some(boss) = a.people.Get(play.BOSS_ID) {
